@@ -56,23 +56,23 @@ Acceptance criteria
 Acceptance criteria
 - A cleanup pass expires old resolved history and keeps recent, active, and unresolved suites. Repeating the pass is safe.
 - An expired suite with unresolved work retains its linked run evidence and target hold across restart and ordinary pipeline cleanup. Once resolved, the records become eligible under the normal retention policy.","","2h 15m"
-"2026-11-16","Story","LD-3","Data Mover: Approve and isolate scratch resources","","CDO-5030","As a deployment operator, I want writes confined to approved fixtures and scratch namespaces so diagnostics can run on live connections safely.
+"2026-11-16","Story","CDO-5042","Data Mover: Approve and isolate scratch resources","","CDO-5030","As a deployment operator, I want writes confined to approved fixtures and scratch namespaces so diagnostics can run on live connections safely.
 
 Rollout: 2 · Verified smoke transfer
 Dependencies: CDO-5037 (LD-2)","- A handcrafted request cannot use an arbitrary database schema, table, Foundry folder or dataset, or Databricks workspace.
 - Rotation, deletion, or role revocation prevents new affected work, requests safe cancellation of active work, and keeps unresolved resources recorded.
 - The server binds the accepted preview to its validated inputs and detects stale selections before dispatch.
 - Cleanup removes only tracked targets with confirmed identity. Uncertain and manual cleanup have explicit statuses and recovery instructions.",""
-"2026-11-16","Task","LD-3-T01","Data Mover: Configure approved connections, fixtures, and scratch namespaces","","LD-3","Bind operator-controlled mappings to expected endpoint and resource identities. Fail closed for write suites with missing mappings.
+"2026-11-16","Task","LD-3-T01","Data Mover: Configure approved connections, fixtures, and scratch namespaces","","CDO-5042","Bind operator-controlled mappings to expected endpoint and resource identities. Fail closed for write suites with missing mappings.
 
 Done when: A handcrafted request cannot use an arbitrary database schema, table, Foundry folder or dataset, or Databricks workspace.","","3h 15m"
-"2026-11-16","Task","LD-3-T02","Data Mover: Bind diagnostics to the initiating administrator and credential revisions","","LD-3","Recheck role, ownership, and secret slot revision at each credential resolution, including the worker, readback, and cleanup.
+"2026-11-16","Task","LD-3-T02","Data Mover: Bind diagnostics to the initiating administrator and credential revisions","","CDO-5042","Recheck role, ownership, and secret slot revision at each credential resolution, including the worker, readback, and cleanup.
 
 Done when: Rotation, deletion, or role revocation prevents new affected work, requests safe cancellation of active work, and keeps unresolved resources recorded.","","4h 15m"
-"2026-11-16","Task","LD-3-T03","Data Mover: Allocate scenario targets and preview live side effects","","LD-3","Generate unique scenario resource names and show fixture reads, scratch writes, compute consent, and cleanup behavior before starting.
+"2026-11-16","Task","LD-3-T03","Data Mover: Allocate scenario targets and preview live side effects","","CDO-5042","Generate unique scenario resource names and show fixture reads, scratch writes, compute consent, and cleanup behavior before starting.
 
 Done when: The server binds the accepted preview to its validated inputs and detects stale selections before dispatch.","","2h 30m"
-"2026-11-16","Task","LD-3-T04","Data Mover: Track scratch ownership and reconcile cleanup","","LD-3","Persist resource intent before creation, capture stable remote identity where available, and verify the expected resource before deleting.
+"2026-11-16","Task","LD-3-T04","Data Mover: Track scratch ownership and reconcile cleanup","","CDO-5042","Persist resource intent before creation, capture stable remote identity where available, and verify the expected resource before deleting.
 
 Done when: Cleanup removes only tracked targets with confirmed identity. Uncertain and manual cleanup have explicit statuses and recovery instructions.","","3h 45m"
 "2026-11-16","Story","LD-4","Data Mover: Copy a sanitized support report","","CDO-5030","As an administrator, I want a plain text report to share with developers so they can diagnose failures without access to NIPR.
@@ -93,7 +93,7 @@ Done when: Injected sensitive values do not appear in the export and safe refere
 "2026-11-16","Story","LD-5","Data Mover: Run and verify the CSV to PostgreSQL smoke transfer","","CDO-5030","As an administrator, I want to run a small real transfer and verify the resulting rows so I can distinguish connection health from a working pipeline.
 
 Rollout: 2 · Verified smoke transfer
-Dependencies: CDO-5031, CDO-5037 (LD-2), LD-3, LD-4","- The scenario aborts before writing when fixture identity or schema differs from the approved manifest.
+Dependencies: CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), LD-4","- The scenario aborts before writing when fixture identity or schema differs from the approved manifest.
 - An administrator can start the scenario from the mounted UI. The child run records actual stage, impact, and terminal state.
 - Correct values pass. A mismatch fails, missing read permission records incomplete verification, and a cleanup failure does not erase transfer evidence.
 - The evidence distinguishes live operator observations from isolated recovery evidence and links to the relevant support references.",""
@@ -154,7 +154,7 @@ Done when: The result proves whether the boundary was reached and captures the r
 "2026-11-16","Story","LD-8","Data Mover: Verify release behavior and document operations","","CDO-5030","As a maintainer, I want repeatable local coverage and live Connect evidence so I can tell which deployment paths are proven.
 
 Rollout: 1–3 · Release acceptance
-Dependencies: CDO-5031, CDO-5037 (LD-2), LD-3–LD-7, by release phase","- CI uses synthetic credentials and fixtures and catches unsafe target and report regressions.
+Dependencies: CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), LD-4–LD-7, by release phase","- CI uses synthetic credentials and fixtures and catches unsafe target and report regressions.
 - Acceptance evidence confirms no duplicate publish and retention of outstanding obligations.
 - An operator can configure the feature, interpret a blocked case, and match a support reference to internal evidence.
 - Each live claim links to an operator-run report. Local emulator results and unavailable provider scenarios remain distinguishable.",""
