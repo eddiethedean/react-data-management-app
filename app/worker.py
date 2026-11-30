@@ -28,7 +28,16 @@ from app.logging_config import (
     log_event,
     safe_exception_traceback,
 )
-from app.models import PipelineRun, User, UserSecret
+from app.models import (
+    LiveDiagnosticChild,
+    LiveDiagnosticPreview,
+    LiveDiagnosticResource,
+    LiveDiagnosticRun,
+    PipelineDefinition,
+    PipelineRun,
+    User,
+    UserSecret,
+)
 from app.services import pipeline_runs
 from app.services.pipeline_state import RunConflictError
 from app.services.secrets import decrypt_user_credentials_for_run
@@ -152,6 +161,7 @@ def process_one(
         session_factory=session_factory,
     )
     keeper.start()
+    destination_credentials: dict[str, str] = {}
     try:
         snapshot = parse_snapshot(run.definition_snapshot_json)
         resolve_credentials = credential_resolver or _credentials_for
@@ -165,6 +175,64 @@ def process_one(
             provider=snapshot.destination_provider,
             snapshot=snapshot,
         )
+        diagnostic_limits = _prepare_diagnostic_scratch(
+            db,
+            settings,
+            run=run,
+            user=user,
+            snapshot=snapshot,
+            source_credentials=source_credentials,
+            destination_credentials=destination_credentials,
+        )
+        diagnostic_authorization_check = None
+        scratch_child = _diagnostic_child_for_pipeline(db, run)
+        if scratch_child is not None and scratch_child.preview_id is not None:
+            from app.services.diagnostic_scratch import (
+                require_current_preview,
+                validate_preview_credentials,
+            )
+
+            if scratch_child.pipeline_run_id not in {None, run.id}:
+                raise ConnectorError(
+                    TransferErrorCode.PERMISSION_DENIED,
+                    "The pipeline run does not match its diagnostic dispatch intent.",
+                    retryable=False,
+                )
+            accepted_preview_id = scratch_child.preview_id
+            diagnostic_suite_id = scratch_child.run_id
+
+            def revalidate_diagnostic_authorization() -> None:
+                try:
+                    preview = require_current_preview(
+                        db,
+                        preview_id=accepted_preview_id,
+                        user_id=user.id,
+                        settings=settings,
+                        allow_expired_linked_run=True,
+                    )
+                    suite = db.get(LiveDiagnosticRun, diagnostic_suite_id)
+                    if (
+                        suite is None
+                        or preview.accepted_suite_id != suite.id
+                        or suite.approval_digest != preview.approval_digest
+                        or suite.credential_bindings_json != preview.bindings_json
+                    ):
+                        raise ValueError("The accepted diagnostic binding changed.")
+                    validate_preview_credentials(
+                        preview,
+                        destination_credentials=destination_credentials,
+                        source_credentials=(
+                            source_credentials if snapshot.source_provider != "csv" else None
+                        ),
+                    )
+                except (LookupError, PermissionError, ValueError) as exc:
+                    raise ConnectorError(
+                        TransferErrorCode.CREDENTIALS_STALE,
+                        "The diagnostic approval or saved connection changed during the transfer.",
+                        retryable=False,
+                    ) from exc
+
+            diagnostic_authorization_check = revalidate_diagnostic_authorization
         active_destination_identity = None
         if snapshot.destination_provider == "postgres":
             from app.services.destination_identity import (
@@ -191,6 +259,8 @@ def process_one(
                 require_diagnostic_target_available,
             )
 
+            scratch_child = _diagnostic_child_for_pipeline(db, run)
+
             destination_locator = snapshot.destination
             legacy_target_identity = diagnostic_target_identity_for(
                 destination_provider, destination_locator
@@ -207,6 +277,14 @@ def process_one(
                     provider=destination_provider.casefold(),
                     resource_identity=resource_identity,
                     legacy_resource_identity=legacy_target_identity,
+                    exclude_run_id=(
+                        scratch_child.run_id
+                        if scratch_child is not None and scratch_child.preview_id is not None
+                        else None
+                    ),
+                    exclude_preview_id=(
+                        scratch_child.preview_id if scratch_child is not None else None
+                    ),
                 )
             except ValueError as exc:
                 raise ConnectorError(
@@ -368,6 +446,8 @@ def process_one(
             lease_lost=keeper.lost.is_set,
             source_resolver=source_reader_for,
             destination_resolver=destination_writer_for,
+            diagnostic_limits=diagnostic_limits,
+            diagnostic_authorization_check=diagnostic_authorization_check,
         )
     except ConnectorError as exc:
         db.rollback()
@@ -448,8 +528,278 @@ def process_one(
                 )
     finally:
         keeper.stop()
+        try:
+            _finish_diagnostic_scratch_resource(
+                db,
+                run_id=run_id,
+                settings=settings,
+                destination_credentials=destination_credentials,
+            )
+        except Exception as exc:
+            log.warning(
+                "Diagnostic scratch resource state could not be finalized (%s)",
+                type(exc).__name__,
+                extra={"run_id": run_id, "exception_type": type(exc).__name__},
+            )
         clear_request_id()
     return True
+
+
+def _prepare_diagnostic_scratch(
+    db: Session,
+    settings: Settings,
+    *,
+    run: PipelineRun,
+    user: User,
+    snapshot,
+    source_credentials: dict[str, str],
+    destination_credentials: dict[str, str],
+) -> dict[str, int] | None:
+    """Revalidate an accepted preview and claim its durable target hold before transfer."""
+    from app.services.diagnostic_scratch import (
+        require_current_preview,
+        require_preview_matches_pipeline,
+        scratch_approvals,
+        transition_resource,
+        validate_preview_credentials,
+    )
+
+    child = _diagnostic_child_for_pipeline(db, run)
+    if child is None:
+        return None
+    if child.pipeline_run_id not in {None, run.id}:
+        raise ConnectorError(
+            TransferErrorCode.PERMISSION_DENIED,
+            "The pipeline run does not match its diagnostic dispatch intent.",
+            retryable=False,
+        )
+    suite = db.get(LiveDiagnosticRun, child.run_id)
+    if child.preview_id is None:
+        if suite is not None and suite.approval_digest is not None:
+            raise ConnectorError(
+                TransferErrorCode.CREDENTIALS_STALE,
+                "The accepted diagnostic preview is missing from this transfer.",
+                retryable=False,
+            )
+        return None
+    if suite is None or suite.user_id != user.id:
+        raise ConnectorError(
+            TransferErrorCode.PERMISSION_DENIED,
+            "The accepted diagnostic preview is no longer available.",
+            retryable=False,
+        )
+    try:
+        preview = require_current_preview(
+            db,
+            preview_id=child.preview_id,
+            user_id=user.id,
+            settings=settings,
+            allow_expired_linked_run=True,
+        )
+        approval = next(
+            (
+                item
+                for item in scratch_approvals(settings)
+                if item.approval_id == preview.approval_id
+            ),
+            None,
+        )
+        if approval is None:
+            raise ValueError("The operator approval is unavailable.")
+        if (
+            preview.accepted_suite_id != suite.id
+            or suite.approval_digest != preview.approval_digest
+            or suite.credential_bindings_json != preview.bindings_json
+        ):
+            raise ValueError("The diagnostic suite binding changed.")
+        definition = db.get(PipelineDefinition, run.pipeline_definition_id)
+        if definition is None:
+            raise ValueError("The diagnostic pipeline definition is unavailable.")
+        require_preview_matches_pipeline(
+            preview,
+            approval=approval,
+            user_id=user.id,
+            source_provider=snapshot.source_provider,
+            source_locator=snapshot.source.model_dump(mode="json", by_alias=True),
+            destination_provider=snapshot.destination_provider,
+            destination_locator=snapshot.destination.model_dump(mode="json", by_alias=True),
+            write_mode=definition.write_mode,
+            destination_create=definition.destination_create,
+        )
+        validate_preview_credentials(
+            preview,
+            destination_credentials=destination_credentials,
+            source_credentials=(source_credentials if snapshot.source_provider != "csv" else None),
+        )
+        resource = db.scalar(
+            select(LiveDiagnosticResource).where(
+                LiveDiagnosticResource.run_id == suite.id,
+                LiveDiagnosticResource.check_key == child.check_key,
+                LiveDiagnosticResource.preview_id == preview.id,
+            )
+        )
+        if (
+            resource is None
+            or resource.approval_digest != preview.approval_digest
+            or resource.resource_identity != preview.resource_identity
+            or resource.state not in {"planned", "creating"}
+        ):
+            raise ValueError("The approved scratch target is not held by its resource ledger.")
+        if resource.state == "planned":
+            transition_resource(
+                db,
+                resource_id=resource.id,
+                to_state="creating",
+                cleanup_status="in_progress",
+                expected_approval_digest=preview.approval_digest,
+            )
+        elif run.loaded_rows > 0:
+            raise ValueError("This scratch target has an uncertain prior transfer attempt.")
+        bindings = json.loads(preview.bindings_json)
+        limits = bindings.get("limits")
+        if (
+            not isinstance(limits, dict)
+            or type(limits.get("rows")) is not int
+            or type(limits.get("bytes")) is not int
+        ):
+            raise ValueError("The accepted diagnostic transfer limits are invalid.")
+        return {"rows": limits["rows"], "bytes": limits["bytes"]}
+    except (LookupError, PermissionError, ValueError) as exc:
+        raise ConnectorError(
+            TransferErrorCode.CREDENTIALS_STALE,
+            "The accepted diagnostic target or connection changed. Review the preview and run diagnostics again.",
+            retryable=False,
+        ) from exc
+
+
+def _finish_diagnostic_scratch_resource(
+    db: Session,
+    *,
+    run_id: str,
+    settings: Settings,
+    destination_credentials: dict[str, str],
+) -> None:
+    """Persist confirmed creation or preserve an unresolved cleanup/reconciliation hold."""
+    from app.connectors.base import DiagnosticScratchCleaner
+    from app.connectors.registry import destination_writer_for
+    from app.services.diagnostic_scratch import (
+        cleanup_tracked_resource,
+        transition_resource,
+    )
+    from app.services.pipeline_runs import TERMINAL_STATUSES
+
+    run = db.get(PipelineRun, run_id)
+    child = _diagnostic_child_for_pipeline(db, run) if run is not None else None
+    if child is None or child.preview_id is None or run is None:
+        return
+    resource = db.scalar(
+        select(LiveDiagnosticResource).where(
+            LiveDiagnosticResource.run_id == child.run_id,
+            LiveDiagnosticResource.check_key == child.check_key,
+            LiveDiagnosticResource.preview_id == child.preview_id,
+        )
+    )
+    if resource is None or resource.state not in {"planned", "creating"}:
+        return
+    preview = db.get(LiveDiagnosticPreview, child.preview_id)
+    if preview is None or not preview.approval_digest:
+        resource.state = "uncertain"
+        resource.cleanup_status = "needs_reconciliation"
+        db.commit()
+        return
+    if run.status == "succeeded":
+        snapshot = parse_snapshot(run.definition_snapshot_json)
+        try:
+            manifest = json.loads(run.destination_manifest_json or "{}")
+        except (TypeError, ValueError):
+            manifest = {}
+        writer = destination_writer_for(snapshot.destination_provider)
+        manifest_identity = str(manifest.get("remote_id") or "")
+        if isinstance(writer, DiagnosticScratchCleaner):
+            observed_identity = writer.identify_diagnostic_target(
+                destination_credentials, snapshot.destination
+            )
+            remote_identity = observed_identity if observed_identity == manifest_identity else ""
+        else:
+            remote_identity = manifest_identity
+        if not remote_identity:
+            transition_resource(
+                db,
+                resource_id=resource.id,
+                to_state="uncertain",
+                cleanup_status="needs_reconciliation",
+                expected_approval_digest=preview.approval_digest,
+            )
+            return
+        transition_resource(
+            db,
+            resource_id=resource.id,
+            to_state="created",
+            remote_identity=remote_identity,
+            cleanup_status="pending",
+            expected_approval_digest=preview.approval_digest,
+        )
+        bindings = json.loads(preview.bindings_json)
+        cleanup_state = (
+            "cleanup_due" if bindings.get("cleanup") == "automatic" else "manual_cleanup"
+        )
+        transition_resource(
+            db,
+            resource_id=resource.id,
+            to_state=cleanup_state,
+            cleanup_status="pending" if cleanup_state == "cleanup_due" else "manual_action",
+            expected_approval_digest=preview.approval_digest,
+        )
+        if cleanup_state == "cleanup_due":
+            cleanup_tracked_resource(
+                db,
+                resource_id=resource.id,
+                user_id=preview.user_id,
+                settings=settings,
+                destination_credentials=destination_credentials,
+                destination_secret_id=str(bindings["destination_secret_id"]),
+                destination_revision=str(bindings["destination_revision"]),
+                expected_approval_digest=preview.approval_digest,
+            )
+        return
+    if run.status not in TERMINAL_STATUSES:
+        return
+    uncertain = (
+        bool(run.reconciliation_required)
+        or run.data_impact == DataImpact.UNCERTAIN.value
+        or run.status == "failed_needs_reconciliation"
+    )
+    if uncertain:
+        transition_resource(
+            db,
+            resource_id=resource.id,
+            to_state="uncertain",
+            cleanup_status="needs_reconciliation",
+            expected_approval_digest=preview.approval_digest,
+        )
+    else:
+        transition_resource(
+            db,
+            resource_id=resource.id,
+            to_state="failed",
+            cleanup_status="not_started",
+            expected_approval_digest=preview.approval_digest,
+        )
+
+
+def _diagnostic_child_for_pipeline(db: Session, run: PipelineRun) -> LiveDiagnosticChild | None:
+    """Resolve a diagnostic child during the enqueue/link commit window by its token."""
+    child = db.scalar(
+        select(LiveDiagnosticChild).where(LiveDiagnosticChild.pipeline_run_id == run.id)
+    )
+    if child is not None or not run.idempotency_token:
+        return child
+    return db.scalar(
+        select(LiveDiagnosticChild).where(
+            LiveDiagnosticChild.user_id == run.user_id,
+            LiveDiagnosticChild.idempotency_token == run.idempotency_token,
+        )
+    )
 
 
 def _credentials_for(db, settings, *, user, provider, snapshot) -> dict[str, str]:

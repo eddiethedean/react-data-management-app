@@ -25,6 +25,7 @@ from app.connectors.base import (
     ColumnSchema,
     ConnectionHealth,
     DestinationManifest,
+    DiagnosticScratchCleaner,
     LoadSession,
     ObjectSchema,
     ProviderCapabilities,
@@ -134,7 +135,7 @@ def connect(credentials: Mapping[str, str], settings: Settings | None = None) ->
     return conn
 
 
-class PostgresConnector:
+class PostgresConnector(DiagnosticScratchCleaner):
     capabilities = ProviderCapabilities(
         provider="postgres",
         label="PostgreSQL",
@@ -178,6 +179,146 @@ class PostgresConnector:
             )
         finally:
             conn.close()
+
+    def identify_diagnostic_target(self, credentials, locator: Locator) -> str | None:
+        """Read the current PostgreSQL relation OID for a typed scratch table."""
+        if not isinstance(locator, PostgresTableLocator):
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_NOT_FOUND,
+                "The PostgreSQL diagnostic target is invalid.",
+                retryable=False,
+            )
+        conn = connect(credentials, self.settings)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT c.oid::text
+                    FROM pg_class AS c
+                    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
+                    """,
+                    (locator.schema_name, locator.table),
+                )
+                row = cursor.fetchone()
+            return f"postgres-oid:{row[0]}" if row and row[0] else None
+        except psycopg.Error as exc:
+            raise _postgres_connector_error(
+                exc, operation="diagnostic target identity check"
+            ) from None
+        finally:
+            conn.close()
+
+    def preflight_diagnostic_target(self, credentials, locator: Locator) -> dict[str, bool]:
+        """Check exact schema usage, name availability, and CREATE privilege in one query."""
+        if not isinstance(locator, PostgresTableLocator):
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_NOT_FOUND,
+                "The PostgreSQL diagnostic target is invalid.",
+                retryable=False,
+            )
+        conn = connect(credentials, self.settings)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT
+                        EXISTS (
+                            SELECT 1 FROM pg_namespace
+                            WHERE nspname = %s
+                        ),
+                        has_schema_privilege(current_user, %s, 'USAGE'),
+                        has_schema_privilege(current_user, %s, 'CREATE'),
+                        EXISTS (
+                            SELECT 1
+                            FROM pg_class AS c
+                            JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                            WHERE n.nspname = %s AND c.relname = %s
+                        )
+                    """,
+                    (
+                        locator.schema_name,
+                        locator.schema_name,
+                        locator.schema_name,
+                        locator.schema_name,
+                        locator.table,
+                    ),
+                )
+                row = cursor.fetchone()
+            if row is None:
+                raise ConnectorError(
+                    TransferErrorCode.PROVIDER_UNAVAILABLE,
+                    "PostgreSQL returned no diagnostic target preflight result.",
+                    retryable=False,
+                )
+            return {
+                "namespace_visible": bool(row[0]) and bool(row[1]),
+                "can_create": bool(row[2]),
+                "target_exists": bool(row[3]),
+            }
+        except psycopg.Error as exc:
+            raise _postgres_connector_error(exc, operation="diagnostic target preflight") from None
+        finally:
+            conn.close()
+
+    def delete_diagnostic_target(
+        self,
+        credentials,
+        locator: Locator,
+        *,
+        expected_identity: str,
+    ) -> bool:
+        """Drop a PostgreSQL scratch table only while its locked relation OID matches."""
+        if not isinstance(locator, PostgresTableLocator) or not re.fullmatch(
+            r"postgres-oid:[0-9]+", expected_identity
+        ):
+            return False
+        expected_oid = expected_identity.removeprefix("postgres-oid:")
+        conn = connect(credentials, self.settings)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT c.oid::text
+                    FROM pg_class AS c
+                    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
+                    """,
+                    (locator.schema_name, locator.table),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    conn.commit()
+                    return True
+                if str(row[0]) != expected_oid:
+                    conn.rollback()
+                    return False
+                relation = sql.Identifier(locator.schema_name, locator.table)
+                cursor.execute(sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(relation))
+                cursor.execute(
+                    """
+                    SELECT c.oid::text
+                    FROM pg_class AS c
+                    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
+                    """,
+                    (locator.schema_name, locator.table),
+                )
+                locked_row = cursor.fetchone()
+                if locked_row is None:
+                    conn.commit()
+                    return True
+                if str(locked_row[0]) != expected_oid:
+                    conn.rollback()
+                    return False
+                cursor.execute(sql.SQL("DROP TABLE {}").format(relation))
+            conn.commit()
+        except psycopg.Error as exc:
+            conn.rollback()
+            raise _postgres_connector_error(exc, operation="diagnostic target cleanup") from None
+        finally:
+            conn.close()
+        return self.identify_diagnostic_target(credentials, locator) is None
 
     def list_namespaces(self, credentials) -> list[RemoteNamespace]:
         conn = connect(credentials, self.settings)
@@ -1149,13 +1290,34 @@ class PostgresConnector:
                     isinstance(policy, PostgresReplacePolicy) and policy.schema_policy == "recreate"
                 ):
                     cursor.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(stage))
+                cursor.execute(
+                    """
+                    SELECT c.oid::text
+                    FROM pg_class AS c
+                    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
+                    """,
+                    (locator.schema_name, locator.table),
+                )
+                identity_row = cursor.fetchone()
+                if identity_row is None or not identity_row[0]:
+                    raise ConnectorError(
+                        TransferErrorCode.DESTINATION_NOT_FOUND,
+                        "PostgreSQL did not confirm the diagnostic target identity.",
+                        retryable=False,
+                    )
+                remote_identity = f"postgres-oid:{identity_row[0]}"
         except psycopg.Error as exc:
             raise _postgres_connector_error(exc, operation="destination finalization") from None
         details = (
             {"expected_rows": str(upsert_expected_rows)} if upsert_expected_rows is not None else {}
         )
         manifest = DestinationManifest(
-            locator=locator, rows=int(loaded or 0), bytes=0, details=details
+            locator=locator,
+            rows=int(loaded or 0),
+            bytes=0,
+            remote_id=remote_identity,
+            details=details,
         )
         try:
             conn.commit()

@@ -2890,7 +2890,7 @@ def test_diagnostic_resource_resolution_requires_owner_and_confirmation(client, 
     page = client.get(f"/admin/diagnostics?run_id={run.id}")
     assert "Destination review" in page.text
     assert page.text.index("Destination review") < page.text.index("Deployment")
-    assert "I verified the destination" in page.text
+    assert "I verified this exact target and completed cleanup" in page.text
     csrf_token = csrf_from(page.text)
 
     unconfirmed = client.post(

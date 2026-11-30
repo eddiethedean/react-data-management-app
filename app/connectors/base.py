@@ -219,6 +219,27 @@ class DestinationWriter(ConnectionTester, Protocol):
 
 
 @runtime_checkable
+class DiagnosticScratchCleaner(Protocol):
+    """Identity-conditional cleanup for a provider-owned diagnostic target."""
+
+    capabilities: ProviderCapabilities
+
+    def identify_diagnostic_target(self, credentials: Credentials, locator: Locator) -> str | None:
+        """Return a stable remote object identity, or None when the target is absent."""
+        ...
+
+    def delete_diagnostic_target(
+        self,
+        credentials: Credentials,
+        locator: Locator,
+        *,
+        expected_identity: str,
+    ) -> bool:
+        """Delete only when the current remote object still has expected_identity."""
+        ...
+
+
+@runtime_checkable
 class DestinationSchemaInspector(ObjectSchemaInspector, Protocol):
     """Optional destination schema metadata used for verification and upsert checks."""
 

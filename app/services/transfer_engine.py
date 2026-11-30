@@ -10,7 +10,7 @@ import os
 import re
 import struct
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Literal, TypeVar, cast
 
 import polars as pl
@@ -659,9 +659,27 @@ def execute_transfer(
     destination_resolver: Callable[[str], DestinationWriter] | None = None,
     route_policy: Callable[[str, str], bool] | None = None,
     writer_policy: Callable[[str], bool] | None = None,
+    diagnostic_limits: Mapping[str, int] | None = None,
+    diagnostic_authorization_check: Callable[[], None] | None = None,
     clock: Clock = system_clock,
     sleeper: Sleeper = system_sleep,
 ) -> None:
+    if diagnostic_limits is not None:
+        max_rows = diagnostic_limits.get("rows")
+        max_bytes = diagnostic_limits.get("bytes")
+        if (
+            type(max_rows) is not int
+            or type(max_bytes) is not int
+            or not 1 <= max_rows <= 10_000
+            or not 1 <= max_bytes <= 20_971_520
+        ):
+            raise ConnectorError(
+                TransferErrorCode.PERMISSION_DENIED,
+                "The accepted diagnostic transfer limits are invalid.",
+                retryable=False,
+            )
+    else:
+        max_rows = max_bytes = None
     is_route_allowed = route_policy or route_allowed
     is_writer_enabled = writer_policy or (
         lambda provider: writer_enabled(provider, settings=settings)
@@ -825,6 +843,8 @@ def execute_transfer(
     session = None
     destination_committed = False
     try:
+        if diagnostic_authorization_check is not None:
+            diagnostic_authorization_check()
         pipeline_runs.append_event(
             db,
             run,
@@ -853,6 +873,14 @@ def execute_transfer(
                 )
             scanned_rows += int(extracted_batch.row_count)
             scanned_bytes += int(extracted_batch.byte_count)
+            if (max_rows is not None and scanned_rows > max_rows) or (
+                max_bytes is not None and scanned_bytes > max_bytes
+            ):
+                raise ConnectorError(
+                    TransferErrorCode.SOURCE_LIMIT_EXCEEDED,
+                    "The diagnostic fixture exceeded its approved row or byte limit.",
+                    retryable=False,
+                )
             if scanned_bytes > settings.pipeline_max_source_bytes:
                 raise ConnectorError(
                     TransferErrorCode.SOURCE_LIMIT_EXCEEDED,
@@ -1117,6 +1145,8 @@ def execute_transfer(
         if cancel_requested():
             pipeline_runs.cancel_claimed_run(db, run, lease_token=lease_token)
             return
+        if diagnostic_authorization_check is not None:
+            diagnostic_authorization_check()
 
         pipeline_runs.transition(
             db,
@@ -1145,6 +1175,8 @@ def execute_transfer(
                     db, run, lease_token=lease_token, destination=destination, session=session
                 )
                 return
+            if diagnostic_authorization_check is not None:
+                diagnostic_authorization_check()
             if (clock() - started).total_seconds() > settings.pipeline_max_run_seconds:
                 raise ConnectorError(
                     TransferErrorCode.RUN_TIMEOUT, "The run exceeded its time limit."
@@ -1229,6 +1261,8 @@ def execute_transfer(
                 db, run, lease_token=lease_token, destination=destination, session=session
             )
             return
+        if diagnostic_authorization_check is not None:
+            diagnostic_authorization_check()
         manifest = destination.finalize(session)
         destination_committed = True
         destination_rows_after = _destination_row_count(

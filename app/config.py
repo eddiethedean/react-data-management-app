@@ -98,6 +98,9 @@ class ConfigDefaults:
     pipeline_run_retention_days: int = 90
     pipeline_event_retention_days: int = 30
     diagnostic_run_retention_days: int = 30
+    # Versioned, deployment-owned allowlist for diagnostic scratch access.
+    # Empty by default: live diagnostic writes require an explicit operator map.
+    diagnostic_scratch_approvals: str = "[]"
     pipeline_sensitive_metadata_markers: str = "sensitive,pii,phi,ssn,cui,confidential,restricted"
     pipeline_enable_postgres_writer: bool = True
     pipeline_enable_mss_writer: bool = True
@@ -294,6 +297,9 @@ class Settings(BaseSettings):
     )
     diagnostic_run_retention_days: int = Field(
         default=CONFIG_DEFAULTS.diagnostic_run_retention_days, ge=1, le=730
+    )
+    diagnostic_scratch_approvals: str = Field(
+        default=CONFIG_DEFAULTS.diagnostic_scratch_approvals, max_length=100_000
     )
     pipeline_event_retention_days: int = Field(
         default=CONFIG_DEFAULTS.pipeline_event_retention_days, ge=1, le=365

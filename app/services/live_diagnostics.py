@@ -35,6 +35,7 @@ from app.domain.locators import DatabricksTableLocator, PostgresTableLocator
 from app.logging_config import log_event
 from app.models import (
     LiveDiagnosticChild,
+    LiveDiagnosticPreview,
     LiveDiagnosticResource,
     LiveDiagnosticRun,
     PipelineDefinition,
@@ -610,6 +611,8 @@ def prepare_diagnostic_child(
     run: LiveDiagnosticRun,
     check_key: str,
     pipeline_definition_id: str,
+    preview_id: str | None = None,
+    settings: Settings | None = None,
 ) -> LiveDiagnosticChild:
     """Persist deterministic dispatch intent before the caller enqueues a pipeline run."""
     worker_token = run.worker_token
@@ -638,8 +641,58 @@ def prepare_diagnostic_child(
         )
     )
     if child is not None:
-        if child.pipeline_definition_id != pipeline_definition_id or child.user_id != run.user_id:
+        if (
+            child.pipeline_definition_id != pipeline_definition_id
+            or child.user_id != run.user_id
+            or child.preview_id != preview_id
+        ):
             raise ValueError("The diagnostic child does not match its persisted dispatch intent.")
+        if child.preview_id is not None:
+            from app.config import get_settings
+            from app.services.diagnostic_scratch import (
+                require_current_preview,
+                require_preview_matches_pipeline,
+                scratch_approvals,
+            )
+
+            authority = settings or get_settings()
+            preview = require_current_preview(
+                db,
+                preview_id=child.preview_id,
+                user_id=run.user_id,
+                settings=authority,
+                allow_expired_linked_run=True,
+            )
+            definition = db.get(PipelineDefinition, pipeline_definition_id)
+            approval = next(
+                (
+                    item
+                    for item in scratch_approvals(authority)
+                    if item.approval_id == preview.approval_id
+                ),
+                None,
+            )
+            if (
+                definition is None
+                or approval is None
+                or run.approval_digest != preview.approval_digest
+                or run.credential_bindings_json != preview.bindings_json
+                or preview.accepted_suite_id not in {None, run.id}
+            ):
+                raise ValueError("The diagnostic child preview binding is no longer current.")
+            require_preview_matches_pipeline(
+                preview,
+                approval=approval,
+                user_id=run.user_id,
+                source_provider=definition.source_provider,
+                source_locator=json.loads(definition.source_locator_json or "{}"),
+                destination_provider=definition.destination_provider,
+                destination_locator=json.loads(definition.destination_locator_json or "{}"),
+                write_mode=definition.write_mode,
+                destination_create=definition.destination_create,
+            )
+        elif run.approval_digest is not None:
+            raise ValueError("The diagnostic suite's accepted preview binding is required.")
         return child
     if run.cancel_requested_at is not None or (
         run.deadline_at is not None and run.deadline_at <= utcnow()
@@ -659,6 +712,52 @@ def prepare_diagnostic_child(
         raise ValueError("The diagnostic pipeline definition is unavailable.")
     if definition.diagnostic_suite_id not in {None, run.id}:
         raise ValueError("The diagnostic pipeline belongs to another suite.")
+    preview = None
+    if preview_id is not None:
+        from app.config import get_settings
+        from app.services.diagnostic_scratch import (
+            require_current_preview,
+            require_preview_matches_pipeline,
+            scratch_approvals,
+        )
+
+        authority = settings or get_settings()
+        preview = require_current_preview(
+            db,
+            preview_id=preview_id,
+            user_id=run.user_id,
+            settings=authority,
+        )
+        if preview.status != "accepted" or preview.accepted_suite_id not in {None, run.id}:
+            raise ValueError("Accept an unexpired preview before dispatching its transfer.")
+        approval = next(
+            (
+                item
+                for item in scratch_approvals(authority)
+                if item.approval_id == preview.approval_id
+            ),
+            None,
+        )
+        if approval is None:
+            raise ValueError("The operator scratch approval is no longer available.")
+        require_preview_matches_pipeline(
+            preview,
+            approval=approval,
+            user_id=run.user_id,
+            source_provider=definition.source_provider,
+            source_locator=json.loads(definition.source_locator_json or "{}"),
+            destination_provider=definition.destination_provider,
+            destination_locator=json.loads(definition.destination_locator_json or "{}"),
+            write_mode=definition.write_mode,
+            destination_create=definition.destination_create,
+        )
+        if run.approval_digest not in {None, preview.approval_digest}:
+            raise ValueError("The diagnostic suite is already bound to another preview.")
+        run.approval_snapshot_json = approval.model_dump_json()
+        run.approval_digest = preview.approval_digest
+        run.credential_bindings_json = preview.bindings_json
+    elif run.approval_digest is not None:
+        raise ValueError("The diagnostic suite's accepted preview binding is required.")
     definition.diagnostic_suite_id = run.id
     definition.diagnostic_check_key = check_key
     child = LiveDiagnosticChild(
@@ -668,6 +767,7 @@ def prepare_diagnostic_child(
         pipeline_definition_id=pipeline_definition_id,
         idempotency_token=token,
         dispatch_state="prepared",
+        preview_id=preview.id if preview is not None else None,
     )
     db.add(child)
     try:
@@ -680,7 +780,11 @@ def prepare_diagnostic_child(
                 LiveDiagnosticChild.check_key == check_key,
             )
         )
-        if child is None or child.pipeline_definition_id != pipeline_definition_id:
+        if (
+            child is None
+            or child.pipeline_definition_id != pipeline_definition_id
+            or child.preview_id != (preview.id if preview is not None else None)
+        ):
             raise ValueError(
                 "The diagnostic dispatch intent conflicts with another request."
             ) from None
@@ -697,6 +801,8 @@ def dispatch_diagnostic_child(
     catalog: CatalogAccess,
     enqueue: Callable[[str, str, str], PipelineRun],
     csv_source_schema: ObjectSchema | None = None,
+    preview_id: str | None = None,
+    settings: Settings | None = None,
 ) -> PipelineRun | None:
     """Persist dispatch intent, run ordinary preflight, then use idempotent enqueue."""
     expected_worker_token = run.worker_token
@@ -707,12 +813,16 @@ def dispatch_diagnostic_child(
         provider=pipeline.destination_provider.casefold(),
         resource_identity=target_identity,
         legacy_resource_identity=diagnostic_target_identity(pipeline),
+        exclude_run_id=run.id,
+        exclude_preview_id=preview_id,
     )
     child = prepare_diagnostic_child(
         db,
         run=run,
         check_key=check_key,
         pipeline_definition_id=pipeline.id,
+        preview_id=preview_id,
+        settings=settings,
     )
     existing = find_diagnostic_child_run(db, child)
     if existing is not None:
@@ -787,6 +897,39 @@ def dispatch_diagnostic_child(
         if not finalized:
             raise DiagnosticLeaseLost()
         raise DiagnosticDeadlineExpired()
+    if child.preview_id is not None:
+        from app.config import get_settings
+        from app.services.diagnostic_scratch import (
+            create_resource_intent,
+            require_current_preview,
+        )
+
+        authority = settings or get_settings()
+        preview = require_current_preview(
+            db,
+            preview_id=child.preview_id,
+            user_id=run.user_id,
+            settings=authority,
+        )
+        if preview.status != "accepted" or preview.accepted_suite_id not in {None, run.id}:
+            raise ValueError("The accepted diagnostic preview is already linked elsewhere.")
+        preview.accepted_suite_id = run.id
+        destination = json.loads(preview.target_locator_json)
+        create_resource_intent(
+            db,
+            run_id=run.id,
+            check_key=check_key,
+            provider=pipeline.destination_provider.casefold(),
+            kind="pipeline_destination",
+            intent={
+                "preview_id": preview.id,
+                "target_locator": destination,
+                "write_mode": pipeline.write_mode,
+            },
+            binding_digest=preview.approval_digest,
+            resource_identity=preview.resource_identity,
+            preview_id=preview.id,
+        )
     result = execute_dml(
         db,
         update(LiveDiagnosticChild)
@@ -1142,14 +1285,15 @@ def _record_uncertain_diagnostic_target(
 ) -> None:
     if pipeline is None:
         return
+    from app.services.diagnostic_scratch import ACTIVE_RESOURCE_STATES
+
     identity = _diagnostic_resource_identity(pipeline, connection_identity)
+    preview = db.get(LiveDiagnosticPreview, child.preview_id) if child.preview_id else None
     existing = db.scalar(
         select(LiveDiagnosticResource).where(
             LiveDiagnosticResource.run_id == child.run_id,
             LiveDiagnosticResource.check_key == child.check_key,
-            LiveDiagnosticResource.state.in_(
-                ("uncertain", "reconciliation_required", "manual_cleanup")
-            ),
+            LiveDiagnosticResource.state.in_(ACTIVE_RESOURCE_STATES),
         )
     )
     if existing is None:
@@ -1161,12 +1305,17 @@ def _record_uncertain_diagnostic_target(
                 resource_kind="pipeline_destination",
                 resource_intent="diagnostic destination write",
                 resource_identity=identity,
+                approval_digest=preview.approval_digest if preview else None,
+                preview_id=child.preview_id,
                 state="reconciliation_required",
             )
         )
     else:
         existing.resource_identity = identity
         existing.state = "reconciliation_required"
+        if preview is not None:
+            existing.approval_digest = preview.approval_digest
+            existing.preview_id = preview.id
 
 
 def _set_diagnostic_child_check(
@@ -1525,7 +1674,11 @@ def require_diagnostic_target_available(
     provider: str,
     resource_identity: str,
     legacy_resource_identity: str | None = None,
+    exclude_run_id: str | None = None,
+    exclude_preview_id: str | None = None,
 ) -> None:
+    from app.services.diagnostic_scratch import ACTIVE_RESOURCE_STATES
+
     if (
         legacy_resource_identity
         and resource_identity == legacy_resource_identity
@@ -1548,7 +1701,7 @@ def require_diagnostic_target_available(
         )
     else:
         identity_clause = LiveDiagnosticResource.resource_identity == resource_identity
-    held = db.scalar(
+    resource_query = (
         select(LiveDiagnosticResource.id)
         .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
         .where(
@@ -1557,14 +1710,25 @@ def require_diagnostic_target_available(
             # fingerprints were persisted. Keep them fail-closed for the same
             # credential owner while new holds are endpoint-scoped.
             identity_clause,
-            LiveDiagnosticResource.state.in_(
-                ("uncertain", "reconciliation_required", "manual_cleanup")
-            ),
+            LiveDiagnosticResource.state.in_(ACTIVE_RESOURCE_STATES),
         )
-        .limit(1)
     )
-    if held is not None:
+    if exclude_run_id:
+        resource_query = resource_query.where(LiveDiagnosticResource.run_id != exclude_run_id)
+    if db.scalar(resource_query.limit(1)) is not None:
         raise ValueError("The diagnostic target is held for reconciliation.")
+
+    preview_query = select(LiveDiagnosticPreview.id).where(
+        LiveDiagnosticPreview.provider == provider,
+        LiveDiagnosticPreview.resource_identity == resource_identity,
+        LiveDiagnosticPreview.status.in_({"previewed", "accepted"}),
+        LiveDiagnosticPreview.expires_at > utcnow(),
+        LiveDiagnosticPreview.accepted_suite_id.is_(None),
+    )
+    if exclude_preview_id:
+        preview_query = preview_query.where(LiveDiagnosticPreview.id != exclude_preview_id)
+    if db.scalar(preview_query.limit(1)) is not None:
+        raise ValueError("The diagnostic target is reserved by an active preview.")
 
 
 def list_diagnostic_resources(
@@ -1596,8 +1760,19 @@ def resolve_diagnostic_resource(
     )
     if resource is None:
         raise LookupError("Diagnostic resource not found.")
-    if resource.state in {"uncertain", "reconciliation_required", "manual_cleanup"}:
+    if resource.state in {
+        "planned",
+        "creating",
+        "created",
+        "cleanup_due",
+        "cleaning",
+        "cleanup_failed",
+        "uncertain",
+        "reconciliation_required",
+        "manual_cleanup",
+    }:
         resource.state = "resolved"
+        resource.cleanup_status = "removed"
         child = db.scalar(
             select(LiveDiagnosticChild).where(
                 LiveDiagnosticChild.run_id == resource.run_id,
@@ -1630,6 +1805,8 @@ def resolve_diagnostic_resource(
 def prune_diagnostic_history(
     db: Session, *, retention_days: int = 30, now: datetime | None = None
 ) -> int:
+    from app.services.diagnostic_scratch import TERMINAL_RESOURCE_STATES
+
     cutoff = (now or utcnow()) - timedelta(days=retention_days)
     runs = db.scalars(
         select(LiveDiagnosticRun).where(
@@ -1644,7 +1821,7 @@ def prune_diagnostic_history(
             select(LiveDiagnosticResource.id)
             .where(
                 LiveDiagnosticResource.run_id == run.id,
-                LiveDiagnosticResource.state.not_in(("removed", "resolved")),
+                LiveDiagnosticResource.state.not_in(TERMINAL_RESOURCE_STATES),
             )
             .limit(1)
         )
@@ -1662,6 +1839,14 @@ def prune_diagnostic_history(
             continue
         db.delete(run)
         removed += 1
+    stale_previews = db.scalars(
+        select(LiveDiagnosticPreview).where(
+            LiveDiagnosticPreview.expires_at < cutoff,
+            LiveDiagnosticPreview.accepted_suite_id.is_(None),
+        )
+    ).all()
+    for preview in stale_previews:
+        db.delete(preview)
     db.commit()
     return removed
 

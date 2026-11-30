@@ -140,6 +140,56 @@ def enqueue_run(
             raise LookupError("That diagnostic pipeline is no longer available.")
     elif diagnostic_child_id is not None:
         raise LookupError("That pipeline is no longer available.")
+    if diagnostic_child is not None and diagnostic_child.preview_id is not None:
+        from app.config import get_settings
+        from app.services.diagnostic_scratch import (
+            require_current_preview,
+            require_preview_matches_pipeline,
+            scratch_approvals,
+        )
+
+        settings = get_settings()
+        preview = require_current_preview(
+            db,
+            preview_id=diagnostic_child.preview_id,
+            user_id=user.id,
+            settings=settings,
+            allow_expired_linked_run=True,
+        )
+        if (
+            diagnostic_suite is None
+            or diagnostic_suite.approval_digest != preview.approval_digest
+            or diagnostic_suite.credential_bindings_json != preview.bindings_json
+            or preview.accepted_suite_id != diagnostic_suite.id
+        ):
+            raise LookupError("That diagnostic preview binding is no longer available.")
+        approval = next(
+            (
+                item
+                for item in scratch_approvals(settings)
+                if item.approval_id == preview.approval_id
+            ),
+            None,
+        )
+        if approval is None:
+            raise LookupError("That diagnostic preview approval is no longer available.")
+        require_preview_matches_pipeline(
+            preview,
+            approval=approval,
+            user_id=user.id,
+            source_provider=snapshot.source_provider,
+            source_locator=snapshot.source.model_dump(mode="json", by_alias=True),
+            destination_provider=snapshot.destination_provider,
+            destination_locator=snapshot.destination.model_dump(mode="json", by_alias=True),
+            write_mode=locked_pipeline.write_mode,
+            destination_create=locked_pipeline.destination_create,
+        )
+    elif (
+        diagnostic_child is not None
+        and diagnostic_suite is not None
+        and (diagnostic_suite.approval_digest is not None)
+    ):
+        raise LookupError("That diagnostic suite requires its accepted preview binding.")
     if idempotency_token:
         existing = db.scalar(
             select(PipelineRun).where(
@@ -165,6 +215,8 @@ def enqueue_run(
             db, user_id=user.id, pipeline=locked_pipeline
         ),
         legacy_resource_identity=diagnostic_target_identity(locked_pipeline),
+        exclude_run_id=diagnostic_suite_id,
+        exclude_preview_id=(diagnostic_child.preview_id if diagnostic_child else None),
     )
     from app.services.destination_identity import destination_connection_identity
 

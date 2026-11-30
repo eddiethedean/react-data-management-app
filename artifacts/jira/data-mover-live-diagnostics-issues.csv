@@ -59,22 +59,36 @@ Acceptance criteria
 "2026-11-16","Story","CDO-5042","Data Mover: Approve and isolate scratch resources","","CDO-5030","As a deployment operator, I want writes confined to approved fixtures and scratch namespaces so diagnostics can run on live connections safely.
 
 Rollout: 2 · Verified smoke transfer
-Dependencies: CDO-5037 (LD-2)","- A handcrafted request cannot use an arbitrary database schema, table, Foundry folder or dataset, or Databricks workspace.
-- Rotation, deletion, or role revocation prevents new affected work, requests safe cancellation of active work, and keeps unresolved resources recorded.
-- The server binds the accepted preview to its validated inputs and detects stale selections before dispatch.
-- Cleanup removes only tracked targets with confirmed identity. Uncertain and manual cleanup have explicit statuses and recovery instructions.",""
-"2026-11-16","Task","LD-3-T01","Data Mover: Configure approved connections, fixtures, and scratch namespaces","","CDO-5042","Bind operator-controlled mappings to expected endpoint and resource identities. Fail closed for write suites with missing mappings.
+Dependencies: CDO-5037 (LD-2)
+Delivery boundary: Provide the approval, preview, allocation and cleanup foundation and exercise it in isolated scenarios. The first live verified transfer is LD-5.","- Operator-controlled mappings constrain fixture reads and scratch writes to approved endpoint and resource identities for PostgreSQL, MSS, MCS-COP and Databricks; missing or invalid mappings block affected transfer work.
+- Rotation, deletion, approval change or role revocation prevents new affected work, requests safe cancellation of active work, and keeps unresolved resources recorded.
+- The server binds the accepted preview to its validated inputs, reuses the allocation on duplicate submission, and detects stale selections before dispatch.
+- Cleanup removes only tracked targets with confirmed identity. Uncertain and manual cleanup have explicit statuses and recovery instructions; unresolved evidence and holds survive retention.
+- Existing connection checks continue to work without scratch approval; live diagnostic transfer launch remains gated until LD-5.",""
+"2026-11-16","Task","LD-3-T01","Data Mover: Configure approved connections, fixtures, and scratch namespaces","","CDO-5042","Define a typed, versioned operator-controlled approval manifest in deployment settings. Resolve actual saved connection identities and validate exact fixture selectors, allowed namespaces, write modes, limits and cleanup policies with existing typed locators and provider gates. Document configuration with a synthetic example.
 
-Done when: A handcrafted request cannot use an arbitrary database schema, table, Foundry folder or dataset, or Databricks workspace.","","3h 15m"
-"2026-11-16","Task","LD-3-T02","Data Mover: Bind diagnostics to the initiating administrator and credential revisions","","CDO-5042","Recheck role, ownership, and secret slot revision at each credential resolution, including the worker, readback, and cleanup.
+Acceptance criteria
+- Missing, invalid, ambiguous or mismatched approval blocks affected transfer work while existing connection checks remain available.
+- PostgreSQL approval includes database and schema; MSS/MCS-COP approval includes endpoint, dataset RID, branch and any authorized provisioning folder; Databricks approval includes workspace, catalog/schema and compute configuration.
+- Source fixture selectors are explicit and versioned. Existing provider capabilities and write gates remain enforced.","","3h 15m"
+"2026-11-16","Task","LD-3-T02","Data Mover: Bind diagnostics to the initiating administrator and credential revisions","","CDO-5042","Persist a durable owner, approval revision, exact scenario and credential slot ID/revision binding without secret values. Reuse the credential revision resolver in preflight, dispatch, worker execution, readback and cleanup. Revalidate role, ownership, approval and the actual resolved generation immediately before new provider side effects; use LD-2 cancellation and recovery mechanisms.
 
-Done when: Rotation, deletion, or role revocation prevents new affected work, requests safe cancellation of active work, and keeps unresolved resources recorded.","","4h 15m"
-"2026-11-16","Task","LD-3-T03","Data Mover: Allocate scenario targets and preview live side effects","","CDO-5042","Generate unique scenario resource names and show fixture reads, scratch writes, compute consent, and cleanup behavior before starting.
+Acceptance criteria
+- Credential rotation, deletion/recreation, owner revocation and approval change between preview, queue, worker claim or cleanup block new affected mutations and request safe cancellation.
+- An in-flight child is retained and its actual or uncertain outcome is recorded; restart cannot silently retarget the scenario or switch credentials.
+- Migration preserves existing diagnostics and holds. Ordinary pipeline authorization and execution are unaffected.","","4h 15m"
+"2026-11-16","Task","LD-3-T03","Data Mover: Allocate scenario targets and preview live side effects","","CDO-5042","Generate valid, unique server-side target names and persist the exact allocation. Add a mounted Diagnostics preview using approved aliases and fixed scenario choices. Show fixture reads, scratch writes, staging, limits, compute startup consent and cleanup expectations. Bind confirmation to an owner-scoped, expiring server-side preview and stable submission key.
 
-Done when: The server binds the accepted preview to its validated inputs and detects stale selections before dispatch.","","2h 30m"
-"2026-11-16","Task","LD-3-T04","Data Mover: Track scratch ownership and reconcile cleanup","","CDO-5042","Persist resource intent before creation, capture stable remote identity where available, and verify the expected resource before deleting.
+Acceptance criteria
+- Preview performs no provider writes or compute starts and describes any startup prerequisite.
+- The accepted preview is tied to the validated approval, fixture, credential revisions and locators. Changed or expired unaccepted previews cannot dispatch; an identical accepted submission returns the same suite and resource allocation.
+- Admin/owner checks, CSRF, mounted navigation, busy state and desktop light/dark themes work. Live transfer launch remains gated until LD-5.","","2h 30m"
+"2026-11-16","Task","LD-3-T04","Data Mover: Track scratch ownership and reconcile cleanup","","CDO-5042","Extend the existing resource ledger with durable intent, exact internal target binding, confirmed identity, cleanup outcome and child reference. Record intent before creation or staging, integrate provider commit/abort evidence, and verify ownership and identity before bounded cleanup. Reuse LD-2 reconciliation and retention; use manual cleanup where a safe provider delete is unavailable.
 
-Done when: Cleanup removes only tracked targets with confirmed identity. Uncertain and manual cleanup have explicit statuses and recovery instructions.","","3h 45m"
+Acceptance criteria
+- Isolated successful cleanup removes only the confirmed suite-created resource; identity mismatch, unsupported delete and permission failures preserve the resource and record recovery instructions.
+- Cancellation, restart or uncertain creation/publication/cleanup keeps a durable obligation and prevents affected target reuse; repeating cleanup or reconciliation is safe.
+- Unresolved obligations and linked evidence survive retention. Transfer, verification and cleanup outcomes are distinct, and a hold is released only after the required review and reconciliation.","","3h 45m"
 "2026-11-16","Story","LD-4","Data Mover: Copy a sanitized support report","","CDO-5030","As an administrator, I want a plain text report to share with developers so they can diagnose failures without access to NIPR.
 
 Rollout: 1 · Connection checks

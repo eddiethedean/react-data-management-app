@@ -227,6 +227,9 @@ class LiveDiagnosticRun(Base):
     worker_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     mode: Mapped[str] = mapped_column(String(16), default="live")
+    approval_snapshot_json: Mapped[str] = mapped_column(Text, default="{}")
+    approval_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    credential_bindings_json: Mapped[str] = mapped_column(Text, default="{}")
     checks_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -271,6 +274,7 @@ class LiveDiagnosticChild(Base):
     )
     idempotency_token: Mapped[str] = mapped_column(String(64))
     dispatch_state: Mapped[str] = mapped_column(String(24), default="prepared")
+    preview_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -279,6 +283,9 @@ class LiveDiagnosticResource(Base):
     """Tracked diagnostic scratch resources and unresolved cleanup obligations."""
 
     __tablename__ = "live_diagnostic_resources"
+    __table_args__ = (
+        Index("ix_live_diagnostic_resource_identity_state", "resource_identity", "state"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     run_id: Mapped[str] = mapped_column(
@@ -289,9 +296,52 @@ class LiveDiagnosticResource(Base):
     resource_kind: Mapped[str] = mapped_column(String(32))
     resource_intent: Mapped[str] = mapped_column(Text)
     resource_identity: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approval_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    preview_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    remote_identity: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cleanup_status: Mapped[str] = mapped_column(String(32), default="not_started")
     state: Mapped[str] = mapped_column(String(24), default="planned", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class LiveDiagnosticPreview(Base):
+    """Owner and approval-bound preview of a future diagnostic scenario."""
+
+    __tablename__ = "live_diagnostic_previews"
+    __table_args__ = (
+        Index("ix_live_diagnostic_previews_owner_created", "user_id", "created_at"),
+        Index("ix_live_diagnostic_previews_expiry", "expires_at"),
+        Index(
+            "ix_live_diagnostic_previews_resource_hold",
+            "resource_identity",
+            "status",
+            "expires_at",
+        ),
+        UniqueConstraint("user_id", "submission_key", name="uq_live_diagnostic_preview_submission"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    approval_id: Mapped[str] = mapped_column(String(64))
+    approval_digest: Mapped[str] = mapped_column(String(64))
+    scenario_id: Mapped[str] = mapped_column(String(64))
+    submission_key: Mapped[str] = mapped_column(String(64))
+    request_digest: Mapped[str] = mapped_column(String(64))
+    provider: Mapped[str] = mapped_column(String(32))
+    bindings_json: Mapped[str] = mapped_column(Text)
+    target_locator_json: Mapped[str] = mapped_column(Text)
+    resource_identity: Mapped[str] = mapped_column(String(64), index=True)
+    preflight_json: Mapped[str] = mapped_column(Text, default="{}")
+    preview_digest: Mapped[str] = mapped_column(String(64), unique=True)
+    status: Mapped[str] = mapped_column(String(24), default="previewed")
+    accepted_suite_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("live_diagnostic_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class EmailOutbox(Base):

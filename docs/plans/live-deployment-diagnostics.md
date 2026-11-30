@@ -61,6 +61,196 @@ uses for cancellation and recovery. T05 uses the resulting recovery state to dec
 records can expire. Use isolated fixtures for transfer acceptance. LD-3 owns approved live
 scratch setup and provider cleanup, and LD-5 owns the first verified live transfer.
 
+### Data Mover: Approve and isolate scratch resources (LD-3)
+
+[CDO-5042](https://idstjira.socom.mil/jira/browse/CDO-5042) · Depends on CDO-5037 (LD-2) ·
+**13h 45m** of the existing 100-hour epic. LD-3 is the next implementation increment.
+
+**User outcome:** A deployment operator can approve the precise resources that diagnostic
+transfers may read or change. An administrator can see a validated preview of those resources
+and understand why a scenario is blocked, what compute might start, and how cleanup will be
+handled. The suite cannot substitute another endpoint, connection, fixture, or destination after
+approval. Unresolved resources remain available for review.
+
+#### Implementation baseline and story boundary
+
+- LD-2 already supplies the durable suite, child enqueue token, lease, cancellation, retention,
+  and destination reconciliation hold in [live_diagnostics.py](../../app/services/live_diagnostics.py).
+  Extend these records and the normal queue; do not introduce a second runner.
+- The existing [destination identity service](../../app/services/destination_identity.py)
+  fingerprints PostgreSQL endpoints. Expand the approval contract for Foundry and Databricks;
+  a provider or locator name alone does not establish an approved endpoint. Preserve the
+  conservative behavior of existing destination holds.
+- The readiness runner already checks credential revisions and supports consented Databricks
+  startup. A diagnostic transfer needs equivalent checks in catalog preflight, enqueue,
+  [worker claim](../../app/worker.py), transfer, readback, and cleanup.
+- Deliver the approval, preview, allocation, and cleanup lifecycle with isolated synthetic
+  scenarios. Keep live diagnostic transfer dispatch disabled until LD-5 supplies its fixed
+  CSV fixture, expected schema and values, bounded readback, and end-to-end acceptance.
+  LD-6 adds the other live route and write-mode scenarios; LD-4 completes the support export.
+
+| Task | Original estimate | Implementation focus |
+| --- | ---: | --- |
+| LD-3-T01 · Configure approved connections, fixtures, and scratch namespaces | 3h 15m | Operator settings, typed mappings and provider identity checks |
+| LD-3-T02 · Bind diagnostics to the initiating administrator and credential revisions | 4h 15m | Durable authorization, credential generation checks and safe cancellation |
+| LD-3-T03 · Allocate scenario targets and preview live side effects | 2h 30m | Server-generated targets, bound preview and mounted admin UI |
+| LD-3-T04 · Track scratch ownership and reconcile cleanup | 3h 45m | Resource lifecycle, identity-checked cleanup, retention and reconciliation |
+| **Total** | **13h 45m** | Existing estimates and task scope preserved |
+
+#### LD-3-T01 · Configure approved connections, fixtures, and scratch namespaces
+
+1. Add a typed, versioned, deployment-controlled approval manifest to
+   [Settings](../../app/config.py). Default to no approved scratch resources; document its
+   schema and a synthetic example in [configuration](../configuration.md) and the example
+   environment file. Keep configuration separate from user-saved credentials. A Diagnostics
+   administrator selects approved aliases, never supplies a new approval or an arbitrary locator.
+2. Each approval identifies the provider slot, canonical endpoint, applicable source or
+   destination role, permitted fixture or namespace, permitted scenario/write modes, identity
+   evidence, limits, and cleanup policy. Source fixtures use exact selectors and a versioned
+   synthetic manifest; wildcard source selection is not supported. Validate the manifest before
+   offering a preview; missing, ambiguous, disabled, or invalid approval blocks the affected
+   scenario without preventing ordinary connection checks.
+3. Use the existing [typed locators](../../app/domain/locators.py), composed connector registry,
+   and provider feature gates. Resolve identity from the initiating administrator's actual saved
+   connection and fresh provider metadata when available. Require the app to establish the
+   identity before accepting a destination; do not treat a display name or cached catalog
+   result as sufficient proof.
+
+   | Provider | Approval boundary |
+   | --- | --- |
+   | CSV | Built-in fixture ID/version and schema contract; no arbitrary user upload. |
+   | PostgreSQL | Canonical server/port/database identity, exact dedicated schema, approved source table when applicable, and a separately allocated target table. Exclude the app's own database resources. |
+   | MSS / MCS-COP | Separate provider and normalized Foundry endpoint, exact approved dataset RID and branch, selected fixture files or permitted new scratch filename; dataset provisioning requires an independently approved folder identity and existing creation gate. |
+   | Databricks | Workspace identity, exact catalog and schema, approved source table/object identity and approved compute configuration; retain existing live writer, metadata, publication, and compute-start gates. |
+
+4. Apply approval checks to both preparation and dispatch, including the scope of intermediate
+   provider staging or provisioned resources. Reject unknown provider operations and unsupported
+   cleanup policies rather than widening the namespace. A missing provider capability is a
+   blocked or unsupported result, with an operator-readable reason.
+
+**Acceptance:** Valid synthetic mappings resolve to typed fixtures and namespaces. Missing,
+malformed, changed, or mismatched endpoint/resource approvals fail closed. Ordinary
+readiness checks still work when approvals are absent. Provider gates cannot be overridden
+by an administrator's scenario selection.
+
+#### LD-3-T02 · Bind diagnostics to the initiating administrator and credential revisions
+
+1. Extend the durable suite/child records in [models.py](../../app/models.py) with a versioned
+   approval snapshot or internal approval reference plus digest, owner ID, exact scenario
+   identity, and credential slot ID/revision for each remote provider. Persist only non-secret
+   binding data. Migrate without changing legacy readiness results or dropping existing holds.
+2. Reuse `decrypt_user_credentials_for_run_with_revision` in
+   [secrets.py](../../app/services/secrets.py). Apply the diagnostic authorization contract to
+   every resolution (including injected resolver paths), verify that the actual decrypted
+   generation matches the recorded slot/revision, and check current administrator role,
+   active account, approval version, endpoint and resource identity. CSV needs no saved
+   credential slot. Two roles using one provider still bind to their intended fixtures/targets.
+3. Enforce the persisted binding in `prepare_diagnostic_child`, `dispatch_diagnostic_child`,
+   normal enqueue and worker execution. Revalidate after restart and immediately before
+   provider side effects, including compute startup, staging, publication and cleanup.
+   Use the existing cancellation/lease callbacks at safe checkpoints when already-resolved
+   credentials become stale; request child cancellation and stop admitting dependent checks.
+   In-flight remote calls may still settle; retain their actual or uncertain destination impact.
+4. On revocation, rotation, deletion or approval changes, block affected new work and resume
+   only previously authorized read-only work that is still valid. Resolve already committed
+   child references through LD-2's idempotency mechanism. Never silently switch credentials
+   or re-target a running diagnostic. Cleanup requiring a changed credential or approval
+   becomes an explicit operator reconciliation obligation.
+
+**Acceptance:** Check credential replacement, same-endpoint rotation, removal/recreation,
+role revocation and approval change between preview, enqueue, worker claim, publication and
+cleanup. A stale binding cannot authorize a new remote mutation. Cancellation preserves the
+existing child and actual/uncertain resource outcome. Ordinary pipelines retain existing
+credential and authorization behavior.
+
+#### LD-3-T03 · Allocate scenario targets and preview live side effects
+
+1. Generate scenario IDs and target names on the server from the suite/preview ID and
+   versioned scenario key. Use bounded, valid provider names; make names unique between
+   scenarios, suites and deployments sharing a scratch namespace. Persist the exact
+   allocation so retries and restarts reuse it. Require absence for a new target; prepare
+   append/replace/upsert cases only against that scenario's tracked fixtures.
+2. Add a preview flow to the mounted [Diagnostics routes](../../app/ui/routes/diagnostics.py).
+   Display approved source fixture and version, source/destination aliases, exact in-app
+   resource locations, write mode, staging/provisioning and cleanup expectations, row/byte
+   limits, and whether Databricks compute may start. Preview uses bounded read-only checks
+   and requests neither compute startup nor data mutations. If readiness needs startup,
+   show it as a prerequisite and explain the existing saved-connection consent and gate.
+3. Bind the preview to its owner, approved manifest revision, mode, scenario/fixture version,
+   credential revisions, exact locators, side effects, expiry and submission key. Persist
+   the canonical input server-side under an opaque preview ID. Require admin authorization
+   and CSRF protection on confirmation; revalidate the binding and current gates at admission
+   and dispatch. An identical retry of an accepted submission returns the same suite, even
+   after completion or preview expiry; changed inputs or an expired unaccepted preview require
+   a fresh preview. Preserve the one-active-suite constraint and existing busy handling.
+4. Keep the current connection-check action and history working without scratch setup.
+   Show missing approval or permission, pending prerequisites, and the LD-5 availability
+   boundary explicitly. Keep resource names and internal binding data in the authorized
+   deployment UI only; extend report allowlisting with stable status/reason codes as needed.
+
+**Acceptance:** Preview accurately describes the allocation and possible effects. Reopening
+or replaying a valid submission does not create another target or child. Stale, expired or
+different-owner previews cannot authorize a transfer. Validate mounted navigation, CSRF,
+busy state, and the preview in both desktop themes. The live transfer launch remains
+unavailable until the smoke scenario and its release gate are implemented.
+
+#### LD-3-T04 · Track scratch ownership and reconcile cleanup
+
+1. Extend `LiveDiagnosticResource` to distinguish durable intent, creation in progress,
+   confirmed ownership, cleanup due/in progress, cleaned, manual cleanup, and reconciliation
+   required. Store exact internal locator, endpoint/approval binding, owning suite/check,
+   child reference, stable remote identity where supported, and safe outcome codes.
+   Make resource intent unique per scenario and resource purpose; record it before any
+   remote creation, staging, or publication. Preserve existing LD-2 holds on migration.
+2. Integrate the ledger with the normal provider write lifecycle and its commit/abort
+   evidence. Persist confirmed identity following provider creation or publication. A
+   lost response, interrupted creation, or ambiguous publication remains unresolved
+   until provider evidence establishes the result; a matching name alone proves neither
+   creation nor ownership. Recover the same intent and never automatically repeat a write
+   with an unknown outcome.
+3. Implement a bounded cleanup contract with provider-specific capability checks.
+   For PostgreSQL, verify the exact approved schema, endpoint, table identity and recorded
+   ownership before removing a suite-created table. For Foundry and Databricks, use
+   provider-supported, identity-checked cleanup only where available; otherwise record
+   manual cleanup with precise in-deployment instructions. Do not remove a shared fixture,
+   parent namespace, sibling file, or resource whose original identity cannot be confirmed.
+4. Reuse LD-2's target holds, resource UI, reconciliation review and retention.
+   Ensure active or unresolved obligations also protect their linked suite/child evidence,
+   even when history expires. Keep transfer, verification and cleanup statuses independent.
+   Allow the owning administrator to record an explicit manual reconciliation after
+   verification of the affected provider resource and linked pipeline review; if the
+   initiating administrator loses access, retain evidence for an authorized operator
+   recovery procedure rather than clearing the hold. Record resolution and release the
+   hold only when all obligations for that target are settled.
+
+**Acceptance:** Exercise isolated provider fixtures for successful cleanup, unsupported
+delete, permission failure, replacement of a target by another object, cancellation, and
+restart around creation/cleanup outcomes. Only the original confirmed suite resource can
+be removed; failed or uncertain cleanup remains visible, blocks reuse of the affected
+target, and survives both retention passes. Repeated cleanup/reconciliation is safe.
+
+#### Delivery and acceptance evidence
+
+Implement T01 first so the other tasks share the same approval contract. T02 establishes
+durable authorization, T03 uses it to bind the preview and persist allocations, and T04
+uses the resulting binding and allocations for creation and cleanup tracking. Introduce
+ledger intent before enabling any isolated scenario mutation. Keep the LD-2 queue,
+retention, and cancellation regression coverage throughout.
+
+| Evidence | Environment |
+| --- | --- |
+| Manifest parsing, provider identity/locator matching, disabled/missing mappings, credential and role changes | Unit and application integration tests |
+| Bound preview, single submission, admin ownership and mounted routes, desktop dark/light review | UI and route tests, local desktop |
+| Durable intent/child dispatch, restart, cancellation, identity checked cleanup and retention/holds | Isolated PostgreSQL integration and simulated Foundry/Databricks connector tests |
+| Operator installs approved manifest, saves their connections and reviews the intended scratch mapping | NIPR Posit Connect; operator confirmation pending access |
+| Real CSV transfer, verified readback and successful cleanup | LD-5 acceptance on Posit Connect; not an LD-3 success claim |
+
+Document the operator settings and recovery behavior and add the CDO-5042 story guide when
+the feature is implemented. Verify normal connection diagnostics and normal pipeline authoring
+and execution are unaffected. Run the repository's local quality checks and CI matrix as
+part of implementation acceptance. Record actual Connect observations separately from local
+and CI evidence; no NIPR connection credentials or customer data are needed in development.
+
 ## Administrator workflow
 
 1. Save and test your own provider credentials in **Connections**. Diagnostics lists all enabled

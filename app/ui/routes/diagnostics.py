@@ -17,7 +17,13 @@ from hedron_core import NodeLike
 from starlette.responses import Response
 
 from app.dependencies import AdminAuth, DbSession, RequireCsrf, SettingsDep
-from app.models import LiveDiagnosticRun
+from app.models import LiveDiagnosticPreview, LiveDiagnosticRun, utcnow
+from app.services.diagnostic_scratch import (
+    cleanup_tracked_resource,
+    create_scratch_preview,
+    require_current_preview,
+    scratch_approvals,
+)
 from app.services.live_diagnostics import (
     DiagnosticRunBusy,
     active_diagnostic_run,
@@ -34,6 +40,7 @@ from app.services.live_diagnostics import (
     request_diagnostic_cancel,
     resolve_diagnostic_resource,
 )
+from app.services.secrets import decrypt_user_credentials_for_run_with_revision
 from app.ui.design_system import surface_card
 from app.ui.forms import csrf_hidden
 from app.ui.http import render_authenticated_view
@@ -145,6 +152,182 @@ _RESULT_MESSAGES = {
 }
 
 
+def _scratch_setup(request: Request, settings, preview, *, csrf_token: str):
+    approvals = scratch_approvals(settings)
+    if not approvals:
+        return surface_card(
+            Stack(
+                Text("Approved diagnostic scratch connections"),
+                Text(
+                    "No scratch mapping is configured. An operator must add a valid "
+                    "DIAGNOSTIC_SCRATCH_APPROVALS manifest before an administrator can preview a transfer."
+                ),
+                gap="sm",
+            )
+        )
+    choices = [
+        html.option(
+            f"{item.approval_id} · {item.provider} · {item.cleanup} cleanup",
+            value=item.approval_id,
+        )
+        for item in approvals
+    ]
+    children = [
+        Text("Preview an approved diagnostic target"),
+        Text(
+            "This preview uses the built-in synthetic CSV fixture and allocates a unique target "
+            "inside an operator-approved namespace. Previewing does not write data or start compute. "
+            "The transfer launch is delivered in the next story."
+        ),
+        Form(
+            csrf_hidden(csrf_token),
+            html.input(
+                type="hidden",
+                name="submission_key",
+                value=str(uuid.uuid4()),
+            ),
+            html.label("Approved destination", for_="diagnostic-scratch-approval"),
+            html.select(
+                *choices, id="diagnostic-scratch-approval", name="approval_id", required=True
+            ),
+            Button("Create preview", type="submit", variant="secondary"),
+            action=form_action(request, "/admin/diagnostics/scratch/preview"),
+            method="post",
+        ),
+    ]
+    if preview is not None:
+        try:
+            target = json.loads(preview.target_locator_json)
+            bindings = json.loads(preview.bindings_json)
+            preflight = json.loads(preview.preflight_json)
+        except (TypeError, ValueError):
+            target = {}
+            bindings = {}
+            preflight = {}
+        if preview.provider == "postgres":
+            target_label = f"{target.get('schema', '')}.{target.get('table', '')}"
+            staging_label = (
+                f"PostgreSQL temporary table dm_stage_<run-id> in {target.get('schema', '')}; "
+                "removed with the transfer transaction."
+            )
+        elif preview.provider in {"mss", "mcscop"}:
+            target_label = (
+                f"dataset {target.get('dataset_rid', '')} · branch {target.get('branch', '')} · "
+                f"file {target.get('file_name', '')}"
+            )
+            staging_label = "Temporary Parquet file in the deployment's private transfer spool."
+        else:
+            target_label = (
+                f"{target.get('catalog', '')}.{target.get('schema', '')}.{target.get('table', '')} "
+                f"· workspace {target.get('workspace_id', '')}"
+            )
+            staging_label = (
+                f"Private staging schema {settings.pipeline_databricks_staging_schema} · "
+                "table data_mover_<run-id>."
+            )
+        source = bindings.get("source_locator", {})
+        if isinstance(source, dict) and source.get("fixture_id") == "ld3-synthetic-v1":
+            source_label = (
+                f"Built-in CSV fixture {source.get('fixture_id')} · version {source.get('version')}"
+            )
+        else:
+            source_label = f"Approved {bindings.get('source_provider', 'source')} fixture"
+        limits = bindings.get("limits", {})
+        rows = limits.get("rows", "unknown") if isinstance(limits, dict) else "unknown"
+        byte_limit = limits.get("bytes", "unknown") if isinstance(limits, dict) else "unknown"
+        permission = preflight.get("write_permission", {})
+        permission_status = (
+            permission.get("status", "not checked")
+            if isinstance(permission, dict)
+            else "not checked"
+        )
+        if permission_status == "passed":
+            permission_label = "Scratch namespace create permission: verified without writing."
+        elif permission_status == "failed":
+            permission_label = "Scratch namespace create permission: failed."
+        else:
+            permission_label = (
+                "Scratch write permission: not tested. The transfer checks it when it writes."
+            )
+        check_labels = []
+        for name in (
+            "connection",
+            "compute",
+            "namespace",
+            "staging",
+            "target",
+            "write_permission",
+        ):
+            value = preflight.get(name, {})
+            if isinstance(value, dict):
+                status_value = str(value.get("status", "not checked")).replace("_", " ")
+                code = value.get("code")
+                check_labels.append(
+                    f"{name.replace('_', ' ').title()}: {status_value}"
+                    + (f" ({code})" if code else "")
+                )
+        compute = (
+            f"{bindings.get('destination_compute_kind', '')} · "
+            f"{bindings.get('destination_compute_id', '')}"
+            if preview.provider == "databricks"
+            else "No compute is started by previewing."
+        )
+        children.extend(
+            [
+                Text(f"Preview status: {preview.status}"),
+                Text(f"Scenario: {preview.scenario_id}"),
+                Text(f"Source: {source_label}"),
+                Text(f"Approved target: {target_label}"),
+                Text("Write mode: create a new scratch target."),
+                Text(f"Transfer limit: {rows} rows and {byte_limit} bytes."),
+                Text(f"Staging: {staging_label}"),
+                Text(f"Cleanup: {bindings.get('cleanup', 'unknown')}"),
+                Text(f"Compute: {compute}"),
+                Text(permission_label),
+                Text("Read-only checks: " + " · ".join(check_labels)),
+                *(
+                    [
+                        Text(
+                            "Acceptance is unavailable because the connection, namespace, "
+                            "or target checks did not pass."
+                        )
+                    ]
+                    if preview.status == "blocked"
+                    else []
+                ),
+                Text(f"Preview expires: {preview.expires_at.isoformat()} UTC"),
+            ]
+        )
+        if preview.status == "previewed" and preview.expires_at > utcnow():
+            children.append(
+                Form(
+                    csrf_hidden(csrf_token),
+                    Button("Accept this preview", type="submit", variant="primary"),
+                    action=form_action(
+                        request, f"/admin/diagnostics/scratch/previews/{preview.id}/accept"
+                    ),
+                    method="post",
+                )
+            )
+        elif preview.status == "previewed":
+            children.append(
+                Text("This preview expired. Create a new preview before accepting a target.")
+            )
+        elif (
+            preview.status == "accepted"
+            and preview.expires_at <= utcnow()
+            and preview.accepted_suite_id is None
+        ):
+            children.append(
+                Text(
+                    "This accepted preview expired before dispatch. Create and accept a new preview."
+                )
+            )
+        elif preview.status == "accepted":
+            children.append(Text("Preview accepted. A diagnostic transfer is not started by LD-3."))
+    return surface_card(Stack(*children, gap="md"))
+
+
 def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> None:
     @app.page(
         "/admin/diagnostics",
@@ -167,6 +350,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
         db: DbSession,
         settings: SettingsDep,
         run_id: str = "",
+        preview_id: str = "",
         notice: str = "",
     ) -> Response:
         request.state.hedron_authenticated = True
@@ -175,6 +359,18 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
         deployment_run = deployment_diagnostic_run(db)
         deployment_busy = deployment_run is not None and deployment_run.user_id != auth.user.id
         runs = list_diagnostic_runs(db, user_id=auth.user.id)
+        preview = None
+        if preview_id:
+            from sqlalchemy import select
+
+            from app.models import LiveDiagnosticPreview
+
+            preview = db.scalar(
+                select(LiveDiagnosticPreview).where(
+                    LiveDiagnosticPreview.id == preview_id,
+                    LiveDiagnosticPreview.user_id == auth.user.id,
+                )
+            )
         selected = None
         if run_id:
             try:
@@ -216,6 +412,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                     gap="md",
                 )
             ),
+            _scratch_setup(request, settings, preview, csrf_token=auth.session.csrf_token),
             _run_overview(request, selected, csrf_token=auth.session.csrf_token),
             *(
                 [
@@ -273,6 +470,96 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                 "Cache-Control": "no-store",
                 "Content-Disposition": 'attachment; filename="data-mover-readiness-report.txt"',
             },
+        )
+
+    @app.action(
+        "/admin/diagnostics/scratch/preview",
+        fragment_regions=(MAIN_PANEL, TOAST_HOST, REQUEST_FEEDBACK),
+        include_in_schema=False,
+    )
+    async def diagnostics_scratch_preview(
+        request: Request,
+        auth: AdminAuth,
+        db: DbSession,
+        settings: SettingsDep,
+        _csrf: RequireCsrf,
+        approval_id: Annotated[str, FormField(max_length=64)],
+        submission_key: Annotated[str, FormField(max_length=64)],
+    ) -> Response:
+        approval = next(
+            (item for item in scratch_approvals(settings) if item.approval_id == approval_id),
+            None,
+        )
+        if approval is None:
+            raise HTTPException(
+                status_code=409, detail="The operator scratch approval is unavailable."
+            )
+        try:
+            credentials, secret_id, revision = decrypt_user_credentials_for_run_with_revision(
+                db,
+                settings,
+                user=auth.user,
+                provider=approval.provider,
+                request=request,
+                purpose="diagnostic_scratch_preview",
+            )
+            preview, _ = create_scratch_preview(
+                db,
+                user_id=auth.user.id,
+                settings=settings,
+                approval_id=approval_id,
+                submission_key=submission_key,
+                scenario_id="csv-smoke-v1",
+                destination_credentials=credentials,
+                destination_secret_id=secret_id,
+                destination_revision=revision.isoformat(),
+                source_provider="csv",
+                source_locator={"fixture_id": "ld3-synthetic-v1", "version": "1"},
+            )
+        except (PermissionError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            from app.services.secrets import SecretStorageError
+
+            if isinstance(exc, SecretStorageError):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Save and test this provider connection before previewing.",
+                ) from exc
+            raise
+        return RedirectResponse(
+            redirect_path(request, f"/admin/diagnostics?preview_id={preview.id}"),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    @app.action(
+        "/admin/diagnostics/scratch/previews/{preview_id}/accept",
+        fragment_regions=(MAIN_PANEL, TOAST_HOST, REQUEST_FEEDBACK),
+        include_in_schema=False,
+    )
+    async def diagnostics_scratch_preview_accept(
+        request: Request,
+        preview_id: str,
+        auth: AdminAuth,
+        db: DbSession,
+        settings: SettingsDep,
+        _csrf: RequireCsrf,
+    ) -> Response:
+        try:
+            preview = require_current_preview(
+                db, preview_id=preview_id, user_id=auth.user.id, settings=settings
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="Diagnostic preview not found") from exc
+        except (PermissionError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        # LD-3 persists operator approval. LD-5 attaches the first executable transfer.
+        if preview.status == "previewed":
+            preview.status = "accepted"
+            db.commit()
+        return RedirectResponse(
+            redirect_path(request, f"/admin/diagnostics?preview_id={preview.id}"),
+            status_code=status.HTTP_303_SEE_OTHER,
         )
 
     @app.action(
@@ -368,6 +655,72 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             raise HTTPException(status_code=404, detail="Diagnostic resource not found") from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        run = owned_diagnostic_run(db, run_id=resource.run_id, user_id=auth.user.id)
+        return RedirectResponse(
+            redirect_path(request, f"/admin/diagnostics?run_id={run.id}"),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    @app.action(
+        "/admin/diagnostics/resources/{resource_id}/cleanup",
+        fragment_regions=(MAIN_PANEL, DIAGNOSTIC_RESOURCES, TOAST_HOST),
+        include_in_schema=False,
+    )
+    async def diagnostics_resource_cleanup(
+        request: Request,
+        resource_id: str,
+        auth: AdminAuth,
+        db: DbSession,
+        settings: SettingsDep,
+        _csrf: RequireCsrf,
+    ) -> Response:
+        from sqlalchemy import select
+
+        from app.models import LiveDiagnosticPreview, LiveDiagnosticResource
+
+        resource = db.scalar(
+            select(LiveDiagnosticResource)
+            .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
+            .where(
+                LiveDiagnosticResource.id == resource_id,
+                LiveDiagnosticRun.user_id == auth.user.id,
+            )
+        )
+        if resource is None or resource.preview_id is None:
+            raise HTTPException(status_code=404, detail="Diagnostic resource not found")
+        preview = db.get(LiveDiagnosticPreview, resource.preview_id)
+        if preview is None or preview.provider != "postgres":
+            raise HTTPException(status_code=409, detail="Safe automatic cleanup is unavailable.")
+        try:
+            credentials, secret_id, revision = decrypt_user_credentials_for_run_with_revision(
+                db,
+                settings,
+                user=auth.user,
+                provider=preview.provider,
+                request=request,
+                purpose="diagnostic_scratch_cleanup",
+            )
+            cleanup_tracked_resource(
+                db,
+                resource_id=resource_id,
+                user_id=auth.user.id,
+                settings=settings,
+                destination_credentials=credentials,
+                destination_secret_id=secret_id,
+                destination_revision=revision.isoformat(),
+                expected_approval_digest=preview.approval_digest,
+            )
+        except (PermissionError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            from app.services.secrets import SecretStorageError
+
+            if isinstance(exc, SecretStorageError):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Save and test the approved PostgreSQL connection before cleanup.",
+                ) from exc
+            raise
         run = owned_diagnostic_run(db, run_id=resource.run_id, user_id=auth.user.id)
         return RedirectResponse(
             redirect_path(request, f"/admin/diagnostics?run_id={run.id}"),
@@ -867,23 +1220,67 @@ def _diagnostic_resources(
     unresolved = [
         resource
         for resource in resources
-        if resource.state in {"uncertain", "reconciliation_required", "manual_cleanup"}
+        if resource.state not in {"removed", "resolved", "cleanup_not_required", "failed"}
     ]
     if not unresolved:
         return html.div(id=DIAGNOSTIC_RESOURCES.id if include_region else None)
     rows = []
     for resource in unresolved:
-        rows.append(
-            Stack(
-                Inline(
-                    Text(resource.resource_intent),
-                    Badge(resource.state.replace("_", " "), tone="warning"),
-                    gap="sm",
-                ),
-                Text(
-                    f"Provider: {resource.provider}. Verify the resource in the provider and "
-                    "complete any required cleanup before releasing this hold."
-                ),
+        preview = (
+            db.get(LiveDiagnosticPreview, resource.preview_id) if resource.preview_id else None
+        )
+        try:
+            cleanup_is_automatic = bool(
+                preview and json.loads(preview.bindings_json).get("cleanup") == "automatic"
+            )
+            target = json.loads(preview.target_locator_json) if preview else {}
+            if resource.provider == "postgres":
+                target_label = f"Target: {target.get('schema', '')}.{target.get('table', '')}"
+            elif resource.provider in {"mss", "mcscop"}:
+                target_label = (
+                    f"Target: {target.get('dataset_rid', '')} · {target.get('branch', '')} · "
+                    f"{target.get('file_name', '')}"
+                )
+            elif resource.provider == "databricks":
+                target_label = (
+                    f"Target: {target.get('workspace_id', '')} · {target.get('catalog', '')}."
+                    f"{target.get('schema', '')}.{target.get('table', '')}"
+                )
+            else:
+                target_label = "Target: details unavailable"
+        except (TypeError, ValueError):
+            cleanup_is_automatic = False
+            target_label = "Target: details unavailable"
+        try:
+            json.loads(resource.resource_intent)
+            intent_label = "Diagnostic scratch destination"
+        except (TypeError, ValueError):
+            intent_label = resource.resource_intent
+        children = [
+            Inline(
+                Text(intent_label),
+                Badge(resource.state.replace("_", " "), tone="warning"),
+                gap="sm",
+            ),
+            Text(target_label),
+            Text(
+                f"Provider: {resource.provider}. Verify the resource in the provider and "
+                "complete any required cleanup before releasing this hold."
+            ),
+            Text(f"Cleanup status: {resource.cleanup_status.replace('_', ' ')}"),
+        ]
+        if resource.state in {
+            "planned",
+            "creating",
+            "created",
+            "cleanup_due",
+            "cleaning",
+            "cleanup_failed",
+            "uncertain",
+            "reconciliation_required",
+            "manual_cleanup",
+        }:
+            children.append(
                 Form(
                     csrf_hidden(csrf_token),
                     html.label(
@@ -893,18 +1290,37 @@ def _diagnostic_resources(
                             value="yes",
                             required=True,
                         ),
-                        " I verified the destination and completed required cleanup.",
+                        " I verified this exact target and completed cleanup, or confirmed that it is absent.",
                     ),
-                    Button("Release destination hold", type="submit"),
+                    Button(
+                        "Confirm cleanup and release target",
+                        type="submit",
+                        variant="secondary",
+                    ),
                     action=form_action(
                         request,
                         f"/admin/diagnostics/resources/{resource.id}/resolve",
                     ),
                     method="post",
-                ),
-                gap="sm",
+                )
             )
-        )
+        if (
+            resource.provider == "postgres"
+            and cleanup_is_automatic
+            and resource.state in {"created", "cleanup_due", "cleaning", "cleanup_failed"}
+        ):
+            children.append(
+                Form(
+                    csrf_hidden(csrf_token),
+                    Button("Retry safe PostgreSQL cleanup", type="submit", variant="secondary"),
+                    action=form_action(
+                        request,
+                        f"/admin/diagnostics/resources/{resource.id}/cleanup",
+                    ),
+                    method="post",
+                )
+            )
+        rows.append(Stack(*children, gap="sm"))
     return html.div(
         surface_card(
             Stack(

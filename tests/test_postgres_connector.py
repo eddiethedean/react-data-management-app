@@ -1873,6 +1873,9 @@ class _CursorStub:
         if self.fail_execute:
             raise psycopg.ProgrammingError("forced DDL failure")
 
+    def fetchone(self):
+        return ("123456",)
+
 
 class _ConnectionStub:
     def __init__(self, *, fail_execute: bool = False, fail_commit: bool = False) -> None:
