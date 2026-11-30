@@ -22,6 +22,7 @@ from app.services.live_diagnostics import (
     DiagnosticRunBusy,
     active_diagnostic_run,
     create_diagnostic_run,
+    deployment_diagnostic_run,
     diagnostic_check_counts,
     diagnostic_checks_for_display,
     diagnostic_run_status,
@@ -166,10 +167,13 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
         db: DbSession,
         settings: SettingsDep,
         run_id: str = "",
+        notice: str = "",
     ) -> Response:
         request.state.hedron_authenticated = True
         reconcile_stale_diagnostic_runs(db, user_id=auth.user.id)
         active = active_diagnostic_run(db, user_id=auth.user.id)
+        deployment_run = deployment_diagnostic_run(db)
+        deployment_busy = deployment_run is not None and deployment_run.user_id != auth.user.id
         runs = list_diagnostic_runs(db, user_id=auth.user.id)
         selected = None
         if run_id:
@@ -203,6 +207,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                             active,
                             runs,
                             selected_run_id=selected.id if selected else None,
+                            deployment_busy=deployment_busy,
                         ),
                         action=form_action(request, "/admin/diagnostics/run"),
                         method="post",
@@ -212,11 +217,23 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                 )
             ),
             _run_overview(request, selected, csrf_token=auth.session.csrf_token),
-            surface_card(_diagnostic_history(request, runs, selected.id if selected else None)),
-            _run_checks(selected),
+            *(
+                [
+                    html.div(
+                        "Your request was not queued because another diagnostic suite was running. Start a new run when the button is available.",
+                        role="status",
+                        aria={"live": "polite"},
+                        data={"diagnostic-busy-notice": "true"},
+                    )
+                ]
+                if notice == "run-busy"
+                else []
+            ),
             _diagnostic_resources(
                 request, db, selected, user_id=auth.user.id, csrf_token=auth.session.csrf_token
             ),
+            surface_card(_diagnostic_history(request, runs, selected.id if selected else None)),
+            _run_checks(selected),
             html.div(
                 _run_announcement(selected),
                 id="diagnostic-announcement",
@@ -281,11 +298,22 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                 settings=settings,
                 submission_key=submission_key or str(uuid.uuid4()),
             )
-        except DiagnosticRunBusy as exc:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="A diagnostic suite is already running in this deployment.",
-            ) from exc
+        except DiagnosticRunBusy:
+            message = (
+                "A diagnostic suite is already running in this deployment. "
+                "Your request was not queued. Wait for it to finish, then try again."
+            )
+            if is_htmx_request(request):
+                from app.ui.interactions import interaction_response, ok_fragment
+
+                return await interaction_response(
+                    request,
+                    ok_fragment(None, toast=message, toast_tone="warning", swap="none"),
+                )
+            return RedirectResponse(
+                redirect_path(request, "/admin/diagnostics?notice=run-busy"),
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
         destination = redirect_path(request, f"/admin/diagnostics?run_id={run.id}")
         if is_htmx_request(request):
             from app.ui.interactions import htmx_redirect, interaction_response
@@ -360,17 +388,19 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
         selected_run_id: str = "",
     ):
         request.state.hedron_authenticated = True
-        reconcile_stale_diagnostic_runs(db, user_id=auth.user.id)
+        reconcile_stale_diagnostic_runs(db)
         active = active_diagnostic_run(db, user_id=auth.user.id)
+        deployment_run = deployment_diagnostic_run(db)
+        deployment_busy = deployment_run is not None and deployment_run.user_id != auth.user.id
         runs = list_diagnostic_runs(db, user_id=auth.user.id)
         selected_id = selected_run_id or None
-        next_control_version = _control_version(active, selected_id)
+        next_control_version = _control_version(active, selected_id, deployment_busy)
         next_history_version = _history_version(runs, selected_id)
         oob = []
         if next_history_version != history_version:
             oob.append(
                 OobUpdate(
-                    _diagnostic_history(request, runs, selected_id),
+                    _diagnostic_history(request, runs, selected_id, include_region=False),
                     element_id=DIAGNOSTIC_HISTORY.id,
                     swap="outerHTML",
                 )
@@ -383,6 +413,8 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                         active,
                         runs,
                         selected_run_id=selected_id,
+                        deployment_busy=deployment_busy,
+                        include_region=False,
                     ),
                     element_id=DIAGNOSTIC_CONTROL.id,
                     swap="outerHTML",
@@ -398,6 +430,8 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                         active,
                         runs,
                         selected_run_id=selected_id,
+                        deployment_busy=deployment_busy,
+                        include_region=False,
                     ),
                     element_id=DIAGNOSTIC_CONTROL.id,
                     swap="outerHTML",
@@ -438,7 +472,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
 
         oob = [
             OobUpdate(
-                _run_checks(run),
+                _run_checks(run, include_region=False),
                 element_id=DIAGNOSTIC_CHECKS.id,
                 swap="outerHTML",
             ),
@@ -454,6 +488,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                     run,
                     user_id=auth.user.id,
                     csrf_token=auth.session.csrf_token,
+                    include_region=False,
                 ),
                 element_id=DIAGNOSTIC_RESOURCES.id,
                 swap="outerHTML",
@@ -470,15 +505,32 @@ def _run_control(
     runs: list[LiveDiagnosticRun],
     *,
     selected_run_id: str | None = None,
+    deployment_busy: bool = False,
+    include_region: bool = True,
 ):
     active = run is not None
+    busy_elsewhere = deployment_busy and not active
     button = Button(
-        "Running connection checks…" if active else "Run connection checks",
+        "Running connection checks…"
+        if active
+        else "Diagnostics running in this deployment…"
+        if busy_elsewhere
+        else "Run connection checks",
         type="submit",
-        disabled=active,
+        disabled=active or busy_elsewhere,
         attrs={"data-diagnostic-run-submit": "true"},
     )
     content: list[NodeLike] = [button]
+    if busy_elsewhere:
+        content.append(
+            html.div(
+                Text(
+                    "Another administrator is running checks. This control will be available when they finish."
+                ),
+                role="status",
+                aria={"live": "polite"},
+            )
+        )
     if active and run.id != selected_run_id:
         content.append(
             html.a(
@@ -486,16 +538,15 @@ def _run_control(
                 href=page_href(request, f"/admin/diagnostics?run_id={run.id}"),
             )
         )
-    return html.div(
+    control = html.div(
         Inline(*content, gap="md"),
-        id=DIAGNOSTIC_CONTROL.id,
         data={"diagnostic-selected-run": selected_run_id or ""},
         **hx_attrs(
             request,
             method="get",
             path=(
                 "admin/diagnostics/active?"
-                f"control_version={_control_version(run, selected_run_id)}"
+                f"control_version={_control_version(run, selected_run_id, deployment_busy)}"
                 f"&history_version={_history_version(runs, selected_run_id)}"
                 f"&selected_run_id={selected_run_id or ''}"
             ),
@@ -504,10 +555,21 @@ def _run_control(
             indicator=INDICATOR,
         ),
     )
+    if include_region:
+        return html.div(control, id=DIAGNOSTIC_CONTROL.id)
+    return control
 
 
-def _control_version(run: LiveDiagnosticRun | None, selected_run_id: str | None) -> str:
-    state = (run.id, selected_run_id == run.id) if run is not None else (None, False)
+def _control_version(
+    run: LiveDiagnosticRun | None,
+    selected_run_id: str | None,
+    deployment_busy: bool = False,
+) -> str:
+    state = (
+        run.id if run is not None else None,
+        selected_run_id == run.id if run is not None else False,
+        deployment_busy,
+    )
     return hashlib.sha256(json.dumps(state, separators=(",", ":")).encode()).hexdigest()[:16]
 
 
@@ -520,6 +582,8 @@ def _diagnostic_history(
     request: Request,
     runs: list[LiveDiagnosticRun],
     selected_run_id: str | None,
+    *,
+    include_region: bool = True,
 ):
     items = []
     for run in runs:
@@ -548,7 +612,7 @@ def _diagnostic_history(
             *(items if items else [Text("No diagnostic runs yet.")]),
             gap="sm",
         ),
-        id=DIAGNOSTIC_HISTORY.id,
+        id=DIAGNOSTIC_HISTORY.id if include_region else None,
     )
 
 
@@ -579,10 +643,16 @@ def _run_overview(request: Request, run: LiveDiagnosticRun | None, *, csrf_token
         Text(announcement),
     ]
     if run.status in {"queued", "running", "waiting_child"}:
+        cancelling = run.cancel_requested_at is not None
         children.append(
             Form(
                 csrf_hidden(csrf_token),
-                Button("Cancel diagnostic run", type="submit", variant="secondary"),
+                Button(
+                    "Cancelling diagnostic run…" if cancelling else "Cancel diagnostic run",
+                    type="submit",
+                    variant="secondary",
+                    disabled=cancelling,
+                ),
                 action=form_action(request, f"/admin/diagnostics/runs/{run.id}/cancel"),
                 method="post",
             )
@@ -652,6 +722,13 @@ def _run_announcement(run: LiveDiagnosticRun | None) -> str:
             count for name, count in counts.items() if name not in {"pending", "running"}
         )
         total = sum(counts.values())
+        progress = f"{complete} of {total} checks finished."
+        summary = ", ".join(f"{count} {name}" for name, count in counts.items() if count)
+        if run.cancel_requested_at is not None:
+            return (
+                "Cancellation requested. The current operation is stopping safely. "
+                f"{progress} {summary}."
+            )
         phase = (
             "queued"
             if run.status == "queued"
@@ -659,15 +736,13 @@ def _run_announcement(run: LiveDiagnosticRun | None) -> str:
             if run.status == "waiting_child"
             else "running"
         )
-        summary = ", ".join(f"{count} {name}" for name, count in counts.items() if count)
-        progress = f"{complete} of {total} checks finished."
         return f"Connection checks are {phase}. {progress} {summary}."
     result_status = diagnostic_run_status(run)
     summary = ", ".join(f"{count} {name}" for name, count in counts.items() if count)
     return f"Connection checks {result_status.replace('_', ' ')}. {summary}."
 
 
-def _run_checks(run: LiveDiagnosticRun | None):
+def _run_checks(run: LiveDiagnosticRun | None, *, include_region: bool = True):
     group_keys = (
         ("deployment", "Deployment"),
         ("mss", "MSS"),
@@ -679,7 +754,7 @@ def _run_checks(run: LiveDiagnosticRun | None):
     if run is None:
         return html.div(
             surface_card(Text("Run the checks to see individual connection results.")),
-            id=DIAGNOSTIC_CHECKS.id,
+            id=DIAGNOSTIC_CHECKS.id if include_region else None,
         )
     checks = diagnostic_checks_for_display(run)
     groups = []
@@ -773,7 +848,7 @@ def _run_checks(run: LiveDiagnosticRun | None):
         groups.append(html.section(Stack(html.h2(heading), *results, gap="md")))
     return html.div(
         surface_card(Stack(*groups, gap="lg")),
-        id=DIAGNOSTIC_CHECKS.id,
+        id=DIAGNOSTIC_CHECKS.id if include_region else None,
     )
 
 
@@ -784,9 +859,10 @@ def _diagnostic_resources(
     *,
     user_id: str,
     csrf_token: str,
+    include_region: bool = True,
 ):
     if run is None:
-        return html.div(id=DIAGNOSTIC_RESOURCES.id)
+        return html.div(id=DIAGNOSTIC_RESOURCES.id if include_region else None)
     resources = list_diagnostic_resources(db, run_id=run.id, user_id=user_id)
     unresolved = [
         resource
@@ -794,7 +870,7 @@ def _diagnostic_resources(
         if resource.state in {"uncertain", "reconciliation_required", "manual_cleanup"}
     ]
     if not unresolved:
-        return html.div(id=DIAGNOSTIC_RESOURCES.id)
+        return html.div(id=DIAGNOSTIC_RESOURCES.id if include_region else None)
     rows = []
     for resource in unresolved:
         rows.append(
@@ -840,6 +916,6 @@ def _diagnostic_resources(
                 *rows,
                 gap="md",
             ),
-            id=DIAGNOSTIC_RESOURCES.id,
+            id=DIAGNOSTIC_RESOURCES.id if include_region else None,
         )
     )

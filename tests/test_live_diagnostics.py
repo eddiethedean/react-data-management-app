@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app import APP_VERSION
 from app.database import SessionLocal
 from app.models import (
+    LiveDiagnosticChild,
     LiveDiagnosticResource,
     LiveDiagnosticRun,
     PipelineCatalogCache,
@@ -272,10 +273,28 @@ def test_legacy_gap_status_is_displayed_separately_from_failures() -> None:
             [{"key": "mss.connection", "status": "failed", "code": "permission_denied"}]
         ),
     )
+    deadline_run = LiveDiagnosticRun(
+        id="diagnostic-deadline-run",
+        user_id="diagnostic-admin",
+        app_version=APP_VERSION,
+        status="completed_with_failures",
+        mode="live",
+        checks_json=json.dumps(
+            [
+                {
+                    "key": "postgres.catalog",
+                    "status": "skipped",
+                    "code": "diagnostic_deadline_expired",
+                }
+            ]
+        ),
+    )
 
     assert diagnostic_run_status(gap_run) == "completed_with_gaps"
     assert "Run status: completed_with_gaps" in format_readiness_report(gap_run)
     assert diagnostic_run_status(failed_run) == "completed_with_failures"
+    assert diagnostic_run_status(deadline_run) == "completed_with_failures"
+    assert "Run status: completed_with_failures" in format_readiness_report(deadline_run)
 
     legacy_missing_foundry = LiveDiagnosticRun(
         id="diagnostic-foundry-gap-run",
@@ -487,6 +506,14 @@ def test_queued_diagnostic_fragment_renders_polling_root(client) -> None:
     assert "hx-swap-oob" in terminal.text
     assert "diagnostic-announcement" in terminal.text
     assert "succeeded" in terminal.text
+    assert terminal.text.count('id="diagnostic-checks"') == 1
+    assert terminal.text.count('id="diagnostic-resources"') == 1
+
+    busy_notice = client.get("/admin/diagnostics?notice=run-busy")
+    assert busy_notice.status_code == 200
+    assert 'data-diagnostic-busy-notice="true"' in busy_notice.text
+    ordinary_page = client.get("/admin/diagnostics")
+    assert 'data-diagnostic-busy-notice="true"' not in ordinary_page.text
 
 
 def test_cancel_diagnostic_run_is_owner_only_and_csrf_protected(client, make_user) -> None:
@@ -527,6 +554,45 @@ def test_cancel_diagnostic_run_is_owner_only_and_csrf_protected(client, make_use
         follow_redirects=False,
     )
     assert forbidden.status_code == 404
+
+
+def test_cancel_request_is_visible_while_the_active_check_stops(client) -> None:
+    from app.config import get_settings
+    from app.services.live_diagnostics import create_diagnostic_run
+
+    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    page = client.get("/admin/diagnostics")
+    with SessionLocal() as db:
+        admin = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert admin is not None
+        run = create_diagnostic_run(
+            db,
+            user=admin,
+            settings=get_settings(),
+            submission_key="cancel-progress-feedback",
+        )
+        run.status = "running"
+        run.worker_token = "diagnostic-active-worker"
+        run.started_at = utcnow()
+        run.lease_expires_at = utcnow() + timedelta(minutes=5)
+        db.commit()
+        run_id = run.id
+
+    cancelled = client.post(
+        f"/admin/diagnostics/runs/{run_id}/cancel",
+        data={"csrf_token": csrf_from(page.text)},
+        follow_redirects=False,
+    )
+    assert cancelled.status_code == 303
+    progress = client.get(
+        f"/admin/diagnostics/runs/{run_id}",
+        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run"},
+    )
+
+    assert progress.status_code == 200
+    assert "Cancellation requested. The current operation is stopping safely." in progress.text
+    assert "Cancelling diagnostic run…" in progress.text
+    assert "disabled" in progress.text
 
 
 def test_stale_diagnostic_run_returns_unfinished_checks_to_queue(client) -> None:
@@ -604,6 +670,25 @@ def test_duplicate_start_reuses_active_run_and_history_keeps_active_control(clie
     repeated_run_id = parse_qs(urlparse(repeated.headers["location"]).query)["run_id"][0]
 
     assert repeated_run_id == first_run_id
+    busy = client.post(
+        "/admin/diagnostics/run",
+        data={**form, "submission_key": "different-submission-while-active"},
+        follow_redirects=False,
+    )
+    assert busy.status_code == 303
+    assert parse_qs(urlparse(busy.headers["location"]).query) == {"notice": ["run-busy"]}
+    busy_page = client.get(busy.headers["location"])
+    assert "Running connection checks" in busy_page.text
+    assert 'data-diagnostic-busy-notice="true"' in busy_page.text
+
+    htmx_busy = client.post(
+        "/admin/diagnostics/run",
+        data={**form, "submission_key": "another-active-submission"},
+        headers={"HX-Request": "true", "HX-Target": "#main-panel"},
+    )
+    assert htmx_busy.status_code == 200
+    assert htmx_busy.headers["HX-Reswap"] == "none"
+    assert "A diagnostic suite is already running" in htmx_busy.text
     with SessionLocal() as db:
         run = db.get(LiveDiagnosticRun, first_run_id)
         assert run is not None
@@ -643,6 +728,8 @@ def test_duplicate_start_reuses_active_run_and_history_keeps_active_control(clie
     assert active_fragment.status_code == 200, active_fragment.text
     assert 'id="diagnostic-history"' in active_fragment.text
     assert 'id="diagnostic-run-control"' in active_fragment.text
+    assert active_fragment.text.count('id="diagnostic-history"') == 1
+    assert active_fragment.text.count('id="diagnostic-run-control"') == 1
     assert (
         f"run_id={second_run_id}" in client.get(f"/admin/diagnostics?run_id={second_run_id}").text
     )
@@ -1263,6 +1350,13 @@ def test_submission_key_is_idempotent_and_admission_is_deployment_wide(make_user
         with pytest.raises(DiagnosticRunBusy):
             create_diagnostic_run(
                 db,
+                user=admin,
+                settings=get_settings(),
+                submission_key="different-submission-while-active",
+            )
+        with pytest.raises(DiagnosticRunBusy):
+            create_diagnostic_run(
+                db,
                 user=other_admin,
                 settings=get_settings(),
                 submission_key="submission-2",
@@ -1277,6 +1371,170 @@ def test_submission_key_is_idempotent_and_admission_is_deployment_wide(make_user
             ).id
             == first.id
         )
+
+
+def test_submission_key_created_during_admission_is_reused(access_app, monkeypatch) -> None:
+    from app.config import get_settings
+    from app.services import live_diagnostics as diagnostics
+
+    with SessionLocal() as db:
+        admin = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert admin is not None
+
+        def create_competing_run(session, *, user_id: str):
+            run = LiveDiagnosticRun(
+                user_id=user_id,
+                app_version=APP_VERSION,
+                status="queued",
+                active_slot="deployment",
+                submission_key="concurrent-idempotent-submission",
+                checks_json="[]",
+            )
+            session.add(run)
+            session.commit()
+            session.refresh(run)
+            return run
+
+        monkeypatch.setattr(diagnostics, "active_diagnostic_run", create_competing_run)
+        reused = diagnostics.create_diagnostic_run(
+            db,
+            user=admin,
+            settings=get_settings(),
+            submission_key="concurrent-idempotent-submission",
+        )
+
+    assert reused.submission_key == "concurrent-idempotent-submission"
+    assert reused.status == "queued"
+
+
+def test_deployment_busy_control_disables_and_recovers_for_other_admin(client, make_user) -> None:
+    from app.config import get_settings
+    from app.services.live_diagnostics import create_diagnostic_run
+    from app.ui.routes.diagnostics import _control_version, _history_version
+
+    other_admin = make_user(
+        "diagnostic-deployment-busy-admin@example.gov",
+        password=ADMIN_PASSWORD,
+        roles=("administrator",),
+    )
+    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    initial_page = client.get("/admin/diagnostics")
+    with SessionLocal() as db:
+        owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert owner is not None
+        run = create_diagnostic_run(
+            db,
+            user=owner,
+            settings=get_settings(),
+            submission_key="deployment-busy-control",
+        )
+        run_id = run.id
+
+    client.post(
+        "/logout",
+        data={"csrf_token": csrf_from(initial_page.text)},
+        follow_redirects=False,
+    )
+    web_login(client, other_admin.email, ADMIN_PASSWORD)
+    page = client.get("/admin/diagnostics")
+    assert "Diagnostics running in this deployment" in page.text
+    assert "This control will be available when they finish" in page.text
+
+    with SessionLocal() as db:
+        run = db.get(LiveDiagnosticRun, run_id)
+        assert run is not None
+        run.status = "succeeded"
+        run.active_slot = None
+        run.finished_at = utcnow()
+        db.commit()
+
+    cleared = client.get(
+        "/admin/diagnostics/active",
+        params={
+            "control_version": _control_version(None, None, deployment_busy=True),
+            "history_version": _history_version([], None),
+        },
+        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run-control"},
+    )
+    assert cleared.status_code == 200
+    assert 'id="diagnostic-run-control"' in cleared.text
+    assert "Run connection checks" in cleared.text
+    assert "Diagnostics running in this deployment" not in cleared.text
+
+
+def test_diagnostic_history_keeps_unresolved_holds_past_the_recent_run_limit(access_app) -> None:
+    from app.services.live_diagnostics import HISTORY_LIMIT, list_diagnostic_runs
+
+    now = utcnow()
+    old = now - timedelta(days=60)
+    with SessionLocal() as db:
+        admin = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert admin is not None
+        resource_run = LiveDiagnosticRun(
+            user_id=admin.id,
+            app_version=APP_VERSION,
+            submission_key="history-resource-hold",
+            status="completed_with_failures",
+            active_slot=None,
+            finished_at=old,
+            created_at=old,
+            checks_json="[]",
+        )
+        child_run = LiveDiagnosticRun(
+            user_id=admin.id,
+            app_version=APP_VERSION,
+            submission_key="history-child-hold",
+            status="completed_with_failures",
+            active_slot=None,
+            finished_at=old + timedelta(seconds=1),
+            created_at=old + timedelta(seconds=1),
+            checks_json="[]",
+        )
+        db.add_all([resource_run, child_run])
+        db.flush()
+        db.add(
+            LiveDiagnosticResource(
+                run_id=resource_run.id,
+                check_key="postgres.write",
+                provider="postgres",
+                resource_kind="table",
+                resource_intent="diagnostic write",
+                resource_identity="review-target",
+                state="manual_cleanup",
+            )
+        )
+        db.add(
+            LiveDiagnosticChild(
+                run_id=child_run.id,
+                user_id=admin.id,
+                check_key="diagnostic.transfer.synthetic",
+                idempotency_token="history-hold-child-token",
+                dispatch_state="uncertain",
+            )
+        )
+        db.add_all(
+            [
+                LiveDiagnosticRun(
+                    user_id=admin.id,
+                    app_version=APP_VERSION,
+                    submission_key=f"history-recent-{index}",
+                    status="succeeded",
+                    active_slot=None,
+                    finished_at=now - timedelta(minutes=index),
+                    created_at=now - timedelta(minutes=index),
+                    checks_json="[]",
+                )
+                for index in range(1, HISTORY_LIMIT + 2)
+            ]
+        )
+        db.commit()
+
+        runs = list_diagnostic_runs(db, user_id=admin.id)
+        run_ids = {run.id for run in runs}
+
+    assert resource_run.id in run_ids
+    assert child_run.id in run_ids
+    assert len(runs) == HISTORY_LIMIT + 2
 
 
 def test_diagnostic_retention_keeps_unresolved_resource_until_resolved(access_app) -> None:
@@ -2631,6 +2889,7 @@ def test_diagnostic_resource_resolution_requires_owner_and_confirmation(client, 
 
     page = client.get(f"/admin/diagnostics?run_id={run.id}")
     assert "Destination review" in page.text
+    assert page.text.index("Destination review") < page.text.index("Deployment")
     assert "I verified the destination" in page.text
     csrf_token = csrf_from(page.text)
 

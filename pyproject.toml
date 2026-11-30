@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "access-registry"
-version = "171127.1"
+version = "301126.0"
 description = "Data Mover — saved pipelines with encrypted user-owned connection credentials (Hedron + HTMX UI)"
 readme = "README.md"
 license = "MIT"

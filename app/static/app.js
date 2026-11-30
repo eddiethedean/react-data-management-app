@@ -417,6 +417,14 @@ function initializeDiagnosticAnnouncements() {
   syncDiagnosticAnnouncement(document.getElementById("diagnostic-run"), {
     announceInitial: true,
   });
+  const busyNotice = document.querySelector('[data-diagnostic-busy-notice="true"]');
+  if (busyNotice) {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("notice") === "run-busy") {
+      url.searchParams.delete("notice");
+      window.history.replaceState(window.history.state, "", url);
+    }
+  }
 }
 
 if (document.readyState === "loading") {
@@ -430,22 +438,25 @@ document.addEventListener("htmx:afterSettle", () => {
 });
 
 let diagnosticControlHadFocus = false;
+function diagnosticControlFor(element) {
+  return element?.closest?.("#diagnostic-run-control") ||
+    (element?.id === "diagnostic-run-control" ? element : null);
+}
+
 document.addEventListener("htmx:beforeRequest", (event) => {
-  if (event.detail.elt?.id !== "diagnostic-run-control") return;
-  diagnosticControlHadFocus = event.detail.elt.contains(document.activeElement);
+  const control = diagnosticControlFor(event.detail.elt);
+  if (!control) return;
+  diagnosticControlHadFocus = control.contains(document.activeElement);
 });
 
 document.addEventListener("htmx:afterRequest", (event) => {
-  if (event.detail.elt?.id === "diagnostic-run-control" && event.detail.xhr.status === 204) {
+  if (diagnosticControlFor(event.detail.elt) && event.detail.xhr.status === 204) {
     diagnosticControlHadFocus = false;
   }
 });
 
 document.addEventListener("htmx:afterSettle", (event) => {
-  if (
-    event.detail.elt?.id !== "diagnostic-run-control" ||
-    !diagnosticControlHadFocus
-  ) return;
+  if (!diagnosticControlFor(event.detail.elt) || !diagnosticControlHadFocus) return;
   diagnosticControlHadFocus = false;
   const control = document.getElementById("diagnostic-run-control");
   requestAnimationFrame(() => {

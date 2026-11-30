@@ -395,11 +395,27 @@ def create_diagnostic_run(
     reconcile_stale_diagnostic_runs(db)
     active = active_diagnostic_run(db, user_id=user.id)
     if active is not None:
-        return active
+        existing = db.scalar(
+            select(LiveDiagnosticRun).where(
+                LiveDiagnosticRun.user_id == user.id,
+                LiveDiagnosticRun.submission_key == submission_key,
+            )
+        )
+        if existing is not None:
+            return existing
+        raise DiagnosticRunBusy()
     deployment_active = db.scalar(
         select(LiveDiagnosticRun.id).where(LiveDiagnosticRun.active_slot == "deployment").limit(1)
     )
     if deployment_active is not None:
+        existing = db.scalar(
+            select(LiveDiagnosticRun).where(
+                LiveDiagnosticRun.user_id == user.id,
+                LiveDiagnosticRun.submission_key == submission_key,
+            )
+        )
+        if existing is not None:
+            return existing
         raise DiagnosticRunBusy()
     planned_checks = [
         {"key": "deployment.database", "label": "Application database", "status": "pending"},
@@ -467,12 +483,42 @@ def create_diagnostic_run(
 
 
 def list_diagnostic_runs(db: Session, *, user_id: str) -> list[LiveDiagnosticRun]:
+    recent_run_ids = (
+        select(LiveDiagnosticRun.id)
+        .where(LiveDiagnosticRun.user_id == user_id)
+        .order_by(LiveDiagnosticRun.created_at.desc())
+        .limit(HISTORY_LIMIT)
+    )
+    unresolved_resource_run_ids = (
+        select(LiveDiagnosticResource.run_id)
+        .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
+        .where(
+            LiveDiagnosticRun.user_id == user_id,
+            LiveDiagnosticResource.state.not_in(("removed", "resolved")),
+        )
+    )
+    unresolved_child_run_ids = (
+        select(LiveDiagnosticChild.run_id)
+        .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticChild.run_id)
+        .where(
+            LiveDiagnosticRun.user_id == user_id,
+            LiveDiagnosticChild.dispatch_state.in_(
+                ("prepared", "dispatching", "linked", "uncertain")
+            ),
+        )
+    )
     return list(
         db.scalars(
             select(LiveDiagnosticRun)
-            .where(LiveDiagnosticRun.user_id == user_id)
+            .where(
+                LiveDiagnosticRun.user_id == user_id,
+                or_(
+                    LiveDiagnosticRun.id.in_(recent_run_ids),
+                    LiveDiagnosticRun.id.in_(unresolved_resource_run_ids),
+                    LiveDiagnosticRun.id.in_(unresolved_child_run_ids),
+                ),
+            )
             .order_by(LiveDiagnosticRun.created_at.desc())
-            .limit(HISTORY_LIMIT)
         ).all()
     )
 
@@ -1919,15 +1965,11 @@ def diagnostic_run_status(run: LiveDiagnosticRun) -> str:
     items = [item for item in checks if isinstance(item, dict)]
     if any(
         item.get("status") == "failed"
-        or item.get("code") in {"diagnostic_worker_failed", "diagnostic_not_run"}
+        or item.get("code")
+        in {"diagnostic_worker_failed", "diagnostic_not_run", "diagnostic_deadline_expired"}
         for item in items
     ):
-        if any(
-            item.get("code") in {"diagnostic_worker_failed", "diagnostic_not_run"} for item in items
-        ):
-            return run.status
-        if any(item.get("status") == "failed" for item in items):
-            return run.status
+        return run.status
     if any(item.get("status") in {"missing", "blocked", "skipped"} for item in items):
         return "completed_with_gaps"
     return run.status
