@@ -41,7 +41,7 @@ routes and write modes. Results show transfer, verification, and cleanup outcome
 | Issue | User benefit | Guide |
 | --- | --- | --- |
 | [CDO-5031](https://idstjira.socom.mil/jira/browse/CDO-5031) | Check saved connections from the deployment and understand readiness results. | [Admin access and live connection checks](live-deployment-diagnostics-admin-access-and-live-connection-checks.md) |
-| LD-2 | Return to a diagnostic run after a refresh or restart without duplicating work. | [Durable diagnostic execution](live-deployment-diagnostics-durable-execution.md) |
+| [CDO-5037](https://idstjira.socom.mil/jira/browse/CDO-5037) (LD-2) | Return to a diagnostic run after a refresh or restart without duplicating work. | [Durable diagnostic execution](live-deployment-diagnostics-durable-execution.md) |
 | LD-3 | Keep diagnostic writes within operator-approved fixtures and scratch locations. | Scratch resource safeguards are planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-approve-and-isolate-scratch-resources-ld-3). |
 | LD-4 | Copy or download a safe report that developers can use to troubleshoot. | Report sharing is planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-copy-a-sanitized-support-report-ld-4). |
 | LD-5 | Prove one small end-to-end transfer and verify its destination rows. | The first smoke transfer is planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-run-and-verify-the-csv-to-postgresql-smoke-transfer-ld-5). |

@@ -11,7 +11,7 @@ copy a sanitized report for developers who cannot access the deployment.
 
 **Sprint goal** Live Connection Diagnostics on Posit Connect
 
-**Sprint scope** CDO-5031 and LD-2, nine tasks totaling **27h 15m** of the **100-hour** epic budget.
+**Sprint scope** CDO-5031 and CDO-5037 (LD-2), nine tasks totaling **27h 15m** of the **100-hour** epic budget.
 
 The sprint demo starts one connection suite from the mounted Connect UI. The administrator can
 see deployment readiness and the results for their saved connections, leave the page, and reopen
@@ -40,7 +40,7 @@ the approved scratch setup and smoke scenario in LD-3 and LD-5. The copyable rep
 Keep operator observations from Connect separate from emulator and CI evidence. If a provider
 or deployment access is unavailable, record which acceptance case remains pending.
 
-### Data Mover: Durable diagnostic execution (LD-2)
+### Data Mover: Durable diagnostic execution (CDO-5037 · LD-2)
 
 CDO-5031 already persists connection check results and renews worker leases while checks run.
 The current admission limit is per administrator, the start request schedules execution, and
@@ -207,7 +207,7 @@ real connectors.
 
 | Increment | Jira stories | Release evidence |
 | --- | --- | --- |
-| Live connection diagnostics | CDO-5031 and LD-2 | Meet the current sprint acceptance checks. Connect proves read-only use. The isolated integration suite proves the child execution contract. |
+| Live connection diagnostics | CDO-5031 and CDO-5037 (LD-2) | Meet the current sprint acceptance checks. Connect proves read-only use. The isolated integration suite proves the child execution contract. |
 | Copyable support report | LD-4 | Use the persisted outcomes and allowlisted report fields. Verify that copy and manual selection return the same text and that sensitive input never reaches the export. |
 | Verified scratch transfer | LD-3 and LD-5 | Enable one CSV-to-PostgreSQL scenario after validating the operator's scratch mapping. Prove exact readback and cleanup on Connect. Exercise cancellation, restart, credential rotation and uncertain publication in the appropriate live or isolated environment. |
 | Provider and feature coverage | LD-6 and LD-7 | Add supported route and write mode cases, followed by the integrity and guardrail cases. Record outcome, verification and cleanup for each selected case. Record the reason for each unavailable case. |

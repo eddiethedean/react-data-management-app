@@ -1,6 +1,6 @@
 # Data Mover: Durable diagnostic execution
 
-Story **LD-2** · Epic [CDO-5030](https://idstjira.socom.mil/jira/browse/CDO-5030) · [Issue export](../../artifacts/jira/data-mover-live-diagnostics-issues.csv)
+Jira story [CDO-5037](https://idstjira.socom.mil/jira/browse/CDO-5037) · Story **LD-2** · Epic [CDO-5030](https://idstjira.socom.mil/jira/browse/CDO-5030) · [Issue export](../../artifacts/jira/data-mover-live-diagnostics-issues.csv)
 
 ## User story
 
