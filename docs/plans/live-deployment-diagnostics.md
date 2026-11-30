@@ -10,6 +10,7 @@ copy a sanitized report for developers who cannot access the deployment.
 ## Current sprint
 
 **Sprint goal** Live Connection Diagnostics on Posit Connect
+
 **Sprint scope** CDO-5031 and LD-2, nine tasks totaling **27h 15m** of the **100-hour** epic budget.
 
 The sprint demo starts one connection suite from the mounted Connect UI. The administrator can
@@ -20,8 +21,8 @@ the approved scratch setup and smoke scenario in LD-3 and LD-5. The copyable rep
 
 | Order | Jira tasks | Implementation and evidence |
 | --- | --- | --- |
-| 1. Persist a suite | LD-2-T01 | Add an Alembic revision for suites, scenario checks, child run references and scratch resource records. Persist selected scenarios, owner, status, lease, deadlines, and safe result facts. Mark generated definitions so they cannot enter ordinary saved-route lists or be run through ordinary authoring actions. |
-| 2. Start and advance checks | LD-1-T01, LD-2-T02 | Add the mounted Diagnostics entry, start action, and owner-scoped status route. Claim bounded work through the app runtime. Enforce the single active suite constraint in the database and persist readiness for the next check. |
+| 1. Persist a suite | LD-2-T01 | Extend the current schema while preserving existing history. Add versioned checks, dispatch intent, child links, and scratch recovery state. Keep generated definitions out of ordinary authoring and launch paths. |
+| 2. Start and advance checks | LD-1-T01, LD-2-T02 | Use the existing mounted Diagnostics entry and owner-scoped views. Have the app supervisor claim and advance durable work. Enforce one active suite per deployment in the database. |
 | 3. Run the read-only checks | LD-1-T02, LD-1-T03 | Check build, schema revision, app database, and a temporary spool file. Test the owner's saved connections and browse through existing services. Show credentials missing, provider disabled, and compute not ready as distinct outcomes. Use read-only management and SQL checks for Databricks without requesting startup. |
 | 4. Show progress and history | LD-1-T04 | Render status from persisted checks on the mounted page. Keep provider, stage, outcome, and support reference visible. If the app database is unavailable, show an immediate service error because it cannot store a suite in that state. |
 | 5. Link child runs and recover | LD-2-T03, LD-2-T04, LD-2-T05 | Exercise a stable per-check enqueue token, child progress, cancellation, lease recovery, and retention holds in an isolated fixture. Verify that interruption after enqueue does not create a second child, and that uncertain remote effects remain visible past ordinary expiry. |
@@ -32,12 +33,33 @@ the approved scratch setup and smoke scenario in LD-3 and LD-5. The copyable rep
 | --- | --- |
 | Access through Connect | An administrator starts and reopens their own run under the Connect mount. A regular user and a second administrator cannot access or mutate that suite. State changes require CSRF protection. |
 | Live connection results | An operator records results for a healthy configured provider, an unconfigured provider, and an approved failure case. Each is distinct. Record Databricks management and SQL readiness separately when available. Read-only checks perform no provider writes or compute starts. |
-| Persistence | Closing the browser leaves the run intact. Restarting the app restores queued or expired work from the database, preserves completed checks, and shows the same suite reference and results. |
-| Concurrent starts | Two requests for the same submission resolve to one suite. Competing submissions across app processes cannot exceed the active suite limit. |
-| Child lifecycle in isolation | Simulate interruption after child enqueue, cancellation while waiting, and uncertain publication. Verify one child per scenario, ordinary run cancellation, and retention of evidence and target holds. |
+| Persistence | Closing the browser leaves the run intact. On restart, the supervisor finds queued work and reclaims unfinished read-only checks whose lease expired while their deadline is still open. Completed checks and suite references are preserved. |
+| Concurrent starts | Two requests for the same submission resolve to one suite, including retries after completion. Competing submissions across app processes cannot exceed one active suite per deployment, and a busy response discloses no other administrator's run. |
+| Child lifecycle in isolation | Interrupt dispatch after the pipeline enqueue commits. Recovery attaches the same child. Cancel during dispatch and while a child is active, then verify the recorded outcome and destination impact. Confirm that uncertain publication keeps the target blocked across suites and survives both retention passes. |
 
 Keep operator observations from Connect separate from emulator and CI evidence. If a provider
 or deployment access is unavailable, record which acceptance case remains pending.
+
+### Data Mover: Durable diagnostic execution (LD-2)
+
+CDO-5031 already persists connection check results and renews worker leases while checks run.
+The current admission limit is per administrator, the start request schedules execution, and
+abandoned runs are marked interrupted when Diagnostics is next visited. LD-2 reuses that
+history and lease handling and moves dispatch and recovery into the app supervisor.
+
+| Task | Original estimate | Implementation and evidence |
+| --- | ---: | --- |
+| **LD-2-T01** · Extend diagnostic run records for recovery | 3h 15m | Add versioned checks, a submission key and deadline, cancellation state, child dispatch intent and references, and scratch recovery records. Preserve existing history and pipelines on upgrade, and verify that ordinary routes cannot list, modify, or launch generated definitions. |
+| **LD-2-T02** · Run diagnostic suites through the app supervisor | 4h 15m | Integrate with the existing wakeup and deadline loop. Use database admission and lease checks across processes. Verify that queued work starts without a page visit, duplicate submissions return the same suite, blocked prerequisites leave independent checks runnable, and a suite waiting on a child yields to other work. |
+| **LD-2-T03** · Dispatch diagnostic transfers through the pipeline queue | 3h 45m | Persist dispatch intent before normal pipeline preflight and enqueue. Use an isolated synthetic scenario to verify that duplicate dispatch and interruption between enqueue and linking produce one child. Track the child's outcome and destination impact separately from verification. |
+| **LD-2-T04** · Cancel and resume diagnostic suites safely | 3h 45m | Add owner-only cancellation and recover eligible read-only checks or existing children after restart. Verify cancellation during enqueue, rejection of stale worker progress, and a target hold across suites when a remote write may have committed. |
+| **LD-2-T05** · Expire diagnostic history and retain recovery evidence | 2h 15m | Apply the support window through the existing retention cycle. Verify that old resolved evidence expires and that unresolved suites, linked child evidence, and target holds survive until resolution. |
+| **Total** | **17h 15m** | |
+
+Start with T01, then wire T02 into the supervisor. T03 establishes the child link that T04
+uses for cancellation and recovery. T05 uses the resulting recovery state to decide which
+records can expire. Use isolated fixtures for transfer acceptance. LD-3 owns approved live
+scratch setup and provider cleanup, and LD-5 owns the first verified live transfer.
 
 ## Administrator workflow
 

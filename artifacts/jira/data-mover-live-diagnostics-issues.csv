@@ -27,21 +27,35 @@ Dependencies: None","- Migration preserves ordinary pipelines. Diagnostic defini
 - A duplicate request or crash at the enqueue boundary results in at most one child. Existing pipeline policy and worker leases apply.
 - An ambiguous publication retains evidence, keeps the affected target blocked, and never triggers an automatic duplicate write.
 - Cleanup and publication obligations remain visible and recoverable past the normal expiry date.",""
-"2026-11-16","Task","LD-2-T01","Data Mover: Define suites, checks, and scratch resource records","","LD-2","Add an Alembic migration and domain model for suite versions, scenario snapshots, outcomes, leases, child runs, and resource identity.
+"2026-11-16","Task","LD-2-T01","Data Mover: Extend diagnostic run records for recovery","","LD-2","Extend the existing diagnostics schema with a suite version, owner-scoped submission key, deadline, cancellation state, and versioned check snapshots. Persist check outcomes, child dispatch intent and run references, and scratch resource identity and recovery state. Mark generated pipeline definitions as diagnostic and associate them with their suite.
 
-Done when: Migration preserves ordinary pipelines. Diagnostic definitions are identifiable and hidden from ordinary saved routes.","","3h 15m"
-"2026-11-16","Task","LD-2-T02","Data Mover: Integrate suite execution with the app runtime","","LD-2","Implement lease-based claiming, bounded deadlines and work, and independent progress when a prerequisite blocks a branch.
+Acceptance criteria
+- A database upgrade preserves existing diagnostic IDs, completed results, and ordinary pipelines. Legacy active rows are handled safely before enforcing the new admission limit.
+- Generated definitions are excluded from saved routes and rejected by ordinary authoring and launch actions, including direct requests by ID.
+- Persisted diagnostic evidence uses safe outcome fields and internal references. It contains no credential values or raw provider responses.","","3h 15m"
+"2026-11-16","Task","LD-2-T02","Data Mover: Run diagnostic suites through the app supervisor","","LD-2","Use the database as the queue and integrate diagnostics with the existing supervisor, wakeups, and deadline polling. Reuse lease renewal and guard progress writes with the current lease token. Bound each work cycle and its provider calls. Record blocked prerequisites per check and continue independent checks.
 
-Done when: Multiple app processes enforce one active suite and one active diagnostic transfer per suite. Waiting for a child does not consume a transfer slot.","","4h 15m"
-"2026-11-16","Task","LD-2-T03","Data Mover: Queue diagnostic child runs through the normal pipeline","","LD-2","Use existing preflight and enqueue services, stable per-case idempotency tokens, and persisted child references.
+Acceptance criteria
+- Replaying one submission after refresh or completion returns the same suite. Competing starts across processes allow one active suite per deployment. A busy response reveals no other owner's run details.
+- A queued suite starts after app restart or a missed wakeup without a page visit. Two workers cannot own the same lease, and an expired worker cannot overwrite progress.
+- Cancelling suites and suites waiting for a child still count toward the suite limit. Waiting releases the supervisor to process other work. Deadline or prerequisite failures show an explicit outcome and preserve completed results.","","4h 15m"
+"2026-11-16","Task","LD-2-T03","Data Mover: Dispatch diagnostic transfers through the pipeline queue","","LD-2","For an isolated synthetic scenario, use the normal pipeline preflight, policy checks, enqueue service, and worker. Persist the owner, diagnostic definition reference, and stable per-check enqueue token before dispatch. Attach an existing child only after verifying the owner, token, and definition. Record and display the linked child's progress and terminal outcome on subsequent supervisor cycles.
 
-Done when: A duplicate request or crash at the enqueue boundary results in at most one child. Existing pipeline policy and worker leases apply.","","3h 45m"
-"2026-11-16","Task","LD-2-T04","Data Mover: Support cancellation and restart recovery","","LD-2","Stop dispatch on cancellation, forward child cancel through ordinary controls, and reconcile interrupted writes on restart.
+Acceptance criteria
+- Concurrent dispatch or a crash after enqueue commits and before the diagnostic link is saved produces exactly one child for the scenario. Recovery attaches that child to the original check.
+- A token match for a different definition fails safely. At most one child transfer is active per suite, and normal pipeline policy and worker leases still apply.
+- The diagnostic check distinguishes a completed transfer from a verified result and preserves the child's destination impact.","","3h 45m"
+"2026-11-16","Task","LD-2-T04","Data Mover: Cancel and resume diagnostic suites safely","","LD-2","Add a cancel action to Diagnostics for the initiating administrator with CSRF protection. Persist the request, stop admitting new checks, settle any in-flight dispatch, and use ordinary child cancellation. On restart, use the persisted checkpoint to reclaim eligible read-only work within its deadline or reattach an already dispatched child. Record uncertain writes and hold the affected target pending reconciliation.
 
-Done when: An ambiguous publication retains evidence, keeps the affected target blocked, and never triggers an automatic duplicate write.","","3h 45m"
-"2026-11-16","Task","LD-2-T05","Data Mover: Apply diagnostic retention and recovery holds","","LD-2","Expire ordinary diagnostic results after the support window and retain unresolved scratch and child-run evidence.
+Acceptance criteria
+- A restart preserves completed checks and the same suite reference. Only unfinished, eligible read-only work is rerun. A revoked administrator cannot continue a suite.
+- Cancellation during enqueue or while a child is active stops later checks and accounts for any child that committed. Only the owning administrator can request cancellation. The suite preserves the child's final outcome and destination impact.
+- An uncertain write is shown as needing reconciliation. Dispatch to that target stays blocked until reconciliation resolves the hold, even from a new suite. Recovery never automatically repeats an uncertain write.","","3h 45m"
+"2026-11-16","Task","LD-2-T05","Data Mover: Expire diagnostic history and retain recovery evidence","","LD-2","Add diagnostics to the existing retention cycle using a configured support window. Expire eligible finished suites and their diagnostic records. Coordinate with pipeline retention so unresolved cleanup or publication keeps the suite, linked child evidence, and target hold available.
 
-Done when: Cleanup and publication obligations remain visible and recoverable past the normal expiry date.","","2h 15m"
+Acceptance criteria
+- A cleanup pass expires old resolved history and keeps recent, active, and unresolved suites. Repeating the pass is safe.
+- An expired suite with unresolved work retains its linked run evidence and target hold across restart and ordinary pipeline cleanup. Once resolved, the records become eligible under the normal retention policy.","","2h 15m"
 "2026-11-16","Story","LD-3","Data Mover: Approve and isolate scratch resources","","CDO-5030","As a deployment operator, I want writes confined to approved fixtures and scratch namespaces so diagnostics can run on live connections safely.
 
 Rollout: 2 · Verified smoke transfer

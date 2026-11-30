@@ -75,17 +75,111 @@ def enqueue_run(
     attempt: int = 1,
     parent_run_id: str | None = None,
     idempotency_token: str | None = None,
+    diagnostic_child_id: str | None = None,
+    diagnostic_worker_token: str | None = None,
     request: Request | None = None,
     route_policy: Callable[[str, str], bool] | None = None,
     writer_policy: Callable[[str], bool] | None = None,
 ) -> PipelineRun:
-    # Serialize this safety decision with the pipeline row so every enqueue
-    # path observes the same unresolved-destination guard.
+    # For diagnostic dispatches, lock suite -> child -> definition. Cancellation
+    # locks the suite row too, so enqueue either commits before cancellation (and
+    # reconciliation can find/cancel the child) or observes the cancellation.
+    from app.models import LiveDiagnosticChild, LiveDiagnosticRun
+
+    diagnostic_suite_id = pipeline.diagnostic_suite_id
+    diagnostic_suite = None
+    diagnostic_child = None
+    if diagnostic_suite_id is not None:
+        diagnostic_suite = db.scalar(
+            select(LiveDiagnosticRun)
+            .where(LiveDiagnosticRun.id == diagnostic_suite_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if diagnostic_child_id is not None:
+            diagnostic_child = db.scalar(
+                select(LiveDiagnosticChild)
+                .where(LiveDiagnosticChild.id == diagnostic_child_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+    # Serialize destination protection with other enqueue paths through the
+    # saved pipeline row after acquiring diagnostic admission locks.
     locked_pipeline = db.scalar(
-        select(PipelineDefinition).where(PipelineDefinition.id == pipeline.id).with_for_update()
+        select(PipelineDefinition)
+        .where(PipelineDefinition.id == pipeline.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if locked_pipeline is None or locked_pipeline.user_id != user.id:
         raise LookupError("That pipeline is no longer available.")
+    if locked_pipeline.diagnostic_suite_id is not None:
+        if diagnostic_child_id is None:
+            raise LookupError("That pipeline is no longer available.")
+        if (
+            diagnostic_child is None
+            or diagnostic_suite is None
+            or locked_pipeline.diagnostic_suite_id != diagnostic_suite_id
+            or diagnostic_child.user_id != user.id
+            or diagnostic_child.run_id != locked_pipeline.diagnostic_suite_id
+            or diagnostic_child.pipeline_definition_id != locked_pipeline.id
+            or diagnostic_child.idempotency_token != idempotency_token
+            or diagnostic_child.dispatch_state not in {"prepared", "dispatching"}
+            or diagnostic_suite.status != "running"
+            or diagnostic_suite.active_slot != "deployment"
+            or diagnostic_suite.worker_token != diagnostic_worker_token
+            or diagnostic_suite.worker_token is None
+            or diagnostic_suite.lease_expires_at is None
+            or diagnostic_suite.lease_expires_at <= utcnow()
+            or diagnostic_suite.cancel_requested_at is not None
+            or (
+                diagnostic_suite.deadline_at is not None
+                and diagnostic_suite.deadline_at <= utcnow()
+            )
+        ):
+            raise LookupError("That diagnostic pipeline is no longer available.")
+    elif diagnostic_child_id is not None:
+        raise LookupError("That pipeline is no longer available.")
+    if idempotency_token:
+        existing = db.scalar(
+            select(PipelineRun).where(
+                PipelineRun.user_id == user.id,
+                PipelineRun.idempotency_token == idempotency_token,
+            )
+        )
+        if existing is not None:
+            if existing.pipeline_definition_id != locked_pipeline.id:
+                raise RunConflictError("The idempotency token belongs to another pipeline.")
+            return existing
+    from app.services.live_diagnostics import (
+        diagnostic_resource_identity,
+        diagnostic_target_identity,
+        require_diagnostic_target_available,
+    )
+
+    require_diagnostic_target_available(
+        db,
+        user_id=user.id,
+        provider=locked_pipeline.destination_provider.casefold(),
+        resource_identity=diagnostic_resource_identity(
+            db, user_id=user.id, pipeline=locked_pipeline
+        ),
+        legacy_resource_identity=diagnostic_target_identity(locked_pipeline),
+    )
+    from app.services.destination_identity import destination_connection_identity
+
+    current_connection_identity = destination_connection_identity(
+        db,
+        user_id=user.id,
+        provider=locked_pipeline.destination_provider,
+    )
+    require_destination_reconciled(
+        db,
+        user_id=user.id,
+        provider=locked_pipeline.destination_provider,
+        destination=json.loads(locked_pipeline.destination_locator_json or "{}"),
+        connection_identity=current_connection_identity,
+    )
     safety_candidates = list(
         db.scalars(
             select(PipelineRun)
@@ -146,6 +240,7 @@ def enqueue_run(
         pipeline_definition_id=pipeline.id,
         user_id=user.id,
         definition_snapshot_json=snapshot.model_dump_json(),
+        destination_connection_identity=current_connection_identity,
         status=PipelineRunStatus.QUEUED.value,
         stage=STAGE_FOR_STATUS[PipelineRunStatus.QUEUED.value],
         attempt=max(attempt, (reviewed_parent.attempt + 1) if reviewed_parent else attempt),
@@ -158,6 +253,7 @@ def enqueue_run(
             "pipeline_definition_id": run.pipeline_definition_id,
             "user_id": run.user_id,
             "definition_snapshot_json": run.definition_snapshot_json,
+            "destination_connection_identity": run.destination_connection_identity,
             "status": run.status,
             "stage": run.stage,
             "attempt": run.attempt,
@@ -224,6 +320,63 @@ def enqueue_run(
     db.commit()
     db.refresh(run)
     return run
+
+
+def require_destination_reconciled(
+    db: Session,
+    *,
+    user_id: str,
+    provider: str,
+    destination: object,
+    connection_identity: str | None,
+) -> None:
+    """Reject a target with an unresolved pipeline outcome on this endpoint."""
+    from app.services.live_diagnostics import diagnostic_target_identity_for
+
+    target_identity = diagnostic_target_identity_for(provider, destination)
+    uncertain_run_filters = [
+        PipelineRun.status == PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value
+    ]
+    if provider.casefold() != "databricks" and connection_identity is None:
+        uncertain_run_filters.append(PipelineRun.user_id == user_id)
+    elif provider.casefold() != "databricks":
+        uncertain_run_filters.append(
+            or_(
+                PipelineRun.destination_connection_identity == connection_identity,
+                and_(
+                    PipelineRun.user_id == user_id,
+                    PipelineRun.destination_connection_identity.is_(None),
+                ),
+            )
+        )
+    uncertain_runs = db.scalars(select(PipelineRun).where(*uncertain_run_filters)).all()
+    for uncertain_run in uncertain_runs:
+        if _reconciliation_reviewed(uncertain_run):
+            continue
+        try:
+            snapshot_json = json.loads(uncertain_run.definition_snapshot_json or "{}")
+            uncertain_provider = str(snapshot_json.get("destination_provider") or "")
+            uncertain_identity = diagnostic_target_identity_for(
+                uncertain_provider, snapshot_json.get("destination")
+            )
+        except (TypeError, ValueError):
+            continue
+        if uncertain_provider.casefold() == "databricks":
+            connection_matches = True
+        elif uncertain_run.destination_connection_identity is None or connection_identity is None:
+            connection_matches = uncertain_run.user_id == user_id
+        else:
+            connection_matches = (
+                uncertain_run.destination_connection_identity == connection_identity
+            )
+        if (
+            uncertain_provider.casefold() == provider.casefold()
+            and uncertain_identity == target_identity
+            and connection_matches
+        ):
+            raise ValueError(
+                "The destination has an unresolved transfer outcome. Record reconciliation review before retrying."
+            )
 
 
 def _run_provider_summary(run: PipelineRun) -> str:
@@ -1286,6 +1439,17 @@ def janitor(db: Session, settings) -> dict[str, int]:
             )
         ).all()
     )
+    from app.models import LiveDiagnosticChild
+
+    protected_diagnostic_run_ids = {
+        run_id
+        for run_id in db.scalars(
+            select(LiveDiagnosticChild.pipeline_run_id).where(
+                LiveDiagnosticChild.pipeline_run_id.is_not(None)
+            )
+        ).all()
+        if run_id is not None
+    }
     protected_event_run_ids = {
         run.id
         for run in db.scalars(
@@ -1294,6 +1458,7 @@ def janitor(db: Session, settings) -> dict[str, int]:
         if _run_requires_reconciliation_review(run) and not _reconciliation_reviewed(run)
     }
     protected_event_run_ids.update(protected_publication_run_ids)
+    protected_event_run_ids.update(protected_diagnostic_run_ids)
     for event in db.scalars(
         select(PipelineRunEvent).where(PipelineRunEvent.occurred_at < event_cutoff)
     ).all():
@@ -1309,6 +1474,10 @@ def janitor(db: Session, settings) -> dict[str, int]:
             PipelineRun.finished_at < run_cutoff,
         )
     ).all():
+        # Keep diagnostic child evidence for the suite support window. Diagnostic
+        # retention deletes the owning child link after its obligations resolve.
+        if run.id in protected_diagnostic_run_ids:
+            continue
         # Deleting a run cascades to its publication record. Keep both while
         # provider reconciliation or staging cleanup still has work to do.
         if run.id in protected_publication_run_ids:

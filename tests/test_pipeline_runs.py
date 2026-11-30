@@ -29,6 +29,8 @@ from app.database import SessionLocal
 from app.domain.feedback import DataImpact
 from app.models import (
     DatabricksPublication,
+    LiveDiagnosticResource,
+    LiveDiagnosticRun,
     PipelineDefinition,
     PipelineRun,
     PipelineRunEvent,
@@ -1438,3 +1440,227 @@ def test_idempotent_enqueue_is_atomic_across_sessions(access_app, demo_connectio
         )
         assert len(runs) == 1
         assert [event.message for event in events] == ["Run queued."]
+
+
+def test_unresolved_destination_outcome_matches_connection_across_owners(
+    access_app, demo_connections, make_user
+) -> None:
+    from app.config import get_settings
+    from app.services.demo import DEMO_CONNECTION_CREDENTIALS
+    from app.services.destination_identity import destination_connection_identity
+    from app.services.live_diagnostics import (
+        diagnostic_target_identity,
+        diagnostic_target_identity_for,
+    )
+    from app.services.secrets import store_user_credentials
+
+    other_user = make_user("other-owner@example.gov")
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == "admin@example.gov"))
+        assert user is not None
+        pipeline = save_pipeline(
+            db,
+            user=user,
+            name="Owner destination guard",
+            source_provider="mss",
+            destination_provider="postgres",
+            write_mode="append",
+            available_providers={"mss", "postgres"},
+            source_schema="ri.foundry.main.dataset.demo-operations",
+            source_table="mission_orders.parquet",
+            destination_schema="public",
+            destination_table="owner_scoped_target",
+        )
+        same_owner_uncertain_pipeline = save_pipeline(
+            db,
+            user=user,
+            name="Older destination connection",
+            source_provider="mss",
+            destination_provider="postgres",
+            write_mode="append",
+            available_providers={"mss", "postgres"},
+            source_schema="ri.foundry.main.dataset.demo-operations",
+            source_table="mission_orders.parquet",
+            destination_schema="public",
+            destination_table="owner_scoped_target",
+        )
+        other_pipeline = save_pipeline(
+            db,
+            user=other_user,
+            name="Other owner destination guard",
+            source_provider="mss",
+            destination_provider="postgres",
+            write_mode="append",
+            available_providers={"mss", "postgres"},
+            source_schema="ri.foundry.main.dataset.demo-operations",
+            source_table="mission_orders.parquet",
+            destination_schema="public",
+            destination_table="owner_scoped_target",
+        )
+        old_connection_identity = destination_connection_identity(
+            db, user_id=user.id, provider="postgres"
+        )
+        assert old_connection_identity is not None
+        db.add(
+            PipelineRun(
+                user_id=other_user.id,
+                pipeline_definition_id=other_pipeline.id,
+                definition_snapshot_json=snapshot_from_definition(other_pipeline).model_dump_json(),
+                destination_connection_identity=old_connection_identity,
+                status=PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value,
+                stage="reconciliation",
+                reconciliation_required=True,
+            )
+        )
+        db.commit()
+
+        uncertain_runs = db.scalars(
+            select(PipelineRun).where(
+                PipelineRun.status == PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value
+            )
+        ).all()
+        assert len(uncertain_runs) == 1
+        assert all(
+            run.destination_connection_identity == old_connection_identity for run in uncertain_runs
+        )
+        assert all(
+            diagnostic_target_identity_for(
+                json.loads(run.definition_snapshot_json)["destination_provider"],
+                json.loads(run.definition_snapshot_json)["destination"],
+            )
+            == diagnostic_target_identity(pipeline)
+            for run in uncertain_runs
+        )
+
+        with pytest.raises(ValueError, match="unresolved transfer outcome"):
+            enqueue_run(
+                db,
+                user=user,
+                pipeline=pipeline,
+                snapshot=snapshot_from_definition(pipeline),
+            )
+
+        db.add(
+            PipelineRun(
+                user_id=user.id,
+                pipeline_definition_id=same_owner_uncertain_pipeline.id,
+                definition_snapshot_json=snapshot_from_definition(
+                    same_owner_uncertain_pipeline
+                ).model_dump_json(),
+                destination_connection_identity=old_connection_identity,
+                status=PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value,
+                stage="reconciliation",
+                reconciliation_required=True,
+            )
+        )
+        db.commit()
+
+        changed_credentials = dict(DEMO_CONNECTION_CREDENTIALS["postgres"])
+        changed_credentials["host"] = "other-postgres.demo.invalid"
+        store_user_credentials(
+            db,
+            get_settings(),
+            user=user,
+            provider="postgres",
+            credentials=changed_credentials,
+        )
+
+        queued = enqueue_run(
+            db,
+            user=user,
+            pipeline=pipeline,
+            snapshot=snapshot_from_definition(pipeline),
+        )
+        assert queued.status == PipelineRunStatus.QUEUED.value
+        assert queued.destination_connection_identity is not None
+        assert queued.destination_connection_identity != old_connection_identity
+
+
+def test_worker_rechecks_cross_admin_diagnostic_hold_before_transfer(
+    access_app, demo_connections, make_user, monkeypatch
+) -> None:
+    from app.services.demo import DEMO_CONNECTION_CREDENTIALS
+    from app.services.live_diagnostics import (
+        diagnostic_resource_identity_for,
+        diagnostic_target_identity_for,
+    )
+    from app.worker import process_one
+
+    other_user = make_user("diagnostic-hold-owner@example.gov")
+    transfer = Mock()
+    monkeypatch.setattr("app.worker.execute_transfer", transfer)
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == "admin@example.gov"))
+        assert user is not None
+        pipeline = save_pipeline(
+            db,
+            user=user,
+            name="Queued before diagnostic hold",
+            source_provider="mss",
+            destination_provider="postgres",
+            write_mode="append",
+            available_providers={"mss", "postgres"},
+            source_schema="ri.foundry.main.dataset.demo-operations",
+            source_table="mission_orders.parquet",
+            destination_schema="public",
+            destination_table="queued_then_held",
+        )
+        run = enqueue_run(
+            db,
+            user=user,
+            pipeline=pipeline,
+            snapshot=snapshot_from_definition(pipeline),
+        )
+        run_id = run.id
+        assert run.destination_connection_identity is not None
+        target = json.loads(pipeline.destination_locator_json)
+        resource_identity = diagnostic_resource_identity_for(
+            "postgres", target, run.destination_connection_identity
+        )
+        diagnostic_run = LiveDiagnosticRun(
+            user_id=other_user.id,
+            status="completed_with_failures",
+            suite_version="readiness-v1",
+        )
+        db.add(diagnostic_run)
+        db.flush()
+        db.add(
+            LiveDiagnosticResource(
+                run_id=diagnostic_run.id,
+                check_key="diagnostic.transfer.synthetic",
+                provider="postgres",
+                resource_kind="table",
+                resource_intent="fixture",
+                resource_identity=resource_identity,
+                state="uncertain",
+            )
+        )
+        db.commit()
+        from app.services.live_diagnostics import require_diagnostic_target_available
+
+        with pytest.raises(ValueError, match="held for reconciliation"):
+            require_diagnostic_target_available(
+                db,
+                user_id=user.id,
+                provider="postgres",
+                resource_identity=resource_identity,
+                legacy_resource_identity=diagnostic_target_identity_for("postgres", target),
+            )
+
+    with SessionLocal() as db:
+        assert process_one(
+            db,
+            get_settings(),
+            run_id=run_id,
+            credential_resolver=lambda _db, _settings, *, provider, **_kwargs: (
+                DEMO_CONNECTION_CREDENTIALS[provider]
+            ),
+        )
+
+    transfer.assert_not_called()
+    with SessionLocal() as db:
+        blocked = db.get(PipelineRun, run_id)
+        assert blocked is not None
+        assert blocked.status == PipelineRunStatus.FAILED.value
+        assert blocked.error_code == TransferErrorCode.DESTINATION_CONFLICT.value
+        assert blocked.data_impact == DataImpact.UNCHANGED.value

@@ -29,6 +29,10 @@ routes and write modes. Results show transfer, verification, and cleanup outcome
 - See whether the app, its private transfer storage, and each configured provider are ready.
 - Tell a missing connection, disabled feature, access problem, and provider failure apart.
 - Review the results later and share a plain text report with developers.
+- Leave a run in progress across a page refresh or app restart without creating duplicate work.
+- Cancel an active run and see which checks or transfers completed, stopped, or need review.
+- Keep a destination protected from another diagnostic or pipeline run when a transfer may have
+  changed data but its outcome is not yet known.
 - Once the later transfer stories are delivered, test approved synthetic data in approved scratch
   locations and confirm that the expected data arrived and was cleaned up.
 
@@ -37,7 +41,7 @@ routes and write modes. Results show transfer, verification, and cleanup outcome
 | Issue | User benefit | Guide |
 | --- | --- | --- |
 | [CDO-5031](https://idstjira.socom.mil/jira/browse/CDO-5031) | Check saved connections from the deployment and understand readiness results. | [Admin access and live connection checks](live-deployment-diagnostics-admin-access-and-live-connection-checks.md) |
-| LD-2 | Return to a diagnostic run after a refresh or restart without duplicating work. | Durable diagnostic execution is planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-durable-diagnostic-execution-ld-2). |
+| LD-2 | Return to a diagnostic run after a refresh or restart without duplicating work. | [Durable diagnostic execution](live-deployment-diagnostics-durable-execution.md) |
 | LD-3 | Keep diagnostic writes within operator-approved fixtures and scratch locations. | Scratch resource safeguards are planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-approve-and-isolate-scratch-resources-ld-3). |
 | LD-4 | Copy or download a safe report that developers can use to troubleshoot. | Report sharing is planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-copy-a-sanitized-support-report-ld-4). |
 | LD-5 | Prove one small end-to-end transfer and verify its destination rows. | The first smoke transfer is planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-run-and-verify-the-csv-to-postgresql-smoke-transfer-ld-5). |
@@ -47,17 +51,27 @@ routes and write modes. Results show transfer, verification, and cleanup outcome
 
 ## What the current experience checks
 
-The current Diagnostics page lets an administrator run read-only checks for the deployed app,
-saved connections, and provider catalogs. It records a result for each check, keeps a history the
-administrator can reopen, and offers a copyable or downloadable readiness report. It does not
-write to provider data or start compute. Synthetic smoke transfers and the broader route matrix
-are later parts of this epic.
+The current Diagnostics page lets an administrator run readiness checks for the deployed app,
+saved connections, and provider catalogs. It records each result, keeps history the administrator
+can reopen, and offers a copyable or downloadable readiness report. The supervisor resumes runs
+after a page refresh or app restart and tracks an isolated synthetic child transfer through the
+normal pipeline queue. It can request cancellation of an active child and retains an uncertain
+destination hold for review. This lifecycle coverage does not yet run live smoke transfers against
+the administrator's configured provider data; those transfers are planned in LD-3 and LD-5.
+
+Connection readiness checks do not write to provider data. Databricks compute starts only when
+the saved connection permits automatic startup and the deployment has verified its startup
+contract. Synthetic smoke transfers and the broader route matrix are later parts of this epic.
 
 ## Safety and expectations
 
 - Diagnostics run from the deployed app and use the signed-in administrator's saved credentials.
-- The current checks are read-only. Later transfer checks are limited to operator-approved
-  synthetic fixtures and scratch locations.
+- Readiness checks do not write to provider data. Databricks compute startup follows the saved connection's
+  automatic startup permission and the deployment's verified startup contract. Later transfer
+  checks are limited to operator-approved synthetic fixtures and scratch locations.
+- If a transfer result is uncertain, the affected destination stays protected until an administrator
+  reviews the outcome. The protection follows the configured destination, so another administrator
+  using the same database cannot accidentally retry against it.
 - Reports are intended for developer troubleshooting. They do not include credentials, raw source
   values, or customer data.
 - A passing connection check shows what the deployment could reach at that time. It does not by

@@ -200,10 +200,16 @@ class LiveDiagnosticRun(Base):
         Index("ix_live_diagnostic_runs_owner_created", "user_id", "created_at"),
         Index(
             "uq_live_diagnostic_runs_one_active_per_user",
-            "user_id",
+            "active_slot",
             unique=True,
-            sqlite_where=text("status IN ('queued', 'running')"),
-            postgresql_where=text("status IN ('queued', 'running')"),
+            sqlite_where=text("active_slot IS NOT NULL"),
+            postgresql_where=text("active_slot IS NOT NULL"),
+        ),
+        Index(
+            "uq_live_diagnostic_submission",
+            "user_id",
+            "submission_key",
+            unique=True,
         ),
     )
 
@@ -213,6 +219,11 @@ class LiveDiagnosticRun(Base):
     )
     app_version: Mapped[str] = mapped_column(String(32), default="")
     status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
+    active_slot: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    submission_key: Mapped[str] = mapped_column(String(64), default="")
+    suite_version: Mapped[str] = mapped_column(String(32), default="readiness-v1")
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     worker_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     mode: Mapped[str] = mapped_column(String(16), default="live")
@@ -222,6 +233,65 @@ class LiveDiagnosticRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     user: Mapped[User] = relationship()
+
+
+class LiveDiagnosticChild(Base):
+    """Durable idempotency record for a diagnostic pipeline dispatch."""
+
+    __tablename__ = "live_diagnostic_children"
+    __table_args__ = (
+        UniqueConstraint("run_id", "check_key", name="uq_live_diagnostic_child_check"),
+        UniqueConstraint("user_id", "idempotency_token", name="uq_live_diagnostic_child_token"),
+        Index(
+            "uq_live_diagnostic_child_active_suite",
+            "run_id",
+            unique=True,
+            sqlite_where=text(
+                "dispatch_state IN ('prepared', 'dispatching', 'linked', 'uncertain')"
+            ),
+            postgresql_where=text(
+                "dispatch_state IN ('prepared', 'dispatching', 'linked', 'uncertain')"
+            ),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    run_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("live_diagnostic_runs.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    check_key: Mapped[str] = mapped_column(String(120))
+    pipeline_definition_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("pipeline_definitions.id", ondelete="SET NULL"), nullable=True
+    )
+    pipeline_run_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("pipeline_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    idempotency_token: Mapped[str] = mapped_column(String(64))
+    dispatch_state: Mapped[str] = mapped_column(String(24), default="prepared")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class LiveDiagnosticResource(Base):
+    """Tracked diagnostic scratch resources and unresolved cleanup obligations."""
+
+    __tablename__ = "live_diagnostic_resources"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    run_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("live_diagnostic_runs.id", ondelete="CASCADE"), index=True
+    )
+    check_key: Mapped[str] = mapped_column(String(120))
+    provider: Mapped[str] = mapped_column(String(32))
+    resource_kind: Mapped[str] = mapped_column(String(32))
+    resource_intent: Mapped[str] = mapped_column(Text)
+    resource_identity: Mapped[str | None] = mapped_column(Text, nullable=True)
+    state: Mapped[str] = mapped_column(String(24), default="planned", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class EmailOutbox(Base):
@@ -454,6 +524,10 @@ class PipelineDefinition(Base):
     source_schema_snapshot_json: Mapped[str] = mapped_column(Text, default="")
     destination_schema_snapshot_json: Mapped[str] = mapped_column(Text, default="")
     legacy_unsupported: Mapped[bool] = mapped_column(Boolean, default=False)
+    diagnostic_suite_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("live_diagnostic_runs.id", ondelete="CASCADE"), nullable=True
+    )
+    diagnostic_check_key: Mapped[str | None] = mapped_column(String(120), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -486,6 +560,7 @@ class PipelineRun(Base):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
     definition_snapshot_json: Mapped[str] = mapped_column(Text)
+    destination_connection_identity: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(
         String(40), default=PipelineRunStatus.QUEUED.value, index=True
     )

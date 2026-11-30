@@ -44,7 +44,7 @@ def record_publication_event(
     """Persist the state before/after each Databricks write side effect."""
 
     _require_run_lease(db, run_id=run_id, lease_token=lease_token, user_id=user_id)
-    target_key = _target_key(locator)
+    target_key = databricks_target_key(locator)
     record = db.get(DatabricksPublication, run_id)
     if event == "prepare_started":
         if record is not None:
@@ -165,7 +165,9 @@ def _require_run_lease(db: Session, *, run_id: str, lease_token: str, user_id: s
         )
 
 
-def _target_key(locator: DatabricksTableLocator) -> str:
+def databricks_target_key(locator: DatabricksTableLocator) -> str:
+    """Return the stable identity shared by all definitions of one Unity Catalog table."""
+
     identity = [
         locator.workspace_id,
         locator.catalog.casefold(),

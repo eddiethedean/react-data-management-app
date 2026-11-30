@@ -21,6 +21,7 @@ from app.connectors.registry import (
     destination_writer_for,
     source_reader_for,
 )
+from app.domain.feedback import DataImpact
 from app.logging_config import (
     bind_reference,
     clear_request_id,
@@ -164,6 +165,73 @@ def process_one(
             provider=snapshot.destination_provider,
             snapshot=snapshot,
         )
+        active_destination_identity = None
+        if snapshot.destination_provider == "postgres":
+            from app.services.destination_identity import (
+                destination_connection_identity_from_credentials,
+            )
+
+            active_destination_identity = destination_connection_identity_from_credentials(
+                snapshot.destination_provider, destination_credentials
+            )
+            if (
+                run.destination_connection_identity is not None
+                and active_destination_identity != run.destination_connection_identity
+            ):
+                raise ConnectorError(
+                    TransferErrorCode.CREDENTIALS_STALE,
+                    "The PostgreSQL destination changed after this run was queued.",
+                    retryable=False,
+                )
+        destination_provider = getattr(snapshot, "destination_provider", None)
+        if isinstance(destination_provider, str) and destination_provider:
+            from app.services.live_diagnostics import (
+                diagnostic_resource_identity_for,
+                diagnostic_target_identity_for,
+                require_diagnostic_target_available,
+            )
+
+            destination_locator = snapshot.destination
+            legacy_target_identity = diagnostic_target_identity_for(
+                destination_provider, destination_locator
+            )
+            resource_identity = diagnostic_resource_identity_for(
+                destination_provider,
+                destination_locator,
+                active_destination_identity,
+            )
+            try:
+                require_diagnostic_target_available(
+                    db,
+                    user_id=user.id,
+                    provider=destination_provider.casefold(),
+                    resource_identity=resource_identity,
+                    legacy_resource_identity=legacy_target_identity,
+                )
+            except ValueError as exc:
+                raise ConnectorError(
+                    TransferErrorCode.DESTINATION_CONFLICT,
+                    "The destination is held for diagnostic reconciliation.",
+                    retryable=False,
+                    data_impact=DataImpact.UNCHANGED,
+                ) from exc
+            from app.services.pipeline_runs import require_destination_reconciled
+
+            try:
+                require_destination_reconciled(
+                    db,
+                    user_id=user.id,
+                    provider=destination_provider,
+                    destination=destination_locator,
+                    connection_identity=active_destination_identity,
+                )
+            except ValueError as exc:
+                raise ConnectorError(
+                    TransferErrorCode.DESTINATION_CONFLICT,
+                    "The destination has an unresolved transfer outcome.",
+                    retryable=False,
+                    data_impact=DataImpact.UNCHANGED,
+                ) from exc
         if (
             snapshot.source_provider == "databricks"
             or snapshot.destination_provider == "databricks"
@@ -293,7 +361,9 @@ def process_one(
             destination_credentials=destination_credentials,
             settings=settings,
             cancel_requested=lambda: (
-                _cancel_flag(db, run_id) or (stop_event is not None and stop_event.is_set())
+                _cancel_flag(db, run_id)
+                or _diagnostic_cancel_flag(db, run_id)
+                or (stop_event is not None and stop_event.is_set())
             ),
             lease_lost=keeper.lost.is_set,
             source_resolver=source_reader_for,
@@ -464,3 +534,9 @@ def _cancel_flag(db: Session, run_id: str) -> bool:
         db.scalar(select(PipelineRun.cancel_requested_at).where(PipelineRun.id == run_id))
         is not None
     )
+
+
+def _diagnostic_cancel_flag(db: Session, run_id: str) -> bool:
+    from app.services.live_diagnostics import diagnostic_child_cancel_requested
+
+    return diagnostic_child_cancel_requested(db, pipeline_run_id=run_id)

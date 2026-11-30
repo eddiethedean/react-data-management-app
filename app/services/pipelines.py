@@ -52,6 +52,7 @@ def list_pipelines(db: Session, user: User) -> list[PipelineDefinition]:
             .where(
                 PipelineDefinition.user_id == user.id,
                 PipelineDefinition.legacy_unsupported.is_(False),
+                PipelineDefinition.diagnostic_suite_id.is_(None),
             )
             .options(selectinload(PipelineDefinition.source_upload))
             .order_by(PipelineDefinition.updated_at.desc())
@@ -310,7 +311,7 @@ def save_pipeline(
                 PipelineDefinition.user_id == user.id,
             )
         )
-        if pipeline is None:
+        if pipeline is None or pipeline.diagnostic_suite_id is not None:
             raise ValueError("That saved pipeline is no longer available.")
     event_type = "pipeline.updated" if pipeline else "pipeline.created"
     if pipeline is None:

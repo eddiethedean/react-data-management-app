@@ -2,35 +2,51 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
-from sqlalchemy import select, text, update
+from pydantic import BaseModel
+from sqlalchemy import ColumnElement, and_, or_, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app import APP_VERSION
+from app.application.catalogs import CatalogAccess
 from app.application.ports import RequestMetadata
 from app.config import Settings
-from app.connectors.base import ConnectionHealth, ConnectionTester, Credentials
+from app.connectors.base import ConnectionHealth, ConnectionTester, Credentials, ObjectSchema
 from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.connectors.registry import connection_tester_for
 from app.database import current_session_factory
 from app.db_compat import execute_dml
+from app.domain.locators import DatabricksTableLocator, PostgresTableLocator
 from app.logging_config import log_event
-from app.models import LiveDiagnosticRun, User, UserSecret, utcnow
+from app.models import (
+    LiveDiagnosticChild,
+    LiveDiagnosticResource,
+    LiveDiagnosticRun,
+    PipelineDefinition,
+    PipelineRun,
+    PipelineRunStatus,
+    User,
+    UserSecret,
+    utcnow,
+)
 from app.schema import head_revision
 from app.services.catalogs import UserCatalog
+from app.services.databricks_publication import databricks_target_key
 from app.services.diagnostic_guards import (
     DiagnosticAdministratorUnavailable,
     DiagnosticCredentialsStale,
@@ -54,7 +70,11 @@ CATALOG_LABELS = {
 HISTORY_LIMIT = 20
 RUN_LEASE_SECONDS = 300
 RUN_HEARTBEAT_SECONDS = RUN_LEASE_SECONDS / 3
-QUEUED_RUN_TIMEOUT = timedelta(minutes=5)
+RUN_DEADLINE = timedelta(minutes=30)
+ACTIVE_DIAGNOSTIC_STATUSES = ("queued", "running", "waiting_child")
+TERMINAL_DIAGNOSTIC_CHECK_STATUSES = frozenset(
+    {"passed", "succeeded", "failed", "missing", "disabled", "blocked", "skipped"}
+)
 _REPORT_LABELS = {
     "deployment.database": "Application database",
     "deployment.spool": "Private transfer storage",
@@ -68,6 +88,7 @@ _REPORT_LABELS = {
     "databricks.connection": "Databricks management API and compute visibility",
     "databricks.compute": "Databricks compute readiness",
     "databricks.catalog": "Databricks SQL endpoint and catalog access",
+    "diagnostic.transfer": "Diagnostic transfer",
 }
 _REPORT_STATUSES = frozenset(
     {
@@ -76,6 +97,8 @@ _REPORT_STATUSES = frozenset(
         "passed",
         "succeeded",
         "queued",
+        "waiting_child",
+        "cancelled",
         "missing",
         "disabled",
         "blocked",
@@ -93,6 +116,10 @@ _REPORT_CODES = frozenset(
         "catalog_available",
         "check_failed",
         "compute_not_ready",
+        "compute_starting",
+        "compute_start_failed",
+        "compute_start_timeout",
+        "compute_start_uncertain",
         "compute_ready",
         "connection_available",
         "connection_check_failed",
@@ -106,11 +133,18 @@ _REPORT_CODES = frozenset(
         "database_unavailable",
         "databricks_sql_catalog_available",
         "default_dataset_not_configured",
+        "destination_permission_denied",
+        "destination_precision",
+        "destination_schema_incompatible",
+        "destination_unavailable",
         "diagnostic_not_run",
+        "diagnostic_cancelled",
+        "diagnostic_deadline_expired",
         "diagnostic_worker_failed",
         "diagnostic_interrupted",
         "endpoint_blocked",
         "internal_error",
+        "invalid_upsert_key",
         "management_api_available",
         "permission_denied",
         "provider_disabled",
@@ -121,6 +155,9 @@ _REPORT_CODES = frozenset(
         "schema_revision_timeout",
         "schema_revision_unavailable",
         "source_not_found",
+        "source_permission_denied",
+        "source_unavailable",
+        "sensitive_data_guardrail_blocked",
         "spool_available",
         "spool_cleanup_unconfirmed",
         "spool_not_configured",
@@ -128,6 +165,16 @@ _REPORT_CODES = frozenset(
         "spool_unavailable",
         "sql_operations_disabled",
         "tls_failed",
+        "transfer_blocked",
+        "transfer_cancelled",
+        "transfer_completed_unverified",
+        "transfer_deadline_expired",
+        "transfer_dispatch_interrupted",
+        "transfer_failed",
+        "transfer_queued",
+        "transfer_reconciliation_required",
+        "transfer_running",
+        "unsupported_conversion",
         "connection_timeout",
         "connection_authentication_failed",
         "connection_permission_denied",
@@ -329,11 +376,31 @@ def _test_diagnostic_connection(
     return health
 
 
-def create_diagnostic_run(db: Session, *, user: User, settings: Settings) -> LiveDiagnosticRun:
-    reconcile_stale_diagnostic_runs(db, user_id=user.id)
+def create_diagnostic_run(
+    db: Session,
+    *,
+    user: User,
+    settings: Settings,
+    submission_key: str | None = None,
+) -> LiveDiagnosticRun:
+    submission_key = submission_key or str(uuid.uuid4())
+    existing = db.scalar(
+        select(LiveDiagnosticRun).where(
+            LiveDiagnosticRun.user_id == user.id,
+            LiveDiagnosticRun.submission_key == submission_key,
+        )
+    )
+    if existing is not None:
+        return existing
+    reconcile_stale_diagnostic_runs(db)
     active = active_diagnostic_run(db, user_id=user.id)
     if active is not None:
         return active
+    deployment_active = db.scalar(
+        select(LiveDiagnosticRun.id).where(LiveDiagnosticRun.active_slot == "deployment").limit(1)
+    )
+    if deployment_active is not None:
+        raise DiagnosticRunBusy()
     planned_checks = [
         {"key": "deployment.database", "label": "Application database", "status": "pending"},
         {"key": "deployment.spool", "label": "Private transfer storage", "status": "pending"},
@@ -375,6 +442,9 @@ def create_diagnostic_run(db: Session, *, user: User, settings: Settings) -> Liv
         user_id=user.id,
         app_version=APP_VERSION,
         status="queued",
+        active_slot="deployment",
+        submission_key=submission_key,
+        deadline_at=utcnow() + RUN_DEADLINE,
         mode="demo" if settings.is_demo_mode else "live",
         checks_json=json.dumps(planned_checks, separators=(",", ":")),
     )
@@ -383,10 +453,15 @@ def create_diagnostic_run(db: Session, *, user: User, settings: Settings) -> Liv
         db.commit()
     except IntegrityError:
         db.rollback()
-        active = active_diagnostic_run(db, user_id=user.id)
-        if active is None:
-            raise
-        return active
+        existing = db.scalar(
+            select(LiveDiagnosticRun).where(
+                LiveDiagnosticRun.user_id == user.id,
+                LiveDiagnosticRun.submission_key == submission_key,
+            )
+        )
+        if existing is not None:
+            return existing
+        raise DiagnosticRunBusy() from None
     db.refresh(run)
     return run
 
@@ -407,48 +482,1205 @@ def active_diagnostic_run(db: Session, *, user_id: str) -> LiveDiagnosticRun | N
         select(LiveDiagnosticRun)
         .where(
             LiveDiagnosticRun.user_id == user_id,
-            LiveDiagnosticRun.status.in_(("queued", "running")),
+            LiveDiagnosticRun.status.in_(ACTIVE_DIAGNOSTIC_STATUSES),
         )
         .order_by(LiveDiagnosticRun.created_at.desc())
         .limit(1)
     )
 
 
-def reconcile_stale_diagnostic_runs(db: Session, *, user_id: str) -> None:
-    """Finalize work abandoned before its worker finished or claimed its lease."""
+def deployment_diagnostic_run(db: Session) -> LiveDiagnosticRun | None:
+    return db.scalar(
+        select(LiveDiagnosticRun)
+        .where(LiveDiagnosticRun.active_slot == "deployment")
+        .order_by(LiveDiagnosticRun.created_at.asc())
+        .limit(1)
+    )
+
+
+def request_diagnostic_cancel(db: Session, *, run_id: str, user_id: str) -> LiveDiagnosticRun:
+    run = db.scalar(
+        select(LiveDiagnosticRun)
+        .where(LiveDiagnosticRun.id == run_id, LiveDiagnosticRun.user_id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if run is None:
+        raise LookupError("Diagnostic run not found.")
+    if run.status in ACTIVE_DIAGNOSTIC_STATUSES:
+        run.cancel_requested_at = utcnow()
+        children = db.scalars(
+            select(LiveDiagnosticChild)
+            .where(
+                LiveDiagnosticChild.run_id == run.id,
+                LiveDiagnosticChild.dispatch_state.in_(
+                    ("prepared", "dispatching", "linked", "uncertain")
+                ),
+            )
+            .with_for_update()
+        ).all()
+        from app.services.pipeline_runs import (
+            TERMINAL_STATUSES,
+            request_cancel,
+        )
+
+        for child in children:
+            pipeline_run = (
+                db.get(PipelineRun, child.pipeline_run_id)
+                if child.pipeline_run_id
+                else find_diagnostic_child_run(db, child)
+            )
+            if pipeline_run is None or pipeline_run.status in TERMINAL_STATUSES:
+                continue
+            request_cancel(
+                db,
+                user=run.user,
+                run_id=pipeline_run.id,
+            )
+        db.commit()
+        db.refresh(run)
+    return run
+
+
+def diagnostic_child_cancel_requested(db: Session, *, pipeline_run_id: str) -> bool:
+    """Poll the parent suite cancellation and deadline at pipeline safe points."""
+    state = db.execute(
+        select(LiveDiagnosticRun.cancel_requested_at, LiveDiagnosticRun.deadline_at)
+        .join(LiveDiagnosticChild, LiveDiagnosticChild.run_id == LiveDiagnosticRun.id)
+        .where(LiveDiagnosticChild.pipeline_run_id == pipeline_run_id)
+    )
+    parent_state = state.one_or_none()
+    if parent_state is None:
+        return False
+    return bool(
+        parent_state.cancel_requested_at is not None
+        or (parent_state.deadline_at is not None and parent_state.deadline_at <= utcnow())
+    )
+
+
+def prepare_diagnostic_child(
+    db: Session,
+    *,
+    run: LiveDiagnosticRun,
+    check_key: str,
+    pipeline_definition_id: str,
+) -> LiveDiagnosticChild:
+    """Persist deterministic dispatch intent before the caller enqueues a pipeline run."""
+    worker_token = run.worker_token
+    locked_run = db.scalar(
+        select(LiveDiagnosticRun)
+        .where(LiveDiagnosticRun.id == run.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        locked_run is None
+        or locked_run.status != "running"
+        or locked_run.active_slot != "deployment"
+        or locked_run.worker_token is None
+        or locked_run.worker_token != worker_token
+        or locked_run.lease_expires_at is None
+        or locked_run.lease_expires_at <= utcnow()
+    ):
+        raise DiagnosticLeaseLost()
+    run = locked_run
+    token = hashlib.sha256(f"diagnostic:{run.id}:{check_key}".encode()).hexdigest()
+    child = db.scalar(
+        select(LiveDiagnosticChild).where(
+            LiveDiagnosticChild.run_id == run.id,
+            LiveDiagnosticChild.check_key == check_key,
+        )
+    )
+    if child is not None:
+        if child.pipeline_definition_id != pipeline_definition_id or child.user_id != run.user_id:
+            raise ValueError("The diagnostic child does not match its persisted dispatch intent.")
+        return child
+    if run.cancel_requested_at is not None or (
+        run.deadline_at is not None and run.deadline_at <= utcnow()
+    ):
+        raise ValueError("The diagnostic suite is not accepting child transfers.")
+    try:
+        checks = json.loads(run.checks_json)
+    except (TypeError, ValueError):
+        checks = []
+    if not isinstance(checks, list) or not any(
+        isinstance(item, dict) and item.get("key") == check_key and item.get("status") == "pending"
+        for item in checks
+    ):
+        raise ValueError("The diagnostic transfer check is not pending in this suite.")
+    definition = db.get(PipelineDefinition, pipeline_definition_id)
+    if definition is None or definition.user_id != run.user_id:
+        raise ValueError("The diagnostic pipeline definition is unavailable.")
+    if definition.diagnostic_suite_id not in {None, run.id}:
+        raise ValueError("The diagnostic pipeline belongs to another suite.")
+    definition.diagnostic_suite_id = run.id
+    definition.diagnostic_check_key = check_key
+    child = LiveDiagnosticChild(
+        run_id=run.id,
+        user_id=run.user_id,
+        check_key=check_key,
+        pipeline_definition_id=pipeline_definition_id,
+        idempotency_token=token,
+        dispatch_state="prepared",
+    )
+    db.add(child)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        child = db.scalar(
+            select(LiveDiagnosticChild).where(
+                LiveDiagnosticChild.run_id == run.id,
+                LiveDiagnosticChild.check_key == check_key,
+            )
+        )
+        if child is None or child.pipeline_definition_id != pipeline_definition_id:
+            raise ValueError(
+                "The diagnostic dispatch intent conflicts with another request."
+            ) from None
+    db.refresh(child)
+    return child
+
+
+def dispatch_diagnostic_child(
+    db: Session,
+    *,
+    run: LiveDiagnosticRun,
+    check_key: str,
+    pipeline: PipelineDefinition,
+    catalog: CatalogAccess,
+    enqueue: Callable[[str, str, str], PipelineRun],
+    csv_source_schema: ObjectSchema | None = None,
+) -> PipelineRun | None:
+    """Persist dispatch intent, run ordinary preflight, then use idempotent enqueue."""
+    expected_worker_token = run.worker_token
+    target_identity = diagnostic_resource_identity(db, user_id=pipeline.user_id, pipeline=pipeline)
+    require_diagnostic_target_available(
+        db,
+        user_id=pipeline.user_id,
+        provider=pipeline.destination_provider.casefold(),
+        resource_identity=target_identity,
+        legacy_resource_identity=diagnostic_target_identity(pipeline),
+    )
+    child = prepare_diagnostic_child(
+        db,
+        run=run,
+        check_key=check_key,
+        pipeline_definition_id=pipeline.id,
+    )
+    existing = find_diagnostic_child_run(db, child)
+    if existing is not None:
+        _yield_diagnostic_run_for_child(db, run, child)
+        return existing
+    if child.dispatch_state == "uncertain":
+        raise ValueError("The diagnostic dispatch needs reconciliation before it can continue.")
+    if child.dispatch_state not in {"prepared", "dispatching"}:
+        raise ValueError("The diagnostic transfer check has already reached a terminal state.")
+
+    from app.services.pipeline_preflight import PipelineReadinessError, read_only_pipeline_preflight
+    from app.services.pipeline_runs import snapshot_from_definition
+
+    try:
+        read_only_pipeline_preflight(
+            catalog,
+            snapshot_from_definition(pipeline),
+            csv_source_schema,
+        )
+    except PipelineReadinessError as exc:
+        code = exc.reason_code if exc.reason_code in _REPORT_CODES else "transfer_blocked"
+        finalized = _finish_waiting_diagnostic_child(
+            db,
+            run=run,
+            child=child,
+            child_state="failed",
+            status="queued",
+            code=code,
+            check_status="blocked",
+            pending_code="diagnostic_not_run",
+            details={"preflight_reason": code},
+            terminal=False,
+        )
+        if not finalized:
+            raise DiagnosticLeaseLost() from exc
+        return None
+
+    db.refresh(run)
+    if (
+        run.status != "running"
+        or run.worker_token is None
+        or run.worker_token != expected_worker_token
+        or run.lease_expires_at is None
+        or run.lease_expires_at <= utcnow()
+    ):
+        raise DiagnosticLeaseLost()
+    if run.cancel_requested_at is not None:
+        finalized = _finish_waiting_diagnostic_child(
+            db,
+            run=run,
+            child=child,
+            child_state="cancelled",
+            status="cancelled",
+            code="transfer_cancelled",
+            check_status="skipped",
+            pending_code="diagnostic_cancelled",
+        )
+        if not finalized:
+            raise DiagnosticLeaseLost()
+        raise DiagnosticCancelled()
+    if run.deadline_at is not None and run.deadline_at <= utcnow():
+        finalized = _finish_waiting_diagnostic_child(
+            db,
+            run=run,
+            child=child,
+            child_state="failed",
+            status="completed_with_failures",
+            code="transfer_deadline_expired",
+            check_status="failed",
+            pending_code="diagnostic_deadline_expired",
+        )
+        if not finalized:
+            raise DiagnosticLeaseLost()
+        raise DiagnosticDeadlineExpired()
+    result = execute_dml(
+        db,
+        update(LiveDiagnosticChild)
+        .where(
+            LiveDiagnosticChild.id == child.id,
+            LiveDiagnosticChild.dispatch_state.in_(("prepared", "dispatching")),
+        )
+        .values(dispatch_state="dispatching", updated_at=utcnow()),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise DiagnosticLeaseLost()
+    db.commit()
+    if not run.worker_token:
+        raise DiagnosticLeaseLost()
+    pipeline_run = enqueue(child.id, child.idempotency_token, run.worker_token)
+    attach_diagnostic_child(db, child=child, pipeline_run=pipeline_run)
+    _yield_diagnostic_run_for_child(db, run, child)
+    return pipeline_run
+
+
+def attach_diagnostic_child(
+    db: Session,
+    *,
+    child: LiveDiagnosticChild,
+    pipeline_run: PipelineRun,
+) -> LiveDiagnosticChild:
+    db.refresh(child)
+    if (
+        pipeline_run.user_id != child.user_id
+        or pipeline_run.pipeline_definition_id != child.pipeline_definition_id
+        or pipeline_run.idempotency_token != child.idempotency_token
+    ):
+        execute_dml(
+            db,
+            update(LiveDiagnosticChild)
+            .where(
+                LiveDiagnosticChild.id == child.id,
+                LiveDiagnosticChild.dispatch_state.in_(("prepared", "dispatching", "linked")),
+            )
+            .values(dispatch_state="uncertain", updated_at=utcnow()),
+        )
+        db.commit()
+        db.refresh(child)
+        raise ValueError("The queued pipeline run does not match its diagnostic dispatch intent.")
+    if child.dispatch_state not in {"prepared", "dispatching", "linked"}:
+        return child
+    if child.pipeline_run_id not in {None, pipeline_run.id}:
+        execute_dml(
+            db,
+            update(LiveDiagnosticChild)
+            .where(
+                LiveDiagnosticChild.id == child.id,
+                LiveDiagnosticChild.dispatch_state.in_(("prepared", "dispatching", "linked")),
+            )
+            .values(dispatch_state="uncertain", updated_at=utcnow()),
+        )
+        db.commit()
+        db.refresh(child)
+        raise ValueError("The diagnostic child is linked to a different pipeline run.")
+    result = execute_dml(
+        db,
+        update(LiveDiagnosticChild)
+        .where(
+            LiveDiagnosticChild.id == child.id,
+            LiveDiagnosticChild.dispatch_state.in_(("prepared", "dispatching", "linked")),
+            or_(
+                LiveDiagnosticChild.pipeline_run_id.is_(None),
+                LiveDiagnosticChild.pipeline_run_id == pipeline_run.id,
+            ),
+        )
+        .values(
+            pipeline_run_id=pipeline_run.id,
+            dispatch_state="linked",
+            updated_at=utcnow(),
+        ),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        db.refresh(child)
+        return child
+    db.commit()
+    db.refresh(child)
+    return child
+
+
+def find_diagnostic_child_run(db: Session, child: LiveDiagnosticChild) -> PipelineRun | None:
+    run = db.scalar(
+        select(PipelineRun).where(
+            PipelineRun.user_id == child.user_id,
+            PipelineRun.idempotency_token == child.idempotency_token,
+        )
+    )
+    if run is None:
+        return None
+    if run.pipeline_definition_id != child.pipeline_definition_id:
+        execute_dml(
+            db,
+            update(LiveDiagnosticChild)
+            .where(
+                LiveDiagnosticChild.id == child.id,
+                LiveDiagnosticChild.dispatch_state.in_(("prepared", "dispatching", "linked")),
+            )
+            .values(dispatch_state="uncertain", updated_at=utcnow()),
+        )
+        db.commit()
+        db.refresh(child)
+        return None
+    attach_diagnostic_child(db, child=child, pipeline_run=run)
+    return run
+
+
+def _yield_diagnostic_run_for_child(
+    db: Session, run: LiveDiagnosticRun, child: LiveDiagnosticChild
+) -> None:
     now = utcnow()
+    result = execute_dml(
+        db,
+        update(LiveDiagnosticRun)
+        .where(
+            LiveDiagnosticRun.id == run.id,
+            LiveDiagnosticRun.status == "running",
+            LiveDiagnosticRun.worker_token == run.worker_token,
+            LiveDiagnosticRun.lease_expires_at > now,
+        )
+        .values(
+            status="waiting_child",
+            worker_token=None,
+            lease_expires_at=None,
+        ),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise DiagnosticLeaseLost()
+    db.commit()
+    db.refresh(run)
+    db.refresh(child)
+
+
+def _update_diagnostic_run_state(
+    db: Session,
+    run: LiveDiagnosticRun,
+    *,
+    status: str,
+    terminal: bool,
+) -> bool:
+    statement = update(LiveDiagnosticRun).where(
+        LiveDiagnosticRun.id == run.id,
+        LiveDiagnosticRun.status == run.status,
+        LiveDiagnosticRun.worker_token == run.worker_token,
+        LiveDiagnosticRun.lease_expires_at == run.lease_expires_at,
+        LiveDiagnosticRun.checks_json == run.checks_json,
+        LiveDiagnosticRun.active_slot == "deployment",
+    )
+    result = execute_dml(
+        db,
+        statement.values(
+            status=status,
+            active_slot=None if terminal else "deployment",
+            worker_token=None,
+            lease_expires_at=None,
+            finished_at=utcnow() if terminal else None,
+        ),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        return False
+    db.commit()
+    db.refresh(run)
+    return True
+
+
+def _finish_waiting_diagnostic_child(
+    db: Session,
+    *,
+    run: LiveDiagnosticRun,
+    child: LiveDiagnosticChild,
+    child_state: str,
+    status: str,
+    code: str,
+    check_status: str,
+    pending_code: str,
+    details: dict[str, str] | None = None,
+    terminal: bool = True,
+    hold_pipeline: PipelineDefinition | None = None,
+    hold_connection_identity: str | None = None,
+) -> bool:
+    """Commit child outcome, report progress, target hold, and parent transition together."""
+
+    expected_parent = (
+        run.status,
+        run.worker_token,
+        run.checks_json,
+        run.lease_expires_at,
+    )
+    expected_child_state = child.dispatch_state
+    # Keep the same suite -> child lock order used by enqueue and cancellation.
+    db.scalar(
+        select(LiveDiagnosticRun)
+        .where(LiveDiagnosticRun.id == run.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    db.scalar(
+        select(LiveDiagnosticChild)
+        .where(LiveDiagnosticChild.id == child.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    original_checks_json = expected_parent[2]
+    checks = json.loads(original_checks_json)
+    now = utcnow()
+    completed_at = now.isoformat()
+    for item in checks:
+        if item.get("key") == child.check_key and item.get("status") in {"pending", "running"}:
+            item.update(
+                status=check_status,
+                code=code,
+                completed_at=completed_at,
+            )
+            if details is not None:
+                item["details"] = details
+        elif terminal and item.get("status") in {"pending", "running"}:
+            item.update(
+                status="skipped",
+                code=pending_code,
+                completed_at=completed_at,
+            )
+
+    child_result = execute_dml(
+        db,
+        update(LiveDiagnosticChild)
+        .where(
+            LiveDiagnosticChild.id == child.id,
+            LiveDiagnosticChild.run_id == run.id,
+            LiveDiagnosticChild.dispatch_state == expected_child_state,
+        )
+        .values(dispatch_state=child_state, updated_at=now),
+    )
+    if child_result.rowcount != 1:
+        db.rollback()
+        return False
+    if child_state == "uncertain":
+        _record_uncertain_diagnostic_target(
+            db,
+            child=child,
+            pipeline=hold_pipeline,
+            connection_identity=hold_connection_identity,
+        )
+
+    result = execute_dml(
+        db,
+        update(LiveDiagnosticRun)
+        .where(
+            LiveDiagnosticRun.id == run.id,
+            LiveDiagnosticRun.status == expected_parent[0],
+            LiveDiagnosticRun.worker_token == expected_parent[1],
+            LiveDiagnosticRun.checks_json == expected_parent[2],
+            LiveDiagnosticRun.active_slot == "deployment",
+            *(
+                [LiveDiagnosticRun.lease_expires_at > now]
+                if expected_parent[0] == "running"
+                else [LiveDiagnosticRun.lease_expires_at.is_(None)]
+            ),
+        )
+        .values(
+            checks_json=json.dumps(checks, separators=(",", ":")),
+            status=status,
+            active_slot=None if terminal else "deployment",
+            worker_token=None,
+            lease_expires_at=None,
+            finished_at=now if terminal else None,
+        ),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        return False
+    db.commit()
+    db.refresh(run)
+    db.refresh(child)
+    return True
+
+
+def diagnostic_target_identity(pipeline: PipelineDefinition) -> str:
+    try:
+        destination = json.loads(pipeline.destination_locator_json)
+    except (TypeError, ValueError):
+        destination = {}
+    return diagnostic_target_identity_for(pipeline.destination_provider, destination)
+
+
+def diagnostic_target_identity_for(provider: str, destination: object) -> str:
+    if provider.casefold() == "databricks":
+        try:
+            locator = DatabricksTableLocator.model_validate(destination)
+        except ValueError as exc:
+            raise ValueError("The Databricks diagnostic target identity is invalid.") from exc
+        return databricks_target_key(locator)
+    if provider.casefold() == "postgres":
+        try:
+            locator = PostgresTableLocator.model_validate(destination)
+        except ValueError:
+            pass
+        else:
+            destination = locator.model_dump(mode="json", by_alias=True)
+    if isinstance(destination, BaseModel):
+        destination = destination.model_dump(mode="json", by_alias=True)
+    if not isinstance(destination, dict):
+        destination = {}
+    canonical = json.dumps(destination, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(f"{provider.casefold()}:{canonical}".encode()).hexdigest()
+
+
+def diagnostic_resource_identity_for(
+    provider: str, destination: object, connection_identity: str | None
+) -> str:
+    """Return a resource identity scoped to a stable destination endpoint when known."""
+    target_identity = diagnostic_target_identity_for(provider, destination)
+    if connection_identity is None:
+        return target_identity
+    canonical = f"{provider.casefold()}:{connection_identity}:{target_identity}"
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _diagnostic_resource_identity(
+    pipeline: PipelineDefinition, connection_identity: str | None
+) -> str:
+    return diagnostic_resource_identity_for(
+        pipeline.destination_provider,
+        json.loads(pipeline.destination_locator_json or "{}"),
+        connection_identity,
+    )
+
+
+def diagnostic_resource_identity(db: Session, *, user_id: str, pipeline: PipelineDefinition) -> str:
+    """Return a target identity scoped to its stable configured destination."""
+    from app.services.destination_identity import destination_connection_identity
+
+    return _diagnostic_resource_identity(
+        pipeline,
+        destination_connection_identity(
+            db, user_id=user_id, provider=pipeline.destination_provider
+        ),
+    )
+
+
+def _record_uncertain_diagnostic_target(
+    db: Session,
+    *,
+    child: LiveDiagnosticChild,
+    pipeline: PipelineDefinition | None,
+    connection_identity: str | None,
+) -> None:
+    if pipeline is None:
+        return
+    identity = _diagnostic_resource_identity(pipeline, connection_identity)
+    existing = db.scalar(
+        select(LiveDiagnosticResource).where(
+            LiveDiagnosticResource.run_id == child.run_id,
+            LiveDiagnosticResource.check_key == child.check_key,
+            LiveDiagnosticResource.state.in_(
+                ("uncertain", "reconciliation_required", "manual_cleanup")
+            ),
+        )
+    )
+    if existing is None:
+        db.add(
+            LiveDiagnosticResource(
+                run_id=child.run_id,
+                check_key=child.check_key,
+                provider=pipeline.destination_provider.casefold(),
+                resource_kind="pipeline_destination",
+                resource_intent="diagnostic destination write",
+                resource_identity=identity,
+                state="reconciliation_required",
+            )
+        )
+    else:
+        existing.resource_identity = identity
+        existing.state = "reconciliation_required"
+
+
+def _set_diagnostic_child_check(
+    db: Session,
+    *,
+    child: LiveDiagnosticChild,
+    run: LiveDiagnosticRun,
+    pipeline_run: PipelineRun,
+) -> None:
+    checks = json.loads(run.checks_json)
+    now = datetime.now(UTC).isoformat()
+    status = "running"
+    code = (
+        "transfer_queued"
+        if pipeline_run.status == PipelineRunStatus.QUEUED.value
+        else "transfer_running"
+    )
+    details: dict[str, str] = {
+        "pipeline_run_id": pipeline_run.id,
+        "pipeline_status": pipeline_run.status,
+        "destination_impact": pipeline_run.data_impact or "not_applicable",
+        "verification": "pending",
+    }
+    child.dispatch_state = "linked"
+
+    for item in checks:
+        if item.get("key") != child.check_key:
+            continue
+        current_status = item.get("status")
+        if current_status not in {
+            "passed",
+            "succeeded",
+            "failed",
+            "missing",
+            "disabled",
+            "blocked",
+            "skipped",
+        }:
+            item.update(status=status, code=code, details=details)
+            item["started_at"] = item.get("started_at", now)
+        break
+    run.checks_json = json.dumps(checks, separators=(",", ":"))
+    db.commit()
+
+
+def _terminal_diagnostic_child_result(
+    pipeline_run: PipelineRun,
+) -> tuple[str, str, str, dict[str, str]] | None:
+    details = {
+        "pipeline_run_id": pipeline_run.id,
+        "pipeline_status": pipeline_run.status,
+        "destination_impact": pipeline_run.data_impact or "not_applicable",
+        "verification": "unverified",
+    }
+    if pipeline_run.status == PipelineRunStatus.SUCCEEDED.value:
+        return "succeeded", "succeeded", "transfer_completed_unverified", details
+    if pipeline_run.status == PipelineRunStatus.CANCELLED.value:
+        return "cancelled", "skipped", "transfer_cancelled", details
+    if pipeline_run.status == PipelineRunStatus.BLOCKED.value:
+        return "failed", "blocked", "transfer_blocked", details
+    if pipeline_run.status == PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value:
+        details["destination_impact"] = "uncertain"
+        details["reconciliation_required"] = "true"
+        return "uncertain", "failed", "transfer_reconciliation_required", details
+    if pipeline_run.status == PipelineRunStatus.FAILED.value:
+        return "failed", "failed", "transfer_failed", details
+    return None
+
+
+def reconcile_diagnostic_children(db: Session) -> bool:
+    """Reconcile child runs and parent progress atomically at terminal outcomes."""
+    child_ids = db.scalars(
+        select(LiveDiagnosticChild.id)
+        .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticChild.run_id)
+        .where(
+            LiveDiagnosticRun.active_slot == "deployment",
+            LiveDiagnosticRun.status.in_(ACTIVE_DIAGNOSTIC_STATUSES),
+            LiveDiagnosticChild.dispatch_state.in_(
+                (
+                    "prepared",
+                    "dispatching",
+                    "linked",
+                    "uncertain",
+                    "succeeded",
+                    "failed",
+                    "cancelled",
+                )
+            ),
+        )
+        .order_by(LiveDiagnosticChild.created_at.asc())
+    ).all()
+    changed = False
+    for child_id in child_ids:
+        child_run_id = db.scalar(
+            select(LiveDiagnosticChild.run_id).where(LiveDiagnosticChild.id == child_id)
+        )
+        if child_run_id is None:
+            continue
+        # Match enqueue/cancel lock order (suite then child) so reconciliation
+        # cannot deadlock dispatch admission under PostgreSQL row locking.
+        run = db.scalar(
+            select(LiveDiagnosticRun)
+            .where(
+                LiveDiagnosticRun.id == child_run_id,
+                LiveDiagnosticRun.active_slot == "deployment",
+                LiveDiagnosticRun.status.in_(ACTIVE_DIAGNOSTIC_STATUSES),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if run is None:
+            continue
+        child = db.scalar(
+            select(LiveDiagnosticChild)
+            .where(LiveDiagnosticChild.id == child_id)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if child is None or child.run_id != run.id:
+            continue
+        terminal_child = child.dispatch_state in {
+            "succeeded",
+            "failed",
+            "cancelled",
+            "uncertain",
+        }
+        try:
+            parent_checks = json.loads(run.checks_json)
+        except (TypeError, ValueError):
+            parent_checks = []
+        child_check = next(
+            (
+                item
+                for item in parent_checks
+                if isinstance(item, dict) and item.get("key") == child.check_key
+            ),
+            None,
+        )
+        if (
+            terminal_child
+            and child_check is not None
+            and child_check.get("status") in TERMINAL_DIAGNOSTIC_CHECK_STATUSES
+        ):
+            other_active_child_id = db.scalar(
+                select(LiveDiagnosticChild.id)
+                .where(
+                    LiveDiagnosticChild.run_id == run.id,
+                    LiveDiagnosticChild.id != child.id,
+                    LiveDiagnosticChild.dispatch_state.in_(
+                        ("prepared", "dispatching", "linked", "uncertain")
+                    ),
+                )
+                .limit(1)
+            )
+            if other_active_child_id is not None:
+                continue
+            if run.status == "waiting_child":
+                # Older versions committed the child and check result separately
+                # from the parent transition. Preserve the already recorded check
+                # result while repairing the still-active suite state.
+                deadline_expired = run.deadline_at is not None and run.deadline_at <= utcnow()
+                if child.dispatch_state == "uncertain":
+                    parent_status, terminal, pending_code = (
+                        "completed_with_failures",
+                        True,
+                        "diagnostic_not_run",
+                    )
+                elif run.cancel_requested_at is not None:
+                    parent_status, terminal, pending_code = (
+                        ("completed_with_failures", True, "diagnostic_deadline_expired")
+                        if deadline_expired
+                        else ("cancelled", True, "diagnostic_cancelled")
+                    )
+                elif deadline_expired:
+                    parent_status, terminal, pending_code = (
+                        "completed_with_failures",
+                        True,
+                        "diagnostic_deadline_expired",
+                    )
+                else:
+                    parent_status, terminal, pending_code = (
+                        "queued",
+                        False,
+                        "diagnostic_not_run",
+                    )
+                hold_pipeline = (
+                    db.get(PipelineDefinition, child.pipeline_definition_id)
+                    if child.dispatch_state == "uncertain" and child.pipeline_definition_id
+                    else None
+                )
+                hold_pipeline_run = (
+                    db.get(PipelineRun, child.pipeline_run_id)
+                    if child.dispatch_state == "uncertain" and child.pipeline_run_id
+                    else None
+                )
+                changed = (
+                    _finish_waiting_diagnostic_child(
+                        db,
+                        run=run,
+                        child=child,
+                        child_state=child.dispatch_state,
+                        status=parent_status,
+                        code=str(child_check.get("code") or "transfer_result_recorded"),
+                        check_status=str(child_check.get("status") or "failed"),
+                        pending_code=pending_code,
+                        details=child_check.get("details")
+                        if isinstance(child_check.get("details"), dict)
+                        else None,
+                        terminal=terminal,
+                        hold_pipeline=hold_pipeline,
+                        hold_connection_identity=(
+                            hold_pipeline_run.destination_connection_identity
+                            if hold_pipeline_run is not None
+                            else None
+                        ),
+                    )
+                    or changed
+                )
+            continue
+        if (
+            run.deadline_at is not None
+            and run.deadline_at <= utcnow()
+            and run.cancel_requested_at is None
+        ):
+            run.cancel_requested_at = utcnow()
+            db.commit()
+            db.refresh(run)
+        pipeline_run = (
+            db.get(PipelineRun, child.pipeline_run_id)
+            if child.pipeline_run_id
+            else find_diagnostic_child_run(db, child)
+        )
+        if pipeline_run is None:
+            if child.dispatch_state in {"prepared", "dispatching"}:
+                if (
+                    run.status == "running"
+                    and run.lease_expires_at is not None
+                    and run.lease_expires_at > utcnow()
+                    and run.cancel_requested_at is None
+                    and (run.deadline_at is None or run.deadline_at > utcnow())
+                ):
+                    continue
+                deadline_expired = run.deadline_at is not None and run.deadline_at <= utcnow()
+                cancelled = run.cancel_requested_at is not None
+                terminal_status = (
+                    "completed_with_failures"
+                    if deadline_expired
+                    else "cancelled"
+                    if cancelled
+                    else "queued"
+                )
+                terminal_code = (
+                    "transfer_deadline_expired"
+                    if deadline_expired
+                    else "transfer_cancelled"
+                    if cancelled
+                    else "transfer_dispatch_interrupted"
+                )
+                changed = (
+                    _finish_waiting_diagnostic_child(
+                        db,
+                        run=run,
+                        child=child,
+                        child_state="cancelled" if cancelled and not deadline_expired else "failed",
+                        status=terminal_status,
+                        code=terminal_code,
+                        check_status="skipped" if cancelled and not deadline_expired else "failed",
+                        pending_code="diagnostic_deadline_expired"
+                        if deadline_expired
+                        else "diagnostic_cancelled"
+                        if cancelled
+                        else "diagnostic_not_run",
+                        terminal=deadline_expired or cancelled,
+                    )
+                    or changed
+                )
+            continue
+
+        if (
+            run.cancel_requested_at is not None
+            and pipeline_run.cancel_requested_at is None
+            and pipeline_run.status
+            not in {
+                PipelineRunStatus.BLOCKED.value,
+                PipelineRunStatus.SUCCEEDED.value,
+                PipelineRunStatus.FAILED.value,
+                PipelineRunStatus.CANCELLED.value,
+                PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value,
+            }
+        ):
+            from app.services.pipeline_runs import request_cancel
+
+            user = db.get(User, child.user_id)
+            if user is not None:
+                request_cancel(db, user=user, run_id=pipeline_run.id)
+                db.refresh(pipeline_run)
+
+        terminal_result = _terminal_diagnostic_child_result(pipeline_run)
+        if terminal_result is not None:
+            child_state, check_status, check_code, details = terminal_result
+            hold_pipeline = (
+                db.get(PipelineDefinition, child.pipeline_definition_id)
+                if child_state == "uncertain" and child.pipeline_definition_id
+                else None
+            )
+            if child_state == "uncertain":
+                parent_status = "completed_with_failures"
+                pending_code = "diagnostic_not_run"
+                terminal = True
+            elif run.cancel_requested_at is not None:
+                deadline_expired = run.deadline_at is not None and run.deadline_at <= utcnow()
+                parent_status = "completed_with_failures" if deadline_expired else "cancelled"
+                pending_code = (
+                    "diagnostic_deadline_expired" if deadline_expired else "diagnostic_cancelled"
+                )
+                terminal = True
+            else:
+                parent_status = "queued"
+                pending_code = "diagnostic_not_run"
+                terminal = False
+            changed = (
+                _finish_waiting_diagnostic_child(
+                    db,
+                    run=run,
+                    child=child,
+                    child_state=child_state,
+                    status=parent_status,
+                    code=check_code,
+                    check_status=check_status,
+                    pending_code=pending_code,
+                    details=details,
+                    terminal=terminal,
+                    hold_pipeline=hold_pipeline,
+                    hold_connection_identity=pipeline_run.destination_connection_identity,
+                )
+                or changed
+            )
+            continue
+
+        previous = (child.dispatch_state, run.status, run.checks_json)
+        _set_diagnostic_child_check(db, child=child, run=run, pipeline_run=pipeline_run)
+        if child.dispatch_state == "linked":
+            if run.status != "waiting_child" or run.worker_token is not None:
+                changed = (
+                    _update_diagnostic_run_state(db, run, status="waiting_child", terminal=False)
+                    or changed
+                )
+        changed = changed or previous != (child.dispatch_state, run.status, run.checks_json)
+    return changed
+
+
+def require_diagnostic_target_available(
+    db: Session,
+    *,
+    user_id: str,
+    provider: str,
+    resource_identity: str,
+    legacy_resource_identity: str | None = None,
+) -> None:
+    if (
+        legacy_resource_identity
+        and resource_identity == legacy_resource_identity
+        and provider.casefold() != "databricks"
+    ):
+        # A locator-only identity cannot establish that another owner's
+        # connection reaches this same endpoint. Keep old and unfingerprinted
+        # holds fail-closed for their owner only.
+        identity_clause = and_(
+            LiveDiagnosticRun.user_id == user_id,
+            LiveDiagnosticResource.resource_identity == legacy_resource_identity,
+        )
+    elif legacy_resource_identity:
+        identity_clause = or_(
+            LiveDiagnosticResource.resource_identity == resource_identity,
+            and_(
+                LiveDiagnosticRun.user_id == user_id,
+                LiveDiagnosticResource.resource_identity == legacy_resource_identity,
+            ),
+        )
+    else:
+        identity_clause = LiveDiagnosticResource.resource_identity == resource_identity
+    held = db.scalar(
+        select(LiveDiagnosticResource.id)
+        .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
+        .where(
+            LiveDiagnosticResource.provider == provider,
+            # Existing holds used a locator-only identity before connection
+            # fingerprints were persisted. Keep them fail-closed for the same
+            # credential owner while new holds are endpoint-scoped.
+            identity_clause,
+            LiveDiagnosticResource.state.in_(
+                ("uncertain", "reconciliation_required", "manual_cleanup")
+            ),
+        )
+        .limit(1)
+    )
+    if held is not None:
+        raise ValueError("The diagnostic target is held for reconciliation.")
+
+
+def list_diagnostic_resources(
+    db: Session, *, run_id: str, user_id: str
+) -> list[LiveDiagnosticResource]:
+    """List resources for an administrator's diagnostic suite."""
+    return list(
+        db.scalars(
+            select(LiveDiagnosticResource)
+            .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
+            .where(LiveDiagnosticResource.run_id == run_id, LiveDiagnosticRun.user_id == user_id)
+            .order_by(LiveDiagnosticResource.created_at, LiveDiagnosticResource.id)
+        ).all()
+    )
+
+
+def resolve_diagnostic_resource(
+    db: Session, *, resource_id: str, user_id: str
+) -> LiveDiagnosticResource:
+    """Clear a target hold after its owner reconciles the provider resource."""
+    resource = db.scalar(
+        select(LiveDiagnosticResource)
+        .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
+        .where(
+            LiveDiagnosticResource.id == resource_id,
+            LiveDiagnosticRun.user_id == user_id,
+        )
+        .with_for_update()
+    )
+    if resource is None:
+        raise LookupError("Diagnostic resource not found.")
+    if resource.state in {"uncertain", "reconciliation_required", "manual_cleanup"}:
+        resource.state = "resolved"
+        child = db.scalar(
+            select(LiveDiagnosticChild).where(
+                LiveDiagnosticChild.run_id == resource.run_id,
+                LiveDiagnosticChild.check_key == resource.check_key,
+                LiveDiagnosticChild.dispatch_state == "uncertain",
+            )
+        )
+        if child is not None:
+            if child.pipeline_run_id is not None:
+                from app.services.pipeline_runs import (
+                    _reconciliation_reviewed,
+                    _run_requires_reconciliation_review,
+                )
+
+                linked_run = db.get(PipelineRun, child.pipeline_run_id)
+                if (
+                    linked_run is not None
+                    and _run_requires_reconciliation_review(linked_run)
+                    and not _reconciliation_reviewed(linked_run)
+                ):
+                    raise ValueError(
+                        "Review the linked pipeline run's reconciliation before resolving this hold."
+                    )
+            child.dispatch_state = "resolved"
+        db.commit()
+        db.refresh(resource)
+    return resource
+
+
+def prune_diagnostic_history(
+    db: Session, *, retention_days: int = 30, now: datetime | None = None
+) -> int:
+    cutoff = (now or utcnow()) - timedelta(days=retention_days)
     runs = db.scalars(
         select(LiveDiagnosticRun).where(
-            LiveDiagnosticRun.user_id == user_id,
-            LiveDiagnosticRun.status.in_(("queued", "running")),
+            LiveDiagnosticRun.status.not_in(ACTIVE_DIAGNOSTIC_STATUSES),
+            LiveDiagnosticRun.finished_at.is_not(None),
+            LiveDiagnosticRun.finished_at < cutoff,
         )
     ).all()
+    removed = 0
     for run in runs:
-        queued_timed_out = run.status == "queued" and run.created_at <= now - QUEUED_RUN_TIMEOUT
+        unresolved_resource = db.scalar(
+            select(LiveDiagnosticResource.id)
+            .where(
+                LiveDiagnosticResource.run_id == run.id,
+                LiveDiagnosticResource.state.not_in(("removed", "resolved")),
+            )
+            .limit(1)
+        )
+        unresolved_child = db.scalar(
+            select(LiveDiagnosticChild.id)
+            .where(
+                LiveDiagnosticChild.run_id == run.id,
+                LiveDiagnosticChild.dispatch_state.in_(
+                    ("prepared", "dispatching", "linked", "uncertain")
+                ),
+            )
+            .limit(1)
+        )
+        if unresolved_resource is not None or unresolved_child is not None:
+            continue
+        db.delete(run)
+        removed += 1
+    db.commit()
+    return removed
+
+
+class DiagnosticRunBusy(RuntimeError):
+    """A diagnostic suite is already active for this deployment."""
+
+
+def reconcile_stale_diagnostic_runs(db: Session, *, user_id: str | None = None) -> None:
+    """Return abandoned read-only checks to the durable supervisor queue."""
+    now = utcnow()
+    conditions: list[ColumnElement[bool]] = [LiveDiagnosticRun.status.in_(("queued", "running"))]
+    if user_id is not None:
+        conditions.append(LiveDiagnosticRun.user_id == user_id)
+    runs = db.scalars(select(LiveDiagnosticRun).where(*conditions)).all()
+    for run in runs:
         lease_expired = (
             run.status == "running"
             and run.lease_expires_at is not None
             and run.lease_expires_at <= now
         )
-        if not queued_timed_out and not lease_expired:
+        if run.status != "queued" and not lease_expired:
             continue
 
-        checks = json.loads(run.checks_json)
-        for item in checks:
-            if item.get("status") in {"pending", "running"}:
-                item.update(
-                    status="skipped",
-                    code="diagnostic_interrupted",
-                    completed_at=now.replace(tzinfo=UTC).isoformat(),
+        child_keys = set(
+            db.scalars(
+                select(LiveDiagnosticChild.check_key).where(
+                    LiveDiagnosticChild.run_id == run.id,
+                    LiveDiagnosticChild.dispatch_state.in_(
+                        ("prepared", "dispatching", "linked", "uncertain")
+                    ),
                 )
+            ).all()
+        )
+        has_pending_child = bool(child_keys)
+        checks = json.loads(run.checks_json)
+        expired = run.deadline_at is not None and run.deadline_at <= now
+        for item in checks:
+            if item.get("key") in child_keys:
+                continue
+            if item.get("status") not in {"pending", "running"}:
+                continue
+            item.update(
+                status="pending"
+                if (not expired and run.cancel_requested_at is None) or has_pending_child
+                else "skipped",
+                code="diagnostic_deadline_expired"
+                if expired
+                else "diagnostic_cancelled"
+                if run.cancel_requested_at is not None
+                else None,
+            )
+            item.pop("started_at", None)
+            item.pop("completed_at", None)
+            if expired or run.cancel_requested_at is not None:
+                item["completed_at"] = now.replace(tzinfo=UTC).isoformat()
         condition = [
             LiveDiagnosticRun.id == run.id,
-            LiveDiagnosticRun.user_id == user_id,
             LiveDiagnosticRun.status == run.status,
             LiveDiagnosticRun.checks_json == run.checks_json,
         ]
+        if user_id is not None:
+            condition.append(LiveDiagnosticRun.user_id == user_id)
         if run.status == "queued":
-            condition.extend([LiveDiagnosticRun.created_at == run.created_at])
+            condition.append(LiveDiagnosticRun.deadline_at == run.deadline_at)
         else:
             condition.extend(
                 [
@@ -462,16 +1694,40 @@ def reconcile_stale_diagnostic_runs(db: Session, *, user_id: str) -> None:
             .where(*condition)
             .values(
                 checks_json=json.dumps(checks, separators=(",", ":")),
-                status="interrupted",
+                status="queued"
+                if has_pending_child
+                else "cancelled"
+                if run.cancel_requested_at is not None
+                else "completed_with_failures"
+                if expired
+                else "queued",
+                active_slot=None
+                if (expired or run.cancel_requested_at is not None) and not has_pending_child
+                else "deployment",
                 worker_token=None,
                 lease_expires_at=None,
-                finished_at=now,
+                finished_at=now
+                if (expired or run.cancel_requested_at is not None) and not has_pending_child
+                else None,
             ),
         )
         if result.rowcount:
             db.commit()
         else:
             db.rollback()
+
+
+def process_pending_diagnostic_runs(runtime) -> bool:
+    """Claim durable queued suites from the app supervisor after restart or wakeup."""
+    with runtime.context():
+        with runtime.sessions() as db:
+            reconcile_stale_diagnostic_runs(db)
+            reconcile_diagnostic_children(db)
+            run = deployment_diagnostic_run(db)
+            run_id = run.id if run is not None and run.status == "queued" else None
+        if run_id is None:
+            return False
+        return _execute_diagnostic_checks(run_id, runtime.execution_settings)
 
 
 def owned_diagnostic_run(db: Session, *, run_id: str, user_id: str) -> LiveDiagnosticRun:
@@ -513,6 +1769,8 @@ def format_readiness_report(run: LiveDiagnosticRun) -> str:
             continue
         key = item.get("key")
         label = _REPORT_LABELS.get(key) if isinstance(key, str) else None
+        if label is None and isinstance(key, str) and key.startswith("diagnostic.transfer."):
+            label = _REPORT_LABELS["diagnostic.transfer"]
         if label is None:
             continue
         check_status = item.get("status")
@@ -521,6 +1779,36 @@ def format_readiness_report(run: LiveDiagnosticRun) -> str:
         code = item.get("code")
         safe_code = code if isinstance(code, str) and code in _REPORT_CODES else "check_failed"
         lines.append(f"- {label}: {check_status} (code: {safe_code})")
+        details = item.get("details")
+        if isinstance(details, dict) and isinstance(details.get("pipeline_run_id"), str):
+            child_status = details.get("pipeline_status")
+            impact = details.get("destination_impact")
+            verification = details.get("verification")
+            child_status = (
+                child_status
+                if child_status in {value.value for value in PipelineRunStatus}
+                else "unknown"
+            )
+            impact = (
+                impact
+                if impact
+                in {
+                    "not_applicable",
+                    "unchanged",
+                    "rolled_back",
+                    "changed",
+                    "uncertain",
+                    "verified",
+                }
+                else "unknown"
+            )
+            verification = (
+                verification if verification in {"pending", "unverified", "verified"} else "unknown"
+            )
+            lines.append(
+                f"  Child run reference: {_safe_report_token(details['pipeline_run_id'])} "
+                f"(status: {child_status}; destination impact: {impact}; verification: {verification})"
+            )
         if key == "deployment.schema":
             details = item.get("details")
             if isinstance(details, dict):
@@ -546,6 +1834,7 @@ def _diagnostic_check_counts(checks: list[object]) -> dict[str, int]:
         "pending": 0,
         "running": 0,
         "passed": 0,
+        "succeeded": 0,
         "failed": 0,
         "missing": 0,
         "blocked": 0,
@@ -581,6 +1870,19 @@ def diagnostic_checks_for_display(run: LiveDiagnosticRun) -> list[object]:
         checks = []
     parsed = checks if isinstance(checks, list) else []
     return _normalize_legacy_checks(parsed, run.status)
+
+
+def _diagnostic_check(run: LiveDiagnosticRun, key: str) -> dict[str, object]:
+    try:
+        checks = json.loads(run.checks_json)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(checks, list):
+        return {}
+    return next(
+        (item for item in checks if isinstance(item, dict) and item.get("key") == key),
+        {},
+    )
 
 
 def _normalize_legacy_checks(checks: list[object], run_status: str | None) -> list[object]:
@@ -646,25 +1948,72 @@ def _report_timestamp(value: datetime | None) -> str:
     return normalized.isoformat(timespec="seconds")
 
 
-async def execute_diagnostic_run(runtime, run_id: str) -> None:
-    """Run checks in a runtime-owned worker and persist each completed result."""
-    try:
-        await runtime.run_owned_sync(_execute_diagnostic_checks, run_id, runtime.execution_settings)
-    except Exception as exc:
-        log.error("Unable to execute diagnostic run %s: %s", run_id, type(exc).__name__)
-
-
-def _execute_diagnostic_checks(run_id: str, settings: Settings) -> None:
+def _execute_diagnostic_checks(run_id: str, settings: Settings) -> bool:
     worker_token = _claim_diagnostic_run(run_id)
     if worker_token is None:
-        return
+        return False
     with _diagnostic_heartbeat(run_id, worker_token):
         try:
             _run_diagnostic_checks(run_id, settings, worker_token)
         except DiagnosticLeaseLost:
-            return
+            return True
+        except DiagnosticAdministratorUnavailable:
+            _finish_diagnostic_worker(run_id, worker_token, "failed", "administrator_unavailable")
+        except DiagnosticCancelled:
+            _finish_diagnostic_worker(run_id, worker_token, "cancelled", "diagnostic_cancelled")
+        except DiagnosticDeadlineExpired:
+            _finish_diagnostic_worker(
+                run_id, worker_token, "completed_with_failures", "diagnostic_deadline_expired"
+            )
         except Exception as exc:
             _record_unexpected_failure(run_id, worker_token, exc)
+    return True
+
+
+def _finish_diagnostic_worker(run_id: str, worker_token: str, status: str, code: str) -> None:
+    with current_session_factory()() as db:
+        run = db.get(LiveDiagnosticRun, run_id)
+        if (
+            run is None
+            or run.status != "running"
+            or run.worker_token != worker_token
+            or run.lease_expires_at is None
+            or run.lease_expires_at <= utcnow()
+        ):
+            return
+        original_checks_json = run.checks_json
+        checks = json.loads(run.checks_json)
+        for item in checks:
+            if item["status"] in {"pending", "running"}:
+                item.update(
+                    status="skipped",
+                    code=code,
+                    completed_at=datetime.now(UTC).isoformat(),
+                )
+        now = utcnow()
+        result = execute_dml(
+            db,
+            update(LiveDiagnosticRun)
+            .where(
+                LiveDiagnosticRun.id == run_id,
+                LiveDiagnosticRun.status == "running",
+                LiveDiagnosticRun.worker_token == worker_token,
+                LiveDiagnosticRun.lease_expires_at > now,
+                LiveDiagnosticRun.checks_json == original_checks_json,
+            )
+            .values(
+                checks_json=json.dumps(checks, separators=(",", ":")),
+                status=status,
+                active_slot=None,
+                worker_token=None,
+                lease_expires_at=None,
+                finished_at=now,
+            ),
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            return
+        db.commit()
 
 
 def _heartbeat_diagnostic_lease(
@@ -723,6 +2072,7 @@ def _claim_diagnostic_run(run_id: str) -> str | None:
             .where(
                 LiveDiagnosticRun.id == run_id,
                 LiveDiagnosticRun.status == "queued",
+                LiveDiagnosticRun.deadline_at > now,
             )
             .values(
                 status="running",
@@ -750,16 +2100,25 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
             _finish_run(db, run, "failed")
             return
         try:
-            _start_check(db, run, "deployment.database")
-            _run_database_probe(db, "database")
+            if _start_check(db, run, "deployment.database"):
+                _run_database_probe(db, "database")
         except Exception as exc:
+            if isinstance(exc, DiagnosticAdministratorUnavailable):
+                _block_pending_checks(db, run, "administrator_unavailable")
+                _finish_run(db, run, "failed")
+                return
             db.rollback()
             code = _database_error_code(exc)
             _record_check(db, run, "deployment.database", "failed", code)
         else:
-            _record_check(db, run, "deployment.database", "passed", "database_accessible")
+            if _diagnostic_check(run, "deployment.database").get("status") == "running":
+                # The probe completed in this worker; terminal outcomes are immutable on recovery.
+                _record_check(db, run, "deployment.database", "passed", "database_accessible")
         _check_spool(db, run, settings)
         _check_schema(db, run)
+
+        # Spool/schema checks can be recovered independently; the helper reads the refreshed
+        # persisted state before deciding whether more work is needed.
         for provider in PROVIDER_LABELS:
             if provider == "databricks" and not settings.pipeline_enable_databricks:
                 continue
@@ -786,93 +2145,157 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                     )
                 continue
             tested_identity = (secret.id, secret.updated_at)
-            try:
-                _start_check(db, run, f"{provider}.connection")
-                checked = _test_diagnostic_connection(
-                    db,
-                    run=run,
-                    user=user,
-                    provider=provider,
-                    settings=settings,
-                    expected_identity=tested_identity,
-                )
-            except DiagnosticAdministratorUnavailable:
-                db.rollback()
-                _record_check(
-                    db,
-                    run,
-                    f"{provider}.connection",
-                    "blocked",
-                    "administrator_unavailable",
-                )
-                _block_pending_checks(db, run, "administrator_unavailable")
-                break
-            except DiagnosticCredentialsStale:
-                db.rollback()
-                _record_check(db, run, f"{provider}.connection", "blocked", "credentials_stale")
-                if provider == "databricks":
-                    _record_check(db, run, "databricks.compute", "blocked", "credentials_stale")
-                _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
-                continue
-            except (SecretStorageError, ConnectorError, ValueError) as exc:
-                db.rollback()
-                safe_code = _connection_error_code(exc)
-                connection_status = (
-                    "missing" if safe_code == "default_dataset_not_configured" else "failed"
-                )
-                _record_check(db, run, f"{provider}.connection", connection_status, safe_code)
-                if provider == "databricks":
+            connection_check = _diagnostic_check(run, f"{provider}.connection")
+            checked: ConnectionHealth | None = None
+            if connection_check.get("status") == "pending":
+                try:
+                    if not _start_check(db, run, f"{provider}.connection"):
+                        connection_check = _diagnostic_check(run, f"{provider}.connection")
+                        if connection_check.get("status") == "passed":
+                            details = connection_check.get("details")
+                            if isinstance(details, dict):
+                                checked = ConnectionHealth(
+                                    status="connected",
+                                    message="Previously completed diagnostic connection check.",
+                                    latency_ms=0,
+                                    runtime_status=(
+                                        "RUNNING"
+                                        if details.get("compute_ready") == "true"
+                                        else "STOPPED"
+                                    ),
+                                )
+                    else:
+                        checked = _test_diagnostic_connection(
+                            db,
+                            run=run,
+                            user=user,
+                            provider=provider,
+                            settings=settings,
+                            expected_identity=tested_identity,
+                        )
+                        connection_check = {"status": "running"}
+                except DiagnosticAdministratorUnavailable:
+                    db.rollback()
                     _record_check(
-                        db, run, "databricks.compute", "blocked", "connection_check_failed"
+                        db,
+                        run,
+                        f"{provider}.connection",
+                        "blocked",
+                        "administrator_unavailable",
                     )
-                catalog_status = (
-                    "failed"
-                    if provider in {"mss", "mcscop"} and safe_code == "source_not_found"
-                    else "blocked"
-                )
-                _record_check(
-                    db,
-                    run,
-                    f"{provider}.catalog",
-                    catalog_status,
-                    safe_code
-                    if catalog_status == "failed"
-                    else "connection_check_required"
-                    if safe_code == "default_dataset_not_configured"
-                    else "connection_check_failed",
-                )
-                continue
-            if checked.status != "connected":
-                safe_code = "connection_test_incomplete"
-                _record_check(
-                    db,
-                    run,
-                    f"{provider}.connection",
-                    "failed",
-                    safe_code,
-                )
-                if provider == "databricks":
+                    _block_pending_checks(db, run, "administrator_unavailable")
+                    break
+                except DiagnosticCredentialsStale:
+                    db.rollback()
+                    _record_check(db, run, f"{provider}.connection", "blocked", "credentials_stale")
+                    if provider == "databricks":
+                        _record_check(db, run, "databricks.compute", "blocked", "credentials_stale")
+                    _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
+                    continue
+                except (SecretStorageError, ConnectorError, ValueError) as exc:
+                    db.rollback()
+                    safe_code = _connection_error_code(exc)
+                    connection_status = (
+                        "missing" if safe_code == "default_dataset_not_configured" else "failed"
+                    )
+                    _record_check(db, run, f"{provider}.connection", connection_status, safe_code)
+                    if provider == "databricks":
+                        _record_check(
+                            db, run, "databricks.compute", "blocked", "connection_check_failed"
+                        )
+                    catalog_status = (
+                        "failed"
+                        if provider in {"mss", "mcscop"} and safe_code == "source_not_found"
+                        else "blocked"
+                    )
                     _record_check(
-                        db, run, "databricks.compute", "blocked", "connection_check_failed"
+                        db,
+                        run,
+                        f"{provider}.catalog",
+                        catalog_status,
+                        safe_code
+                        if catalog_status == "failed"
+                        else "connection_check_required"
+                        if safe_code == "default_dataset_not_configured"
+                        else "connection_check_failed",
                     )
-                catalog_status = (
-                    "failed"
-                    if provider in {"mss", "mcscop"}
-                    and safe_code in {"default_dataset_not_configured", "source_not_found"}
-                    else "blocked"
+                    continue
+                if connection_check.get("status") == "running":
+                    if checked is None:
+                        raise DiagnosticLeaseLost()
+                    if checked.status != "connected":
+                        safe_code = "connection_test_incomplete"
+                        _record_check(db, run, f"{provider}.connection", "failed", safe_code)
+                        if provider == "databricks":
+                            _record_check(
+                                db, run, "databricks.compute", "blocked", "connection_check_failed"
+                            )
+                        _record_check(
+                            db, run, f"{provider}.catalog", "blocked", "connection_check_failed"
+                        )
+                        continue
+                    details = {
+                        "credential_ref": secret.id,
+                        "credential_revision": secret.updated_at.isoformat(),
+                    }
+                    if provider == "databricks":
+                        details["compute_ready"] = (
+                            "true" if checked.runtime_status in {"RUNNING", "RESIZING"} else "false"
+                        )
+                    _record_check(
+                        db,
+                        run,
+                        f"{provider}.connection",
+                        "passed",
+                        "management_api_available"
+                        if provider == "databricks"
+                        else "connection_available",
+                        details=details,
+                    )
+                    connection_check = _diagnostic_check(run, f"{provider}.connection")
+            elif connection_check.get("status") == "passed":
+                details = connection_check.get("details")
+                if not isinstance(details, dict) or (
+                    details.get("credential_ref") != tested_identity[0]
+                    or details.get("credential_revision") != tested_identity[1].isoformat()
+                ):
+                    _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
+                    continue
+                checked = ConnectionHealth(
+                    status="connected",
+                    message="Previously completed diagnostic connection check.",
+                    latency_ms=0,
+                    runtime_status=(
+                        "RUNNING" if details.get("compute_ready") == "true" else "STOPPED"
+                    ),
                 )
-                _record_check(
-                    db,
-                    run,
-                    f"{provider}.catalog",
-                    catalog_status,
-                    safe_code if catalog_status == "failed" else "connection_check_failed",
-                )
+            else:
+                _record_check(db, run, f"{provider}.catalog", "blocked", "connection_check_failed")
                 continue
-            connection_code = (
-                "management_api_available" if provider == "databricks" else "connection_available"
-            )
-            _record_check(db, run, f"{provider}.connection", "passed", connection_code)
+
+            if connection_check.get("status") == "passed":
+                details = connection_check.get("details")
+                if not isinstance(details, dict) or (
+                    details.get("credential_ref") != tested_identity[0]
+                    or details.get("credential_revision") != tested_identity[1].isoformat()
+                ):
+                    _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
+                    continue
+                if checked is None:
+                    checked = ConnectionHealth(
+                        status="connected",
+                        message="Previously completed diagnostic connection check.",
+                        latency_ms=0,
+                        runtime_status=(
+                            "RUNNING" if details.get("compute_ready") == "true" else "STOPPED"
+                        ),
+                    )
+            if checked is None:
+                _record_check(db, run, f"{provider}.catalog", "blocked", "connection_check_failed")
+                continue
+
+            # At this point the connection result was either completed in this worker or
+            # recovered from its safe credential revision reference.
             if provider in {"mss", "mcscop"}:
                 if _active_administrator(db, run.user_id) is None:
                     _record_check(
@@ -887,14 +2310,48 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                 if _credential_identity(db, run.user_id, provider) != tested_identity:
                     _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
                     continue
-                _record_check(db, run, f"{provider}.catalog", "passed", "catalog_available")
+                if _diagnostic_check(run, f"{provider}.catalog").get("status") == "pending":
+                    _record_check(db, run, f"{provider}.catalog", "passed", "catalog_available")
                 continue
             if provider == "databricks":
-                _start_check(db, run, "databricks.compute")
-                if checked.runtime_status in {"RUNNING", "RESIZING"}:
-                    _record_check(db, run, "databricks.compute", "passed", "compute_ready")
-                else:
-                    _record_check(db, run, "databricks.compute", "blocked", "compute_not_ready")
+                compute_check = _diagnostic_check(run, "databricks.compute")
+                if compute_check.get("status") == "pending":
+                    if not _start_check(db, run, "databricks.compute"):
+                        compute_check = _diagnostic_check(run, "databricks.compute")
+                    else:
+                        if checked.runtime_status in {"RUNNING", "RESIZING"}:
+                            _record_check(db, run, "databricks.compute", "passed", "compute_ready")
+                        else:
+                            _record_check(
+                                db, run, "databricks.compute", "running", "compute_starting"
+                            )
+                            startup_result = _request_diagnostic_compute_start(
+                                db,
+                                run=run,
+                                user=user,
+                                settings=settings,
+                                expected_identity=tested_identity,
+                            )
+                            if startup_result == "compute_ready":
+                                checked = ConnectionHealth(
+                                    status="connected",
+                                    message="Databricks compute became ready during diagnostics.",
+                                    latency_ms=0,
+                                    runtime_status="RUNNING",
+                                )
+                                _record_check(
+                                    db, run, "databricks.compute", "passed", "compute_ready"
+                                )
+                            else:
+                                _record_check(
+                                    db, run, "databricks.compute", "blocked", startup_result
+                                )
+                                _record_check(
+                                    db, run, f"{provider}.catalog", "blocked", startup_result
+                                )
+                                continue
+                        compute_check = _diagnostic_check(run, "databricks.compute")
+                if compute_check.get("status") != "passed":
                     _record_check(db, run, f"{provider}.catalog", "blocked", "compute_not_ready")
                     continue
                 if not settings.pipeline_databricks_startup_contract_verified:
@@ -906,6 +2363,8 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                         "sql_operations_disabled",
                     )
                     continue
+            if _diagnostic_check(run, f"{provider}.catalog").get("status") != "pending":
+                continue
             user = _active_administrator(db, run.user_id)
             if user is None:
                 _record_check(
@@ -917,18 +2376,11 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                 _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
                 continue
             try:
-                _start_check(db, run, f"{provider}.catalog")
+                if not _start_check(db, run, f"{provider}.catalog"):
+                    continue
                 catalog_user = _active_administrator(db, run.user_id)
                 if catalog_user is None:
-                    _record_check(
-                        db,
-                        run,
-                        f"{provider}.catalog",
-                        "blocked",
-                        "administrator_unavailable",
-                    )
-                    _block_pending_checks(db, run, "administrator_unavailable")
-                    break
+                    raise DiagnosticAdministratorUnavailable()
                 catalog = UserCatalog(
                     db,
                     settings,
@@ -943,55 +2395,15 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                 )
                 namespaces = catalog.list_namespaces(provider)
                 if _active_administrator(db, run.user_id) is None:
-                    _record_check(
-                        db,
-                        run,
-                        f"{provider}.catalog",
-                        "blocked",
-                        "administrator_unavailable",
-                    )
-                    _block_pending_checks(db, run, "administrator_unavailable")
-                    break
+                    raise DiagnosticAdministratorUnavailable()
                 if _credential_identity(db, user.id, provider) != tested_identity:
-                    _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
-                    continue
+                    raise DiagnosticCredentialsStale()
                 if namespaces:
-                    catalog_user = _active_administrator(db, run.user_id)
-                    if catalog_user is None:
-                        _record_check(
-                            db,
-                            run,
-                            f"{provider}.catalog",
-                            "blocked",
-                            "administrator_unavailable",
-                        )
-                        _block_pending_checks(db, run, "administrator_unavailable")
-                        break
-                    if _credential_identity(db, catalog_user.id, provider) != tested_identity:
-                        _record_check(
-                            db, run, f"{provider}.catalog", "blocked", "credentials_stale"
-                        )
-                        continue
-                    catalog.list_objects(
-                        provider,
-                        namespaces[0].name,
-                        diagnostic_probe=True,
-                    )
+                    catalog.list_objects(provider, namespaces[0].name, diagnostic_probe=True)
                     if _active_administrator(db, run.user_id) is None:
-                        _record_check(
-                            db,
-                            run,
-                            f"{provider}.catalog",
-                            "blocked",
-                            "administrator_unavailable",
-                        )
-                        _block_pending_checks(db, run, "administrator_unavailable")
-                        break
+                        raise DiagnosticAdministratorUnavailable()
                     if _credential_identity(db, user.id, provider) != tested_identity:
-                        _record_check(
-                            db, run, f"{provider}.catalog", "blocked", "credentials_stale"
-                        )
-                        continue
+                        raise DiagnosticCredentialsStale()
                 db.commit()
             except DiagnosticAdministratorUnavailable:
                 db.rollback()
@@ -1008,11 +2420,7 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                 db.rollback()
                 if _active_administrator(db, run.user_id) is None:
                     _record_check(
-                        db,
-                        run,
-                        f"{provider}.catalog",
-                        "blocked",
-                        "administrator_unavailable",
+                        db, run, f"{provider}.catalog", "blocked", "administrator_unavailable"
                     )
                     _block_pending_checks(db, run, "administrator_unavailable")
                     break
@@ -1022,36 +2430,28 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                 if exc.code == TransferErrorCode.COMPUTE_NOT_READY:
                     _record_check(db, run, f"{provider}.catalog", "blocked", "compute_not_ready")
                 else:
-                    code = _safe_error_code(exc)
-                    _record_check(db, run, f"{provider}.catalog", "failed", code)
-                    _log_catalog_failure(run, provider, code, type(exc).__name__)
+                    safe_code = _safe_error_code(exc)
+                    _record_check(db, run, f"{provider}.catalog", "failed", safe_code)
+                    _log_catalog_failure(run, provider, safe_code, type(exc).__name__)
             except (SecretStorageError, ValueError) as exc:
                 db.rollback()
                 if _active_administrator(db, run.user_id) is None:
                     _record_check(
-                        db,
-                        run,
-                        f"{provider}.catalog",
-                        "blocked",
-                        "administrator_unavailable",
+                        db, run, f"{provider}.catalog", "blocked", "administrator_unavailable"
                     )
                     _block_pending_checks(db, run, "administrator_unavailable")
                     break
                 if _credential_identity(db, run.user_id, provider) != tested_identity:
                     _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
                     continue
-                code = _safe_error_code(exc)
-                _record_check(db, run, f"{provider}.catalog", "failed", code)
-                _log_catalog_failure(run, provider, code, type(exc).__name__)
+                safe_code = _safe_error_code(exc)
+                _record_check(db, run, f"{provider}.catalog", "failed", safe_code)
+                _log_catalog_failure(run, provider, safe_code, type(exc).__name__)
             except Exception:
                 db.rollback()
                 if _active_administrator(db, run.user_id) is None:
                     _record_check(
-                        db,
-                        run,
-                        f"{provider}.catalog",
-                        "blocked",
-                        "administrator_unavailable",
+                        db, run, f"{provider}.catalog", "blocked", "administrator_unavailable"
                     )
                     _block_pending_checks(db, run, "administrator_unavailable")
                     break
@@ -1063,30 +2463,29 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
             else:
                 if _active_administrator(db, run.user_id) is None:
                     _record_check(
-                        db,
-                        run,
-                        f"{provider}.catalog",
-                        "blocked",
-                        "administrator_unavailable",
+                        db, run, f"{provider}.catalog", "blocked", "administrator_unavailable"
                     )
                     _block_pending_checks(db, run, "administrator_unavailable")
                     break
-                if _credential_identity(db, run.user_id, provider) != tested_identity:
+                if _credential_identity(db, user.id, provider) != tested_identity:
                     _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
                     continue
-                catalog_code = (
+                _record_check(
+                    db,
+                    run,
+                    f"{provider}.catalog",
+                    "passed",
                     "databricks_sql_catalog_available"
                     if provider == "databricks"
-                    else "catalog_available"
+                    else "catalog_available",
                 )
-                _record_check(db, run, f"{provider}.catalog", "passed", catalog_code)
         checks = json.loads(run.checks_json)
-        status = _diagnostic_run_status(checks)
-        _finish_run(db, run, status)
+        _finish_run(db, run, _diagnostic_run_status(checks))
 
 
 def _check_spool(db: Session, run: LiveDiagnosticRun, settings: Settings) -> None:
-    _start_check(db, run, "deployment.spool")
+    if not _start_check(db, run, "deployment.spool"):
+        return
     if not settings.pipeline_spool_root:
         _record_check(db, run, "deployment.spool", "skipped", "spool_not_configured")
         return
@@ -1170,7 +2569,8 @@ def _cleanup_spool_probe(root: str, name: str) -> bool:
 
 
 def _check_schema(db: Session, run: LiveDiagnosticRun) -> None:
-    _start_check(db, run, "deployment.schema")
+    if not _start_check(db, run, "deployment.schema"):
+        return
     current = None
     expected = None
     code = "schema_revision_unavailable"
@@ -1307,26 +2707,79 @@ def _record_check(
 ) -> None:
     _renew_diagnostic_lease(db, run)
     checks = json.loads(run.checks_json)
+    changed = False
     for item in checks:
         if item["key"] == key:
+            if item.get("status") in TERMINAL_DIAGNOSTIC_CHECK_STATUSES:
+                break
             item.update(status=status, code=code, completed_at=datetime.now(UTC).isoformat())
             if details:
                 item["details"] = details
+            changed = True
             break
-    run.checks_json = json.dumps(checks, separators=(",", ":"))
-    db.commit()
+    if changed:
+        _write_checks_under_lease(db, run, checks)
 
 
-def _start_check(db: Session, run: LiveDiagnosticRun, key: str) -> None:
+def _start_check(db: Session, run: LiveDiagnosticRun, key: str) -> bool:
     _renew_diagnostic_lease(db, run)
+    current = db.get(LiveDiagnosticRun, run.id)
+    if current is None:
+        raise DiagnosticLeaseLost()
+    if current.cancel_requested_at is not None:
+        raise DiagnosticCancelled()
+    if _active_administrator(db, run.user_id) is None:
+        raise DiagnosticAdministratorUnavailable()
+    if current.deadline_at is not None and current.deadline_at <= utcnow():
+        raise DiagnosticDeadlineExpired()
     checks = json.loads(run.checks_json)
+    started = False
     for item in checks:
         if item["key"] == key and item["status"] == "pending":
             item["status"] = "running"
             item["started_at"] = datetime.now(UTC).isoformat()
+            started = True
             break
-    run.checks_json = json.dumps(checks, separators=(",", ":"))
+    if started:
+        _write_checks_under_lease(db, run, checks)
+    return started
+
+
+def _write_checks_under_lease(
+    db: Session, run: LiveDiagnosticRun, checks: list[dict[str, object]]
+) -> None:
+    worker_token = run.worker_token
+    now = utcnow()
+    if not worker_token:
+        raise DiagnosticLeaseLost()
+    serialized = json.dumps(checks, separators=(",", ":"))
+    result = execute_dml(
+        db,
+        update(LiveDiagnosticRun)
+        .where(
+            LiveDiagnosticRun.id == run.id,
+            LiveDiagnosticRun.status == "running",
+            LiveDiagnosticRun.worker_token == worker_token,
+            LiveDiagnosticRun.lease_expires_at > now,
+            LiveDiagnosticRun.checks_json == run.checks_json,
+        )
+        .values(checks_json=serialized),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise DiagnosticLeaseLost()
     db.commit()
+    db.refresh(
+        run,
+        attribute_names=[
+            "checks_json",
+            "cancel_requested_at",
+            "deadline_at",
+            "status",
+            "worker_token",
+            "lease_expires_at",
+        ],
+    )
 
 
 def _renew_diagnostic_lease(db: Session, run: LiveDiagnosticRun) -> None:
@@ -1348,7 +2801,17 @@ def _renew_diagnostic_lease(db: Session, run: LiveDiagnosticRun) -> None:
     if result.rowcount != 1:
         db.rollback()
         raise DiagnosticLeaseLost()
-    db.refresh(run, attribute_names=["checks_json"])
+    db.refresh(
+        run,
+        attribute_names=[
+            "checks_json",
+            "cancel_requested_at",
+            "deadline_at",
+            "status",
+            "worker_token",
+            "lease_expires_at",
+        ],
+    )
 
 
 def _record_unexpected_failure(run_id: str, worker_token: str, error: Exception) -> None:
@@ -1362,6 +2825,40 @@ def _record_unexpected_failure(run_id: str, worker_token: str, error: Exception)
                 or run.lease_expires_at is None
                 or run.lease_expires_at <= utcnow()
             ):
+                return
+            pending_child = _pending_diagnostic_child(db, run_id, run.checks_json)
+            if pending_child is not None:
+                # Keep the deployment slot and durable child intent recoverable.
+                # The supervisor will find an already-enqueued child by its
+                # idempotency token or settle an interrupted dispatch.
+                status = "waiting_child" if pending_child.pipeline_run_id else "queued"
+                result = execute_dml(
+                    db,
+                    update(LiveDiagnosticRun)
+                    .where(
+                        LiveDiagnosticRun.id == run_id,
+                        LiveDiagnosticRun.status == "running",
+                        LiveDiagnosticRun.worker_token == worker_token,
+                        LiveDiagnosticRun.lease_expires_at > utcnow(),
+                    )
+                    .values(status=status, worker_token=None, lease_expires_at=None),
+                )
+                if result.rowcount != 1:
+                    db.rollback()
+                    return
+                user_id = run.user_id
+                db.commit()
+                log_event(
+                    log,
+                    "pipeline.run.unexpected_failure",
+                    outcome="recoverable",
+                    reference_id=run_id,
+                    run_id=run_id,
+                    user_id=user_id,
+                    operation="live_diagnostics",
+                    exception_type=type(error).__name__,
+                    traceback="Diagnostic worker failed with a child dispatch awaiting reconciliation.",
+                )
                 return
             checks = json.loads(run.checks_json)
             for item in checks:
@@ -1391,6 +2888,7 @@ def _record_unexpected_failure(run_id: str, worker_token: str, error: Exception)
                 .values(
                     checks_json=json.dumps(checks, separators=(",", ":")),
                     status="completed_with_failures",
+                    active_slot=None,
                     worker_token=None,
                     lease_expires_at=None,
                     finished_at=now,
@@ -1414,6 +2912,35 @@ def _record_unexpected_failure(run_id: str, worker_token: str, error: Exception)
         )
     except Exception:
         log.error("Unable to finalize diagnostic run %s after worker failure", run_id)
+
+
+def _pending_diagnostic_child(
+    db: Session, run_id: str, checks_json: str
+) -> LiveDiagnosticChild | None:
+    """Return a child whose durable result still needs supervisor reconciliation."""
+    try:
+        checks = json.loads(checks_json)
+    except (TypeError, ValueError):
+        checks = []
+    by_key = {
+        item.get("key"): item
+        for item in checks
+        if isinstance(item, dict) and isinstance(item.get("key"), str)
+    }
+    children = db.scalars(
+        select(LiveDiagnosticChild)
+        .where(LiveDiagnosticChild.run_id == run_id)
+        .order_by(LiveDiagnosticChild.created_at.asc())
+    ).all()
+    for child in children:
+        check = by_key.get(child.check_key)
+        if child.dispatch_state in {"prepared", "dispatching", "linked", "uncertain"}:
+            return child
+        if child.dispatch_state in {"succeeded", "failed", "cancelled"} and (
+            check is None or check.get("status") not in TERMINAL_DIAGNOSTIC_CHECK_STATUSES
+        ):
+            return child
+    return None
 
 
 def _active_administrator(db: Session, user_id: str) -> User | None:
@@ -1461,6 +2988,124 @@ def _diagnostic_catalog_credential_resolver(
     return resolve
 
 
+def _request_diagnostic_compute_start(
+    db: Session,
+    *,
+    run: LiveDiagnosticRun,
+    user: User,
+    settings: Settings,
+    expected_identity: tuple[str, datetime],
+) -> str:
+    """Start stopped Databricks compute under the saved consent and deployment contract."""
+    if not settings.pipeline_databricks_startup_contract_verified:
+        return "compute_not_ready"
+    if _active_administrator(db, user.id) is None:
+        raise DiagnosticAdministratorUnavailable()
+    try:
+        credentials, secret_id, revision = decrypt_user_credentials_for_run_with_revision(
+            db,
+            settings,
+            user=user,
+            provider="databricks",
+            request=RequestMetadata(reference_id=run.id),
+            purpose="diagnostic_compute_start",
+        )
+    except ConnectionNotConfiguredError as exc:
+        raise DiagnosticCredentialsStale() from exc
+    if (secret_id, revision) != expected_identity:
+        raise DiagnosticCredentialsStale()
+    if credentials.get("startup_policy") != "allow_start":
+        return "compute_not_ready"
+    from app.services.databricks_compute import request_compute_start
+
+    try:
+        result = request_compute_start(
+            db,
+            settings=settings,
+            user=user,
+            credentials=credentials,
+            connector_resolver=connection_tester_for,
+            observed_state="STOPPED",
+            require_opt_in=True,
+            before_start=lambda: _require_diagnostic_compute_start_authorized(
+                db,
+                run_id=run.id,
+                worker_token=run.worker_token or "",
+                user_id=user.id,
+                expected_identity=expected_identity,
+            ),
+        )
+    except (ConnectorError, ValueError, LookupError) as exc:
+        return _safe_error_code(exc)
+    outcome = result.get("outcome")
+    if outcome == "already_running":
+        return "compute_ready"
+
+    connector = _diagnostic_connection_tester_for("databricks")
+    status_reader = getattr(connector, "compute_status", None)
+    if not callable(status_reader):
+        return "internal_error"
+    deadline = time.monotonic() + settings.pipeline_databricks_startup_timeout_seconds
+    poll_seconds = max(1, settings.pipeline_databricks_startup_poll_seconds)
+    while time.monotonic() < deadline:
+        _renew_diagnostic_lease(db, run)
+        current = db.get(LiveDiagnosticRun, run.id)
+        if current is None:
+            raise DiagnosticLeaseLost()
+        if current.cancel_requested_at is not None:
+            raise DiagnosticCancelled()
+        if current.deadline_at is not None and current.deadline_at <= utcnow():
+            raise DiagnosticDeadlineExpired()
+        if _active_administrator(db, user.id) is None:
+            raise DiagnosticAdministratorUnavailable()
+        if _credential_identity(db, user.id, "databricks") != expected_identity:
+            raise DiagnosticCredentialsStale()
+        try:
+            status = status_reader(credentials)
+        except ConnectorError as exc:
+            if outcome == "start_uncertain":
+                return "compute_start_uncertain"
+            return _safe_error_code(exc)
+        state = status.get("state") if isinstance(status, Mapping) else None
+        state = state.upper() if isinstance(state, str) else "UNKNOWN"
+        if state in {"RUNNING", "RESIZING"}:
+            return "compute_ready"
+        if state in {"INTERNAL_ERROR", "ERROR", "FAILED", "DELETED"}:
+            return "compute_start_failed"
+        time.sleep(min(poll_seconds, max(0, deadline - time.monotonic())))
+    return "compute_start_uncertain" if outcome == "start_uncertain" else "compute_start_timeout"
+
+
+def _require_diagnostic_compute_start_authorized(
+    db: Session,
+    *,
+    run_id: str,
+    worker_token: str,
+    user_id: str,
+    expected_identity: tuple[str, datetime],
+) -> None:
+    now = utcnow()
+    run = db.scalar(
+        select(LiveDiagnosticRun)
+        .where(
+            LiveDiagnosticRun.id == run_id,
+            LiveDiagnosticRun.user_id == user_id,
+            LiveDiagnosticRun.status == "running",
+            LiveDiagnosticRun.worker_token == worker_token,
+            LiveDiagnosticRun.lease_expires_at > now,
+            LiveDiagnosticRun.cancel_requested_at.is_(None),
+            LiveDiagnosticRun.deadline_at > now,
+        )
+        .with_for_update()
+    )
+    if run is None:
+        raise DiagnosticLeaseLost()
+    if _active_administrator(db, user_id) is None:
+        raise DiagnosticAdministratorUnavailable()
+    if _credential_identity(db, user_id, "databricks") != expected_identity:
+        raise DiagnosticCredentialsStale()
+
+
 def _credential_identity(db: Session, user_id: str, provider: str) -> tuple[str, datetime] | None:
     row = db.execute(
         select(UserSecret.id, UserSecret.updated_at).where(
@@ -1474,6 +3119,7 @@ def _credential_identity(db: Session, user_id: str, provider: str) -> tuple[str,
 def _block_pending_checks(db: Session, run: LiveDiagnosticRun, code: str) -> None:
     _renew_diagnostic_lease(db, run)
     checks = json.loads(run.checks_json)
+    changed = False
     for item in checks:
         if item["status"] == "pending":
             item.update(
@@ -1481,8 +3127,9 @@ def _block_pending_checks(db: Session, run: LiveDiagnosticRun, code: str) -> Non
                 code=code,
                 completed_at=datetime.now(UTC).isoformat(),
             )
-    run.checks_json = json.dumps(checks, separators=(",", ":"))
-    db.commit()
+            changed = True
+    if changed:
+        _write_checks_under_lease(db, run, checks)
 
 
 def _log_catalog_failure(
@@ -1504,9 +3151,81 @@ def _log_catalog_failure(
 
 
 def _finish_run(db: Session, run: LiveDiagnosticRun, status: str) -> None:
+    pending_child = _pending_diagnostic_child(db, run.id, run.checks_json)
+    if pending_child is not None:
+        _renew_diagnostic_lease(db, run)
+        now = utcnow()
+        result = execute_dml(
+            db,
+            update(LiveDiagnosticRun)
+            .where(
+                LiveDiagnosticRun.id == run.id,
+                LiveDiagnosticRun.status == "running",
+                LiveDiagnosticRun.worker_token == run.worker_token,
+                LiveDiagnosticRun.lease_expires_at > now,
+                LiveDiagnosticRun.checks_json == run.checks_json,
+            )
+            .values(
+                status="waiting_child" if pending_child.pipeline_run_id else "queued",
+                worker_token=None,
+                lease_expires_at=None,
+            ),
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            raise DiagnosticLeaseLost()
+        db.commit()
+        return
     _renew_diagnostic_lease(db, run)
-    run.status = status
-    run.finished_at = utcnow()
-    run.worker_token = None
-    run.lease_expires_at = None
+    now = utcnow()
+    previous_checks_json = run.checks_json
+    checks = json.loads(run.checks_json)
+    for item in checks:
+        if item.get("status") in {"pending", "running"}:
+            item.update(
+                status="skipped",
+                code="diagnostic_not_run",
+                completed_at=datetime.now(UTC).isoformat(),
+            )
+    run.checks_json = json.dumps(checks, separators=(",", ":"))
+    if run.cancel_requested_at is not None:
+        for item in checks:
+            if item.get("status") in {"pending", "running"}:
+                item.update(
+                    status="skipped",
+                    code="diagnostic_cancelled",
+                    completed_at=datetime.now(UTC).isoformat(),
+                )
+        run.checks_json = json.dumps(checks, separators=(",", ":"))
+        status = "cancelled"
+    result = execute_dml(
+        db,
+        update(LiveDiagnosticRun)
+        .where(
+            LiveDiagnosticRun.id == run.id,
+            LiveDiagnosticRun.status == "running",
+            LiveDiagnosticRun.worker_token == run.worker_token,
+            LiveDiagnosticRun.lease_expires_at > now,
+            LiveDiagnosticRun.checks_json == previous_checks_json,
+        )
+        .values(
+            checks_json=run.checks_json,
+            status=status,
+            active_slot=None,
+            finished_at=now,
+            worker_token=None,
+            lease_expires_at=None,
+        ),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise DiagnosticLeaseLost()
     db.commit()
+
+
+class DiagnosticCancelled(RuntimeError):
+    """The administrator requested cancellation of the diagnostic suite."""
+
+
+class DiagnosticDeadlineExpired(RuntimeError):
+    """The diagnostic suite exceeded its persisted deadline."""

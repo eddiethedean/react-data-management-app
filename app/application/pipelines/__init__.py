@@ -69,6 +69,7 @@ class EnqueuePipelineCommand:
     attempt: int = 1
     parent_run_id: str | None = None
     idempotency_token: str | None = None
+    diagnostic_child_id: str | None = None
     request: Any = None
 
 
@@ -125,6 +126,7 @@ class PipelineCommands:
             attempt=command.attempt,
             parent_run_id=command.parent_run_id,
             idempotency_token=command.idempotency_token,
+            diagnostic_child_id=command.diagnostic_child_id,
             request=command.request,
         )
 

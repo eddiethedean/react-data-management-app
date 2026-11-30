@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from sqlalchemy import case, func, select, union_all
 
 from app.infrastructure.runtime import ExecutionRuntime
-from app.models import DatabricksComputeAttempt, DatabricksPublication, PipelineRun, User, utcnow
+from app.models import (
+    DatabricksComputeAttempt,
+    DatabricksPublication,
+    LiveDiagnosticRun,
+    PipelineRun,
+    User,
+    utcnow,
+)
 from app.services.pipeline_state import TERMINAL_STATUSES, WORKER_OWNED_STATUSES
 
 
@@ -66,7 +75,26 @@ def next_background_work_delay(runtime: ExecutionRuntime) -> float | None:
             )
         )
     )
-    deadlines = union_all(run_deadline, compute_deadline, publication_deadline).subquery()
+    diagnostic_due = case(
+        (LiveDiagnosticRun.status == "queued", now),
+        (LiveDiagnosticRun.status == "running", LiveDiagnosticRun.lease_expires_at),
+        else_=now + timedelta(seconds=runtime.execution_settings.pipeline_background_poll_seconds),
+    )
+    diagnostic_deadline = (
+        select(func.min(diagnostic_due).label("due"))
+        .join(User, User.id == LiveDiagnosticRun.user_id)
+        .where(
+            User.status == "active",
+            LiveDiagnosticRun.active_slot == "deployment",
+            LiveDiagnosticRun.status.in_(("queued", "running", "waiting_child")),
+        )
+    )
+    deadlines = union_all(
+        run_deadline,
+        compute_deadline,
+        publication_deadline,
+        diagnostic_deadline,
+    ).subquery()
     with runtime.context(), runtime.sessions() as db:
         deadline = db.scalar(select(func.min(deadlines.c.due)))
     if deadline is None:

@@ -20,7 +20,14 @@ from app.database import Base
 from app.infrastructure import queue_notifications
 from app.infrastructure.queue_notifications import QueueListener
 from app.infrastructure.runtime import ExecutionRuntime
-from app.models import DatabricksComputeAttempt, DatabricksPublication, PipelineRun, User, utcnow
+from app.models import (
+    DatabricksComputeAttempt,
+    DatabricksPublication,
+    LiveDiagnosticRun,
+    PipelineRun,
+    User,
+    utcnow,
+)
 from app.schema import alembic_config
 from app.services import pipeline_tasks
 from app.services.pipeline_wakeups import next_background_work_delay
@@ -108,6 +115,87 @@ def test_queue_notifications_only_arrive_after_commit(notification_store) -> Non
             db.execute(text("DELETE FROM pipeline_runs"))
             db.commit()
         assert not listener.wait(0.05)  # Terminal retention does not wake queue workers.
+    finally:
+        listener.close()
+
+
+@pytest.mark.postgres
+def test_diagnostic_queue_notifications_are_transactional_and_skip_heartbeats(
+    notification_store,
+) -> None:
+    engine, sessions = notification_store
+    listener = QueueListener(str(engine.url), threading.Event())
+    run = LiveDiagnosticRun(
+        id="diagnostic-notification",
+        user_id="owner",
+        app_version="test",
+        status="queued",
+        active_slot="deployment",
+        submission_key="diagnostic-notification",
+        suite_version="readiness-v1",
+        deadline_at=utcnow() + timedelta(minutes=10),
+        mode="live",
+        checks_json="[]",
+        created_at=utcnow(),
+    )
+    try:
+        assert listener.connect()
+        with sessions() as db:
+            db.add(run)
+            db.flush()
+            assert not listener.wait(0.05)
+            db.rollback()
+        assert not listener.wait(0.05)
+
+        with sessions() as db:
+            db.add(run)
+            db.commit()
+        assert listener.wait(2)
+        assert not listener.wait(0.05)
+
+        with sessions() as db:
+            db.execute(
+                text(
+                    "UPDATE live_diagnostic_runs SET checks_json = '[{}]', "
+                    "lease_expires_at = CURRENT_TIMESTAMP WHERE id = :id"
+                ),
+                {"id": run.id},
+            )
+            db.commit()
+        assert not listener.wait(0.05)
+
+        with sessions() as db:
+            db.execute(
+                text(
+                    "UPDATE live_diagnostic_runs SET cancel_requested_at = CURRENT_TIMESTAMP "
+                    "WHERE id = :id"
+                ),
+                {"id": run.id},
+            )
+            db.commit()
+        assert listener.wait(2)
+        assert not listener.wait(0.05)
+
+        with sessions() as db:
+            db.execute(
+                text(
+                    "UPDATE live_diagnostic_runs SET cancel_requested_at = NULL, "
+                    "status = 'waiting_child' WHERE id = :id"
+                ),
+                {"id": run.id},
+            )
+            db.commit()
+        assert listener.wait(2)
+        assert not listener.wait(0.05)
+
+        with sessions() as db:
+            db.execute(
+                text("UPDATE live_diagnostic_runs SET status = 'queued' WHERE id = :id"),
+                {"id": run.id},
+            )
+            db.commit()
+        assert listener.wait(2)
+        assert not listener.wait(0.05)
     finally:
         listener.close()
 

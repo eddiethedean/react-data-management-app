@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from datetime import UTC
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import BackgroundTasks, HTTPException, Request, status
+from fastapi import Form as FormField
+from fastapi import HTTPException, Request, status
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from hedron import Badge, Button, Form, Hedron, HedronRouter, Inline, OobUpdate, Stack, Text, html
 from hedron.htmx import is_htmx_request
@@ -17,16 +19,19 @@ from starlette.responses import Response
 from app.dependencies import AdminAuth, DbSession, RequireCsrf, SettingsDep
 from app.models import LiveDiagnosticRun
 from app.services.live_diagnostics import (
+    DiagnosticRunBusy,
     active_diagnostic_run,
     create_diagnostic_run,
     diagnostic_check_counts,
     diagnostic_checks_for_display,
     diagnostic_run_status,
-    execute_diagnostic_run,
     format_readiness_report,
+    list_diagnostic_resources,
     list_diagnostic_runs,
     owned_diagnostic_run,
     reconcile_stale_diagnostic_runs,
+    request_diagnostic_cancel,
+    resolve_diagnostic_resource,
 )
 from app.ui.design_system import surface_card
 from app.ui.forms import csrf_hidden
@@ -37,6 +42,7 @@ from app.ui.regions import (
     DIAGNOSTIC_CHECKS,
     DIAGNOSTIC_CONTROL,
     DIAGNOSTIC_HISTORY,
+    DIAGNOSTIC_RESOURCES,
     DIAGNOSTIC_RUN,
     MAIN_PANEL,
     REQUEST_FEEDBACK,
@@ -50,6 +56,7 @@ _STATUS_TONES: dict[str, Literal["neutral", "info", "success", "warning", "dange
     "succeeded": "success",
     "running": "info",
     "queued": "info",
+    "waiting_child": "info",
     "missing": "warning",
     "disabled": "warning",
     "blocked": "warning",
@@ -57,6 +64,7 @@ _STATUS_TONES: dict[str, Literal["neutral", "info", "success", "warning", "dange
     "completed_with_failures": "danger",
     "completed_with_gaps": "warning",
     "interrupted": "warning",
+    "cancelled": "warning",
     "skipped": "warning",
 }
 _RESULT_MESSAGES = {
@@ -99,11 +107,37 @@ _RESULT_MESSAGES = {
     "tls_failed": "The secure connection to the provider could not be established.",
     "endpoint_blocked": "The configured provider endpoint is not allowed by this deployment.",
     "compute_not_ready": "The provider connection is saved, but its compute is not ready.",
+    "compute_starting": "Databricks compute is starting. Diagnostics will continue when it becomes ready.",
+    "compute_start_failed": "Databricks could not start the selected compute. Review the saved connection and provider permissions.",
+    "compute_start_timeout": "Databricks did not become ready before the startup deadline. Check its status and rerun diagnostics.",
+    "compute_start_uncertain": "Databricks did not confirm whether the start request was accepted. Check compute status before rerunning diagnostics.",
+    "transfer_queued": "The diagnostic transfer is waiting in the pipeline queue.",
+    "transfer_running": "The diagnostic transfer is running through the pipeline worker.",
+    "transfer_completed_unverified": "The pipeline transfer completed. Destination verification is still pending.",
+    "transfer_reconciliation_required": "The transfer outcome needs reconciliation before this destination can be used again.",
+    "transfer_blocked": "Pipeline policy blocked the diagnostic transfer before it could complete.",
+    "transfer_failed": "The diagnostic transfer failed. Use the run reference when contacting support.",
+    "transfer_cancelled": "The diagnostic transfer was cancelled.",
+    "transfer_deadline_expired": "The diagnostic transfer did not start before the suite deadline.",
+    "transfer_dispatch_interrupted": "The application stopped before it could queue this diagnostic transfer. Rerun diagnostics to try again.",
+    "source_permission_denied": "The saved source connection cannot read the selected object.",
+    "sensitive_data_guardrail_blocked": "A source sensitivity marking blocked the diagnostic transfer.",
+    "source_unavailable": "The selected source could not be checked for this transfer.",
+    "destination_permission_denied": "The saved destination connection cannot write to the selected object.",
+    "destination_unavailable": "The selected destination could not be checked for this transfer.",
+    "destination_schema_incompatible": "The current source and destination schemas are not compatible.",
+    "destination_precision": "The destination cannot preserve the source decimal precision.",
+    "invalid_upsert_key": "The configured upsert key is not valid for the current destination.",
+    "unsupported_conversion": "The transfer requires a type conversion this route does not support.",
+    "source_limit_exceeded": "The source exceeded the configured limit for transfer preflight.",
+    "run_timeout": "Transfer preflight exceeded its time limit.",
     "sql_operations_disabled": "Databricks SQL checks are disabled by this deployment's startup verification setting.",
     "rate_limited": "The provider temporarily rate limited the connection check.",
     "diagnostic_worker_failed": "The diagnostic worker stopped during this check. Use the run reference when contacting support.",
     "diagnostic_interrupted": "This check did not finish because its diagnostic run was interrupted.",
     "diagnostic_not_run": "This check was skipped because the diagnostic worker stopped earlier.",
+    "diagnostic_cancelled": "This check was not run because the administrator cancelled the suite.",
+    "diagnostic_deadline_expired": "This check was not run before the diagnostic suite deadline.",
     "provider_disabled": "This provider is disabled by the deployment configuration.",
     "credentials_stale": "The saved credentials changed during this check. Run diagnostics again.",
     "check_superseded": "A newer connection check replaced this result. Run diagnostics again.",
@@ -119,6 +153,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             DIAGNOSTIC_RUN,
             DIAGNOSTIC_HISTORY,
             DIAGNOSTIC_CHECKS,
+            DIAGNOSTIC_RESOURCES,
             DIAGNOSTIC_CONTROL,
             DIAGNOSTIC_ANNOUNCEMENT,
             REQUEST_FEEDBACK,
@@ -153,11 +188,16 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             surface_card(
                 Stack(
                     Text(
-                        "These checks run from the application deployment. They verify application readiness, provider authentication, and catalog access. They do not write data or start compute."
+                        "These checks run from the application deployment. They verify application readiness, provider authentication, and catalog access. Databricks compute can be started when the saved connection allows automatic startup and the deployment has enabled its verified startup contract."
                     ),
                     html.a("Manage connections", href=page_href(request, "/security")),
                     Form(
                         csrf_hidden(auth.session.csrf_token),
+                        html.input(
+                            type="hidden",
+                            name="submission_key",
+                            value=str(uuid.uuid4()),
+                        ),
                         _run_control(
                             request,
                             active,
@@ -171,9 +211,12 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                     gap="md",
                 )
             ),
-            _run_overview(request, selected),
+            _run_overview(request, selected, csrf_token=auth.session.csrf_token),
             surface_card(_diagnostic_history(request, runs, selected.id if selected else None)),
             _run_checks(selected),
+            _diagnostic_resources(
+                request, db, selected, user_id=auth.user.id, csrf_token=auth.session.csrf_token
+            ),
             html.div(
                 _run_announcement(selected),
                 id="diagnostic-announcement",
@@ -222,23 +265,86 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
     )
     async def diagnostics_run_submit(
         request: Request,
-        background_tasks: BackgroundTasks,
         auth: AdminAuth,
         db: DbSession,
         settings: SettingsDep,
         _csrf: RequireCsrf,
+        submission_key: Annotated[str, FormField(max_length=64)] = "",
     ) -> Response:
         runtime = getattr(request.state, "execution", None)
         if runtime is None or not runtime.is_accepting():
             raise HTTPException(status_code=503, detail="The application runtime is unavailable")
-        run = create_diagnostic_run(db, user=auth.user, settings=settings)
-        background_tasks.add_task(execute_diagnostic_run, runtime, run.id)
+        try:
+            run = create_diagnostic_run(
+                db,
+                user=auth.user,
+                settings=settings,
+                submission_key=submission_key or str(uuid.uuid4()),
+            )
+        except DiagnosticRunBusy as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A diagnostic suite is already running in this deployment.",
+            ) from exc
         destination = redirect_path(request, f"/admin/diagnostics?run_id={run.id}")
         if is_htmx_request(request):
             from app.ui.interactions import htmx_redirect, interaction_response
 
             return await interaction_response(request, htmx_redirect(destination))
         return RedirectResponse(destination, status_code=status.HTTP_303_SEE_OTHER)
+
+    @app.action(
+        "/admin/diagnostics/runs/{run_id}/cancel",
+        fragment_regions=(MAIN_PANEL, DIAGNOSTIC_RUN, TOAST_HOST, REQUEST_FEEDBACK),
+        include_in_schema=False,
+    )
+    async def diagnostics_cancel(
+        request: Request,
+        run_id: str,
+        auth: AdminAuth,
+        db: DbSession,
+        _csrf: RequireCsrf,
+    ) -> Response:
+        try:
+            run = request_diagnostic_cancel(db, run_id=run_id, user_id=auth.user.id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="Diagnostic run not found") from exc
+        return RedirectResponse(
+            redirect_path(request, f"/admin/diagnostics?run_id={run.id}"),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    @app.action(
+        "/admin/diagnostics/resources/{resource_id}/resolve",
+        fragment_regions=(MAIN_PANEL, DIAGNOSTIC_RUN, DIAGNOSTIC_CHECKS, TOAST_HOST),
+        include_in_schema=False,
+    )
+    async def diagnostics_resource_resolve(
+        request: Request,
+        resource_id: str,
+        auth: AdminAuth,
+        db: DbSession,
+        _csrf: RequireCsrf,
+        confirm_reconciliation: Annotated[str, FormField(max_length=3)] = "",
+    ) -> Response:
+        if confirm_reconciliation != "yes":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Confirm that you verified the provider destination and completed required cleanup.",
+            )
+        try:
+            resource = resolve_diagnostic_resource(
+                db, resource_id=resource_id, user_id=auth.user.id
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="Diagnostic resource not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        run = owned_diagnostic_run(db, run_id=resource.run_id, user_id=auth.user.id)
+        return RedirectResponse(
+            redirect_path(request, f"/admin/diagnostics?run_id={run.id}"),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
 
     @fragment_router.view(
         "/admin/diagnostics/active",
@@ -311,6 +417,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             DIAGNOSTIC_RUN,
             DIAGNOSTIC_CHECKS,
             DIAGNOSTIC_ANNOUNCEMENT,
+            DIAGNOSTIC_RESOURCES,
         ),
         include_in_schema=False,
     )
@@ -340,8 +447,21 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                 element_id=DIAGNOSTIC_ANNOUNCEMENT.id,
                 swap="innerHTML",
             ),
+            OobUpdate(
+                _diagnostic_resources(
+                    request,
+                    db,
+                    run,
+                    user_id=auth.user.id,
+                    csrf_token=auth.session.csrf_token,
+                ),
+                element_id=DIAGNOSTIC_RESOURCES.id,
+                swap="outerHTML",
+            ),
         ]
-        return ok_fragment(_run_overview(request, run), oob=tuple(oob))
+        return ok_fragment(
+            _run_overview(request, run, csrf_token=auth.session.csrf_token), oob=tuple(oob)
+        )
 
 
 def _run_control(
@@ -432,7 +552,7 @@ def _diagnostic_history(
     )
 
 
-def _run_overview(request: Request, run: LiveDiagnosticRun | None):
+def _run_overview(request: Request, run: LiveDiagnosticRun | None, *, csrf_token: str = ""):
     if run is None:
         return html.div(
             surface_card(Text("Run the checks to see connection and deployment readiness.")),
@@ -458,7 +578,16 @@ def _run_overview(request: Request, run: LiveDiagnosticRun | None):
         Text(f"Application build: {run.app_version or 'unknown'}"),
         Text(announcement),
     ]
-    if run.status not in {"queued", "running"}:
+    if run.status in {"queued", "running", "waiting_child"}:
+        children.append(
+            Form(
+                csrf_hidden(csrf_token),
+                Button("Cancel diagnostic run", type="submit", variant="secondary"),
+                action=form_action(request, f"/admin/diagnostics/runs/{run.id}/cancel"),
+                method="post",
+            )
+        )
+    if run.status not in {"queued", "running", "waiting_child"}:
         report_text = format_readiness_report(run)
         children.extend(
             [
@@ -500,7 +629,7 @@ def _run_overview(request: Request, run: LiveDiagnosticRun | None):
         "data-status": result_status,
         "data-announcement": announcement,
     }
-    if run.status in {"queued", "running"}:
+    if run.status in {"queued", "running", "waiting_child"}:
         attrs.update(
             hx_attrs(
                 request,
@@ -518,12 +647,18 @@ def _run_announcement(run: LiveDiagnosticRun | None) -> str:
     if run is None:
         return ""
     counts = diagnostic_check_counts(run.checks_json, run_status=run.status)
-    if run.status in {"queued", "running"}:
+    if run.status in {"queued", "running", "waiting_child"}:
         complete = sum(
             count for name, count in counts.items() if name not in {"pending", "running"}
         )
         total = sum(counts.values())
-        phase = "queued" if run.status == "queued" else "running"
+        phase = (
+            "queued"
+            if run.status == "queued"
+            else "waiting for a diagnostic transfer"
+            if run.status == "waiting_child"
+            else "running"
+        )
         summary = ", ".join(f"{count} {name}" for name, count in counts.items() if count)
         progress = f"{complete} of {total} checks finished."
         return f"Connection checks are {phase}. {progress} {summary}."
@@ -539,6 +674,7 @@ def _run_checks(run: LiveDiagnosticRun | None):
         ("mcscop", "MCS-COP"),
         ("postgres", "PostgreSQL"),
         ("databricks", "Databricks"),
+        ("diagnostic.transfer", "Diagnostic transfers"),
     )
     if run is None:
         return html.div(
@@ -587,6 +723,47 @@ def _run_checks(run: LiveDiagnosticRun | None):
                     check_children.append(
                         Text(f"Database revision: {current} · expected: {expected}")
                     )
+            details = check.get("details")
+            if isinstance(details, dict) and isinstance(details.get("pipeline_run_id"), str):
+                pipeline_status = details.get("pipeline_status")
+                if pipeline_status in {
+                    "queued",
+                    "validating",
+                    "extracting",
+                    "loading",
+                    "verifying",
+                    "blocked",
+                    "succeeded",
+                    "failed",
+                    "cancelled",
+                    "failed_needs_reconciliation",
+                }:
+                    impact = details.get("destination_impact")
+                    verification = details.get("verification")
+                    impact = (
+                        impact
+                        if impact
+                        in {
+                            "not_applicable",
+                            "unchanged",
+                            "rolled_back",
+                            "changed",
+                            "uncertain",
+                            "verified",
+                        }
+                        else "unknown"
+                    )
+                    verification = (
+                        verification
+                        if verification in {"pending", "unverified", "verified"}
+                        else "unknown"
+                    )
+                    check_children.append(
+                        Text(
+                            f"Pipeline run {details['pipeline_run_id']} · {pipeline_status} · "
+                            f"destination impact: {impact} · verification: {verification}"
+                        )
+                    )
             results.append(
                 html.div(
                     Stack(*check_children, gap="xs"),
@@ -597,4 +774,72 @@ def _run_checks(run: LiveDiagnosticRun | None):
     return html.div(
         surface_card(Stack(*groups, gap="lg")),
         id=DIAGNOSTIC_CHECKS.id,
+    )
+
+
+def _diagnostic_resources(
+    request: Request,
+    db,
+    run: LiveDiagnosticRun | None,
+    *,
+    user_id: str,
+    csrf_token: str,
+):
+    if run is None:
+        return html.div(id=DIAGNOSTIC_RESOURCES.id)
+    resources = list_diagnostic_resources(db, run_id=run.id, user_id=user_id)
+    unresolved = [
+        resource
+        for resource in resources
+        if resource.state in {"uncertain", "reconciliation_required", "manual_cleanup"}
+    ]
+    if not unresolved:
+        return html.div(id=DIAGNOSTIC_RESOURCES.id)
+    rows = []
+    for resource in unresolved:
+        rows.append(
+            Stack(
+                Inline(
+                    Text(resource.resource_intent),
+                    Badge(resource.state.replace("_", " "), tone="warning"),
+                    gap="sm",
+                ),
+                Text(
+                    f"Provider: {resource.provider}. Verify the resource in the provider and "
+                    "complete any required cleanup before releasing this hold."
+                ),
+                Form(
+                    csrf_hidden(csrf_token),
+                    html.label(
+                        html.input(
+                            type="checkbox",
+                            name="confirm_reconciliation",
+                            value="yes",
+                            required=True,
+                        ),
+                        " I verified the destination and completed required cleanup.",
+                    ),
+                    Button("Release destination hold", type="submit"),
+                    action=form_action(
+                        request,
+                        f"/admin/diagnostics/resources/{resource.id}/resolve",
+                    ),
+                    method="post",
+                ),
+                gap="sm",
+            )
+        )
+    return html.div(
+        surface_card(
+            Stack(
+                html.h2("Destination review"),
+                Text(
+                    "A destination with an uncertain write stays unavailable until you verify "
+                    "its state and finish any required cleanup."
+                ),
+                *rows,
+                gap="md",
+            ),
+            id=DIAGNOSTIC_RESOURCES.id,
+        )
     )

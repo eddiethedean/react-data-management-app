@@ -44,6 +44,11 @@ DIAGNOSTIC_CHECKS = FragmentRegion(
     selector="#diagnostic-checks",
     description="Live connection diagnostic check results",
 )
+DIAGNOSTIC_RESOURCES = FragmentRegion(
+    id="diagnostic-resources",
+    selector="#diagnostic-resources",
+    description="Diagnostic destination holds and cleanup review",
+)
 DIAGNOSTIC_CONTROL = FragmentRegion(
     id="diagnostic-run-control",
     selector="#diagnostic-run-control",

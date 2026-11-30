@@ -99,6 +99,7 @@ def request_compute_start(
     pipeline_run: PipelineRun | None = None,
     lease_token: str = "",
     require_opt_in: bool = False,
+    before_start: Callable[[], None] | None = None,
 ) -> dict[str, str]:
     """Persist and submit one explicit or consented, deduplicated start request."""
 
@@ -225,6 +226,8 @@ def request_compute_start(
         }
     else:
         try:
+            if before_start is not None:
+                before_start()
             connector = connector_resolver("databricks")
             start = getattr(connector, "start_compute", None)
             if not callable(start):

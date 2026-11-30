@@ -769,9 +769,35 @@ def run_pipeline_janitor_background(
                     with sqlite_worker_lock(current_settings.database_url, "pipeline"):
                         with factory() as db:
                             counts = janitor(db, current_settings)
+                    from app.services.live_diagnostics import prune_diagnostic_history
+
+                    with factory() as db:
+                        counts["diagnostic_runs_deleted"] = prune_diagnostic_history(
+                            db,
+                            retention_days=current_settings.diagnostic_run_retention_days,
+                        )
                 log.info("Background pipeline janitor completed", extra=counts)
             except Exception:
                 log.exception("Background pipeline janitor failed")
+    finally:
+        operation.release()
+
+
+def process_pending_diagnostic_run_background(runtime: ExecutionRuntime) -> bool:
+    """Claim one durable diagnostic suite from the app supervisor."""
+    operation = runtime.try_admit_pipeline_operation()
+    if operation is None or runtime.stop_event.is_set():
+        if operation is not None:
+            operation.release()
+        return False
+    try:
+        with runtime.context():
+            from app.services.live_diagnostics import process_pending_diagnostic_runs
+
+            return process_pending_diagnostic_runs(runtime)
+    except Exception:
+        log.exception("Background diagnostic recovery cycle failed")
+        return False
     finally:
         operation.release()
 
@@ -903,6 +929,7 @@ async def run_background_runtime(
             if inspect_queues:
                 for process in (
                     process_pending_pipeline_run_background,
+                    process_pending_diagnostic_run_background,
                     process_pending_databricks_compute_attempt_background,
                     process_pending_databricks_publication_recovery_background,
                 ):

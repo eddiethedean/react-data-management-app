@@ -44,8 +44,9 @@ or superseded workers cannot renew ownership, and heartbeat work stops before th
 
 - Checks use the signed-in administrator's saved connections and run from the Posit Connect
   deployment.
-- This story performs read-only readiness checks. It does not write to source or destination data,
-  start compute, or prove that a complete transfer will succeed.
+- This story does not write to source or destination data. Databricks diagnostics can request
+  startup when the saved connection permits automatic startup and the deployment has verified its
+  startup contract. It reports when compute cannot start or does not become ready in time.
 - The report omits credentials and raw data values. Share the report and its support references,
   not copied secrets or customer records.
 - A passing check describes connectivity at the time it ran. Provider permissions or network

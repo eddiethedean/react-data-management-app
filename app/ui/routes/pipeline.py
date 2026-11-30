@@ -4637,7 +4637,11 @@ def register_pipeline_routes(
         loaded_source_inspection: CsvInspection | None = None
         if pipeline_id:
             pipeline = db.get(PipelineDefinition, pipeline_id)
-            if pipeline is None or pipeline.user_id != auth.user.id:
+            if (
+                pipeline is None
+                or pipeline.user_id != auth.user.id
+                or pipeline.diagnostic_suite_id is not None
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND, detail="Pipeline not found"
                 )
