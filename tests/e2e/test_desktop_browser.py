@@ -1,0 +1,229 @@
+"""Desktop Chromium regressions exercising a real, disposable demo server."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+
+import httpx2
+import pytest
+from playwright.sync_api import expect, sync_playwright
+
+from tests.test_integration_system import (
+    ISOLATED_CLI,
+    PROJECT_ROOT,
+    SYSTEM_PASSWORD,
+    _free_port,
+    _run_cli,
+    _system_environment,
+)
+
+pytestmark = pytest.mark.desktop_browser
+
+
+@pytest.fixture()
+def demo_server(tmp_path):
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+    env = _system_environment(tmp_path, port)
+    env["ADMIN_BOOTSTRAP_PASSWORD"] = SYSTEM_PASSWORD
+    env["PIPELINE_BACKGROUND_POLL_SECONDS"] = "0.5"
+    env["PIPELINE_SPOOL_ROOT"] = str(tmp_path / "spool")
+    (tmp_path / "spool").mkdir()
+    _run_cli(env, "migrate")
+    _run_cli(
+        env,
+        "create-admin",
+        "--email",
+        "admin@example.gov",
+        "--password-env",
+        "ADMIN_BOOTSTRAP_PASSWORD",
+    )
+    _run_cli(env, "seed-demo-connections", "--email", "admin@example.gov")
+    log_path = tmp_path / "server.log"
+    with log_path.open("w") as log:
+        server = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                ISOLATED_CLI,
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+            ],
+            cwd=PROJECT_ROOT,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            with httpx2.Client(base_url=base, trust_env=False) as client:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    if server.poll() is not None:
+                        pytest.fail("Demo server exited before readiness: " + log_path.read_text())
+                    try:
+                        if client.get("/health", timeout=1).status_code == 200:
+                            break
+                    except httpx2.HTTPError:
+                        pass
+                    time.sleep(0.1)
+                else:
+                    pytest.fail("Demo server did not become ready: " + log_path.read_text())
+            yield base
+        finally:
+            if server.poll() is None:
+                server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=10)
+
+
+def test_desktop_connection_diagnostics_and_transfer(demo_server, tmp_path) -> None:
+    """Verify actual swaps, visibility controls, layout, reports, and transfer progress."""
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        context = browser.new_context(viewport={"width": 1440, "height": 1000})
+        context.grant_permissions(["clipboard-read", "clipboard-write"], origin=demo_server)
+        page = context.new_page()
+        page.set_default_timeout(15000)
+        errors: list[str] = []
+        failed_responses: list[int] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on(
+            "response",
+            lambda response: (
+                failed_responses.append(response.status) if response.status >= 500 else None
+            ),
+        )
+        try:
+            page.goto(demo_server + "/login")
+            page.locator("[name=email]").fill("admin@example.gov")
+            page.locator("[name=password]").fill(SYSTEM_PASSWORD)
+            page.get_by_role("button", name="Continue to workspace").click()
+            page.wait_for_url(lambda url: not url.endswith("/login"))
+            page.goto(demo_server + "/security")
+            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
+                context.add_cookies(
+                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
+                )
+                page.set_viewport_size({"width": width, "height": height})
+                page.reload()
+                expect(page.locator("html")).to_have_attribute("data-theme", theme)
+                assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
+                for provider in ("mss", "mcscop", "postgres", "databricks"):
+                    card = page.locator(f"#secret-slot-{provider}")
+                    expect(card.locator("input[data-credential-reveal-input]")).to_have_value("")
+                    expect(card.locator("[data-credential-reveal-entered]")).to_be_disabled()
+                    if provider in {"mss", "mcscop"}:
+                        profile = card.locator("[name=ca_profile]").bounding_box()
+                        date = card.locator("[name=token_expires_at]").bounding_box()
+                        assert profile and date and abs(profile["y"] - date["y"]) <= 3
+            card = page.locator("#secret-slot-postgres")
+            card.locator("[name=sslmode]").select_option("verify-full")
+            card.locator("[name=connect_timeout]").fill("30")
+            with page.expect_response(
+                lambda r: (
+                    r.request.method == "POST" and r.url.endswith("/security/secrets/postgres")
+                )
+            ) as rejected:
+                card.get_by_role("button", name="Save changes", exact=True).click()
+            assert rejected.value.status == 400
+            expect(
+                card.get_by_text(
+                    "Changing the connection server or TLS trust settings", exact=False
+                ).first
+            ).to_be_visible()
+            expect(card.locator("[name=sslmode]")).to_have_value("verify-full")
+            expect(card.locator("[name=connect_timeout]")).to_have_value("30")
+            password = card.locator("[name=password]")
+            toggle = card.locator("#postgres-password-visibility")
+            expect(password).to_have_value("")
+            expect(toggle).to_be_disabled()
+            password.fill("synthetic-browser-password")
+            expect(toggle).to_be_enabled()
+            toggle.click()
+            expect(password).to_have_attribute("type", "text")
+            password.fill("")
+            expect(password).to_have_attribute("type", "password")
+            expect(toggle).to_be_disabled()
+            password.fill("fake-postgres-password-for-demo-only")
+            with page.expect_response(
+                lambda r: (
+                    r.request.method == "POST" and r.url.endswith("/security/secrets/postgres")
+                )
+            ) as corrected:
+                card.get_by_role("button", name="Save changes", exact=True).click()
+            assert corrected.value.status == 200
+            expect(password).to_have_value("")
+            foundry = page.locator("#secret-slot-mss")
+            foundry.locator("[name=token_expires_at]").fill("2035-01-02T12:00")
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/security/secrets/mss")
+            ) as expiry:
+                foundry.get_by_role("button", name="Save changes", exact=True).click()
+            assert expiry.value.status == 200
+            expect(foundry.get_by_text("Clear entered expiry", exact=True)).to_be_visible()
+            profile = foundry.locator("[name=ca_profile]").bounding_box()
+            date = foundry.locator("[name=token_expires_at]").bounding_box()
+            assert profile and date and abs(profile["y"] - date["y"]) <= 3
+            page.goto(demo_server + "/admin/diagnostics")
+            page.get_by_role("button", name="Run connection checks").click()
+            expect(page.locator("#diagnostic-announcement")).to_contain_text(
+                "Connection checks succeeded", timeout=15000
+            )
+            expect(page.get_by_role("button", name="Run connection checks")).to_be_enabled()
+            copy = page.get_by_role("button", name="Copy report")
+            expect(copy).to_be_visible()
+            copy.click()
+            expect(page.get_by_role("button", name="Report copied")).to_be_visible()
+            report = page.evaluate("navigator.clipboard.readText()")
+            assert "Data Mover deployment readiness report" in report
+            assert "12 passed" in report or "Run status: succeeded" in report
+            page.goto(demo_server + "/pipeline?configure=true")
+            expect(page.get_by_text("Source route", exact=True)).to_be_visible()
+            page.locator("[name=pipeline_name]").fill("Browser regression route")
+
+            def choose(name: str, value: str) -> None:
+                control = page.locator(f"[name={name}]")
+                if control.input_value() == value:
+                    return
+                with page.expect_response(
+                    lambda r: r.request.method == "POST" and r.url.endswith("/pipeline/preview")
+                ) as preview:
+                    if control.evaluate("(element) => element.tagName") == "SELECT":
+                        control.select_option(value)
+                    else:
+                        control.fill(value)
+                        control.press("Tab")
+                assert preview.value.status == 200
+                page.locator(".htmx-request").first.wait_for(state="hidden")
+                expect(control).to_have_value(value)
+
+            choose("source_provider", "mss")
+            expect(page.locator("input[name=source_schema]")).to_be_visible()
+            choose("source_schema", "ri.foundry.main.dataset.demo-operations")
+            choose("source_table", "mission_orders.parquet")
+            choose("destination_provider", "postgres")
+            choose("destination_schema", "public")
+            choose("destination_table", "mission_orders")
+            choose("write_mode", "append")
+            page.get_by_role("button", name="Save and Run", exact=True).click()
+            expect(page.locator("#pipeline-run-monitor")).to_contain_text(
+                "Transfer succeeded.", timeout=45000
+            )
+            assert not errors, errors
+            assert not failed_responses, failed_responses
+        except Exception:
+            # Do not capture a page with a credential typed into a visible input.
+            for field in page.locator("input[data-credential-reveal-input]").all():
+                field.fill("")
+            page.screenshot(path=str(tmp_path / "desktop-failure.png"), full_page=True)
+            raise
+        finally:
+            browser.close()

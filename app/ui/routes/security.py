@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import cast
+from urllib.parse import urlsplit
 
 from fastapi import BackgroundTasks, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
@@ -33,10 +35,15 @@ from app.services.accounts import (
 from app.services.auth import revoke_session
 from app.services.mailer import schedule_email_delivery
 from app.services.secrets import (
+    ConnectionEditConflict,
     ConnectionNotConfiguredError,
+    SecretProvider,
     SecretStorageError,
+    connection_edit_hints,
+    connection_edit_revision,
     decrypt_user_credentials_for_run,
     delete_user_secret,
+    edit_saved_connection,
     require_secret_provider,
     store_user_credentials_if_changed,
     test_user_connection,
@@ -108,6 +115,51 @@ def _credential_field_errors(specification, message: str) -> dict[str, str]:
     return errors
 
 
+def _safe_connection_draft(
+    specification: SecretProvider, credentials: Mapping[str, str]
+) -> dict[str, str]:
+    """Keep submitted non-secret edits after validation; never repopulate secrets."""
+    draft: dict[str, str] = {}
+    entered_secrets = {
+        credentials[field.name]
+        for field in specification.fields
+        if field.input_type == "password" and credentials.get(field.name)
+    }
+    for field in specification.fields:
+        if field.input_type == "password":
+            continue
+        value = credentials.get(field.name, "")
+        if (
+            len(value) > 2000
+            or any(ord(character) < 32 or ord(character) == 127 for character in value)
+            or redact_text(value) != value
+            or any(
+                value == secret or (len(secret) >= 8 and secret in value)
+                for secret in entered_secrets
+            )
+        ):
+            continue
+        if field.options and value and value not in field.options:
+            continue
+        if field.input_type == "url":
+            # A rejected URL could have contained userinfo or a credential in
+            # a query/fragment. Do not return such values in the HTML.
+            try:
+                parsed = urlsplit(value)
+                if parsed.username or parsed.password or parsed.query or parsed.fragment:
+                    continue
+            except ValueError:
+                continue
+            if any(character in value for character in ("@", "?", "#", "\\")):
+                continue
+        if field.name == "http_path" and any(
+            character in value for character in ("@", "?", "#", "\\")
+        ):
+            continue
+        draft[field.name] = value
+    return draft
+
+
 def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None:
     @app.page(
         "/security",
@@ -128,6 +180,7 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
                 "automatically; the latest result appears under Connection status."
             ),
             "secret-deleted": "The connection credentials were deleted.",
+            "connection-settings-saved": "Connection settings saved. The existing connection was not retested.",
         }
         values = security_page_values(
             db, auth.user, settings, security_success=notices.get(notice, "")
@@ -158,6 +211,11 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
                 secret_slots=values["secret_slots"],
                 compute_attempts=values["compute_attempts"],
                 secret_feedback=getattr(request.state, "secret_feedback", None),
+                edit_hints={
+                    provider.name: connection_edit_hints(settings, secret)
+                    for provider, secret in values["secret_slots"]
+                    if secret is not None
+                },
             ),
         ]
         return await render_authenticated_view(
@@ -538,23 +596,57 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
     ) -> Response:
         field_errors: dict[str, str] = {}
         changed = False
+        requires_test = False
         automatic_test_error = ""
+        credentials: dict[str, str] = {}
+        submitted_revision: str | None = None
+        submitted_clears: set[str] = set()
+        draft_values: dict[str, str] | None = None
+        draft_clears: set[str] = set()
+        draft_secret_reentry = False
         try:
             specification = require_secret_provider(provider, settings)
             submitted = await request.form()
             credentials = {
                 field.name: str(submitted.get(field.name, "")) for field in specification.fields
             }
-            result = store_user_credentials_if_changed(
-                db,
-                settings,
-                user=auth.user,
-                provider=provider,
-                credentials=credentials,
-                request=request,
-            )
+            if "edit_revision" in submitted:
+                submitted_revision = str(submitted.get("edit_revision", ""))
+                submitted_clears = {
+                    field.name
+                    for field in specification.fields
+                    if submitted.get(f"clear_{field.name}") == "1"
+                }
+            if "edit_revision" in submitted:
+                changes = {
+                    field.name: credentials[field.name]
+                    for field in specification.fields
+                    if credentials[field.name]
+                    and (field.input_type == "password" or credentials[field.name].strip())
+                }
+                result = edit_saved_connection(
+                    db,
+                    settings,
+                    user=auth.user,
+                    provider=provider,
+                    revision=submitted_revision or "",
+                    changes=changes,
+                    clear_fields=submitted_clears,
+                    replace_all=submitted.get("replace_all") == "1",
+                    request=request,
+                )
+            else:
+                result = store_user_credentials_if_changed(
+                    db,
+                    settings,
+                    user=auth.user,
+                    provider=provider,
+                    credentials=credentials,
+                    request=request,
+                )
             stored = result.secret
             changed = result.changed
+            requires_test = result.requires_test
             error = ""
             response_status = status.HTTP_200_OK
         except (ValueError, SecretStorageError) as exc:
@@ -602,9 +694,29 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
             response_status = (
                 status.HTTP_503_SERVICE_UNAVAILABLE
                 if isinstance(exc, SecretStorageError)
+                else status.HTTP_409_CONFLICT
+                if isinstance(exc, ConnectionEditConflict)
                 else status.HTTP_400_BAD_REQUEST
             )
-        if not error and changed:
+            # A stale form must be reviewed against the new saved revision;
+            # do not replay its draft onto a newer connection.
+            same_revision = (stored is None and submitted_revision is None) or (
+                stored is not None
+                and submitted_revision is not None
+                and connection_edit_revision(stored) == submitted_revision
+            )
+            if same_revision and not isinstance(exc, ConnectionEditConflict):
+                draft_values = _safe_connection_draft(specification, credentials)
+                draft_clears = {
+                    field.name
+                    for field in specification.fields
+                    if field.name in submitted_clears and not field.required and not field.options
+                }
+                draft_secret_reentry = any(
+                    field.input_type == "password" and credentials.get(field.name)
+                    for field in specification.fields
+                )
+        if not error and changed and requires_test:
             try:
                 stored = await run_owned_sync(
                     request,
@@ -651,16 +763,26 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
             csrf_token=auth.session.csrf_token,
             compute_attempts=values["compute_attempts"],
         )
+        rendered_specification = next(
+            (p for p, _ in values["secret_slots"] if p.name == specification.name),
+            specification,
+        )
         slot = ui.secret_slot(
             request,
-            specification,
+            rendered_specification,
             stored,
             csrf_token=auth.session.csrf_token,
+            edit_hints=connection_edit_hints(settings, stored),
             error=error or automatic_test_error,
             field_errors=field_errors,
+            draft_values=draft_values,
+            draft_clears=draft_clears,
+            draft_secret_reentry=draft_secret_reentry,
             success=(
                 ""
                 if error
+                else f"{specification.label} connection settings saved. The connection was not retested."
+                if changed and not requires_test
                 else f"{specification.label} credentials saved."
                 if changed
                 else "No credential changes detected. The connection was not retested."
@@ -669,7 +791,13 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
         if error:
             if not is_htmx_request(request):
                 request.state.secret_feedback = {
-                    specification.name: {"error": error, "field_errors": field_errors}
+                    specification.name: {
+                        "error": error,
+                        "field_errors": field_errors,
+                        "draft_values": draft_values,
+                        "draft_clears": draft_clears,
+                        "draft_secret_reentry": draft_secret_reentry,
+                    }
                 }
                 request.state.security_response_status = response_status
                 return await security_page(
@@ -713,10 +841,12 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
                     toast_tone="danger",
                 ),
             )
-        checked_outcome = connection_outcome(stored) if changed else None
+        checked_outcome = connection_outcome(stored) if changed and requires_test else None
         toast = (
             "No credential changes detected. The connection was not retested."
             if not changed
+            else f"{specification.label} connection settings saved; no connection test needed."
+            if not requires_test
             else f"{specification.label} credentials saved and connection verified."
             if stored is not None and stored.validation_status == "connected"
             else checked_outcome.title
@@ -727,14 +857,19 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
             "info"
             if not changed
             else "success"
-            if stored is not None and stored.validation_status == "connected"
+            if not requires_test or (stored is not None and stored.validation_status == "connected")
             else "danger"
             if stored is not None and stored.validation_status == "failed"
             else "warning"
         )
         return await mutation_response(
             request,
-            redirect=redirect_path(request, "/security?notice=secret-saved"),
+            redirect=redirect_path(
+                request,
+                "/security?notice=connection-settings-saved"
+                if changed and not requires_test
+                else "/security?notice=secret-saved",
+            ),
             fragment=ok_fragment(
                 slot,
                 oob=(status_list,),

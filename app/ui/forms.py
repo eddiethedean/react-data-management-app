@@ -27,6 +27,7 @@ class CompactPasswordInputProps(Props):
     placeholder: str | None = None
     required: bool = False
     autocomplete: str | None = None
+    reveal_only_when_entered: bool = False
     aria_describedby: str | None = None
     aria_invalid: str | None = None
     aria_required: str | None = None
@@ -46,6 +47,7 @@ class CompactPasswordInput(Component[CompactPasswordInputProps]):
         required: bool = False,
         placeholder: str | None = None,
         value: str = "",
+        reveal_only_when_entered: bool = False,
         aria_describedby: str | None = None,
         aria_invalid: str | None = None,
         aria_required: str | None = None,
@@ -58,6 +60,7 @@ class CompactPasswordInput(Component[CompactPasswordInputProps]):
                 required=required,
                 placeholder=placeholder,
                 value=value,
+                reveal_only_when_entered=reveal_only_when_entered,
                 aria_describedby=aria_describedby,
                 aria_invalid=aria_invalid,
                 aria_required=aria_required,
@@ -75,6 +78,7 @@ class CompactPasswordInput(Component[CompactPasswordInputProps]):
             "autocomplete": self.props.autocomplete,
             "placeholder": self.props.placeholder,
             "class_": "hedron-text-input",
+            "data-credential-reveal-input": "true" if self.props.reveal_only_when_entered else None,
             "aria": {
                 "describedby": self.props.aria_describedby,
                 "invalid": self.props.aria_invalid,
@@ -90,11 +94,20 @@ class CompactPasswordInput(Component[CompactPasswordInputProps]):
                     variant="secondary",
                     size="sm",
                     id=f"{field_id}-visibility",
+                    disabled=self.props.reveal_only_when_entered and not self.props.value,
                     attrs={
                         "data-hedron-password-toggle": field_id,
                         "data-compact-password-toggle": "true",
+                        "data-credential-reveal-entered": "true"
+                        if self.props.reveal_only_when_entered
+                        else None,
                         "aria-controls": field_id,
-                        "aria-label": "Show password",
+                        "aria-label": "Show entered value"
+                        if self.props.reveal_only_when_entered
+                        else "Show password",
+                        "title": "Only shows a value you enter"
+                        if self.props.reveal_only_when_entered
+                        else None,
                         "aria-pressed": "false",
                     },
                 ),
@@ -113,6 +126,7 @@ def compact_password_input(
     required: bool = False,
     placeholder: str | None = None,
     value: str = "",
+    reveal_only_when_entered: bool = False,
 ) -> NodeLike:
     """Render a roomy password field with a quiet native Hedron reveal action."""
 
@@ -123,6 +137,7 @@ def compact_password_input(
         required=required,
         placeholder=placeholder,
         value=value,
+        reveal_only_when_entered=reveal_only_when_entered,
     )
 
 

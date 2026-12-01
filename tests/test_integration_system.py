@@ -22,6 +22,11 @@ from app.models import PipelineDefinition, PipelineRun, PipelineRunStatus
 from tests.helpers import csrf_from, login_csrf_from, web_login
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# Subprocesses do not inherit pytest's in-process Settings override.
+ISOLATED_CLI = (
+    "import runpy; from app.config import Settings; "
+    "Settings.model_config['env_file'] = None; runpy.run_module('app', run_name='__main__')"
+)
 SYSTEM_PASSWORD = "System-Test-48!Harbor"
 
 
@@ -32,7 +37,14 @@ def _free_port() -> int:
 
 
 def _system_environment(tmp_path: Path, port: int) -> dict[str, str]:
-    env = os.environ.copy()
+    # Strip deployment routing and proxy context from the isolated server.
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.upper().startswith(
+            ("HEDRON_", "FASTAPI_WORKBENCH_", "POSIT_", "UVICORN_", "RSCONNECT_")
+        )
+    }
     env.update(
         {
             "APP_ENV": "development",
@@ -60,7 +72,7 @@ def _system_environment(tmp_path: Path, port: int) -> dict[str, str]:
 
 def _run_cli(env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "app", *args],
+        [sys.executable, "-c", ISOLATED_CLI, *args],
         cwd=PROJECT_ROOT,
         env=env,
         check=True,
@@ -149,8 +161,8 @@ def test_cli_serve_process_exposes_health_and_authenticated_profile(tmp_path: Pa
     process = subprocess.Popen(
         [
             sys.executable,
-            "-m",
-            "app",
+            "-c",
+            ISOLATED_CLI,
             "serve",
             "--host",
             "127.0.0.1",
@@ -215,3 +227,15 @@ def test_cli_serve_process_exposes_health_and_authenticated_profile(tmp_path: Pa
 
 
 pytestmark = [pytest.mark.integration]
+
+
+def test_system_environment_excludes_inherited_deployment_routes(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("POSIT_PRODUCT", "CONNECT")
+    monkeypatch.setenv("UVICORN_ROOT_PATH", "/content/inherited")
+    monkeypatch.setenv("HEDRON_ROOT_PATH", "/content/inherited")
+    env = _system_environment(tmp_path, 8765)
+    assert all(
+        name not in env for name in ("POSIT_PRODUCT", "UVICORN_ROOT_PATH", "HEDRON_ROOT_PATH")
+    )
+    assert env["DATABASE_URL"] == f"sqlite:///{tmp_path / 'system.db'}"
+    assert env["DATA_MOVER_MODE"] == "demo"

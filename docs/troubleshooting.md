@@ -101,7 +101,7 @@ requests. Do not copy cookie values into support records.
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
 | Connection save is rejected | A required provider field is empty or malformed | Recheck every required field. PostgreSQL ports must be numeric and within 1–65535; choose one of the displayed SSL modes |
-| Saved values appear blank | Expected non-reveal behavior | Enter a complete replacement bundle only when rotating or correcting the connection; Data Mover never repopulates plaintext credentials |
+| Saved values appear blank | Expected non-reveal behavior | Enter only the fields to change; blank fields keep their saved values. Data Mover never repopulates plaintext credentials |
 | Status says `Not configured` | No encrypted credential bundle exists for that user/provider | Save the connection under **Connections → Credentials**; connections are owner-scoped |
 | Status says `Untested` | The automatic check needs more provider setup, such as a default Foundry dataset RID, or a legacy bundle predates automatic checks | Complete the missing setup and save the changed bundle, or use **Test connection** under **Connections → Status** to retry without a change |
 | Status says `Connected`, but the real service is unavailable | Demo emulation, stale real check, or network change | In demo mode this is expected and does not prove remote reachability. In real mode run **Test connection** again and inspect app/connector logs |

@@ -44,6 +44,9 @@ def test_ready_endpoint(client) -> None:
     assert response.json() == {"status": "ready"}
 
 
+@pytest.mark.parametrize(
+    "access_app", ["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)], indirect=True
+)
 def test_login_rejects_missing_csrf_and_bad_credentials(client) -> None:
     missing = client.post(
         "/login",

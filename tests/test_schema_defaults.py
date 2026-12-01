@@ -300,3 +300,64 @@ def test_pipeline_locator_fields_support_flexible_values(tmp_path) -> None:
         "destination_table",
     ):
         assert str(columns[name]["type"]).upper() == "TEXT"
+
+
+def test_adopt_existing_schema_rejects_unmanaged_incomplete_and_managed_databases(tmp_path) -> None:
+    from app.schema import adopt_existing_schema
+
+    url = f"sqlite:///{tmp_path / 'adopt.db'}"
+    engine = create_engine(url)
+    try:
+        with pytest.raises(RuntimeError, match="missing tables"):
+            adopt_existing_schema(engine)
+        with engine.begin() as db:
+            db.execute(text("CREATE TABLE roles (id TEXT PRIMARY KEY)"))
+        with pytest.raises(RuntimeError, match="missing tables"):
+            adopt_existing_schema(engine)
+        assert "alembic_version" not in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()
+    managed_url = f"sqlite:///{tmp_path / 'managed.db'}"
+    managed = create_engine(managed_url)
+    try:
+        command.upgrade(alembic_config(managed_url), "head")
+        with pytest.raises(RuntimeError, match="already managed"):
+            adopt_existing_schema(managed)
+        assert current_revision(managed) == head_revision()
+    finally:
+        managed.dispose()
+
+
+@pytest.mark.parametrize(
+    ("extra_tables", "message"),
+    [
+        (["rate_limit_buckets"], "preceding self-registration"),
+        (["user_secrets"], "preceding shared rate-limit"),
+        (["refresh_token_history"], "only part"),
+        (["refresh_token_history", "email_delivery_state"], "without user API secrets"),
+        (["api_token_key_usage"], "preceding atomic"),
+        (["pipeline_definitions"], "preceding API-token key accounting"),
+        (["pipeline_uploads"], "without saved pipelines"),
+        (["pipeline_runs"], "without CSV uploads"),
+        (["foundry_datasets"], "without pipeline runs"),
+        ([], "does not match the baseline schema"),
+    ],
+)
+def test_adopt_existing_schema_refuses_partial_legacy_shapes(
+    tmp_path, extra_tables, message
+) -> None:
+    from app.schema import CORE_TABLES, adopt_existing_schema
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
+    try:
+        with engine.begin() as db:
+            for table in sorted(CORE_TABLES | set(extra_tables)):
+                # Synthetic table names only, never a deployment database.
+                db.execute(text(f'CREATE TABLE "{table}" (id TEXT PRIMARY KEY)'))
+        before = set(inspect(engine).get_table_names())
+        with pytest.raises(RuntimeError, match=message):
+            adopt_existing_schema(engine)
+        assert set(inspect(engine).get_table_names()) == before
+        assert current_revision(engine) is None
+    finally:
+        engine.dispose()

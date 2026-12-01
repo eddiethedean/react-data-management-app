@@ -1368,3 +1368,56 @@ def test_empty_destination_schema_is_marked_unavailable() -> None:
     assert selected == empty
     assert available is False
     assert provenance == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (TransferErrorCode.PERMISSION_DENIED, "source_permission_denied"),
+        (TransferErrorCode.SENSITIVE_DATA_GUARDRAIL_BLOCKED, "sensitive_data_guardrail_blocked"),
+        (TransferErrorCode.SOURCE_LIMIT_EXCEEDED, "source_limit_exceeded"),
+        (TransferErrorCode.RUN_TIMEOUT, "run_timeout"),
+        (TransferErrorCode.PROVIDER_UNAVAILABLE, "source_unavailable"),
+    ],
+)
+def test_read_only_preflight_stops_before_destination_on_source_failure(code, reason) -> None:
+    from app.services.pipeline_preflight import PipelineReadinessError
+
+    catalog = Mock()
+    catalog.preflight_source.side_effect = ConnectorError(code, "synthetic detail not for UI")
+    with pytest.raises(PipelineReadinessError) as rejected:
+        _read_only_pipeline_preflight(catalog, _snapshot_with_policy(PostgresAppendPolicy()), None)
+    assert rejected.value.reason_code == reason
+    assert "synthetic detail" not in str(rejected.value.field_errors)
+    assert any("Foundry MSS source" in key for key in rejected.value.field_errors)
+    catalog.preflight_destination.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("code", "detail", "reason"),
+    [
+        (TransferErrorCode.PERMISSION_DENIED, "permission", "destination_permission_denied"),
+        (TransferErrorCode.DESTINATION_CONFLICT, "conflict", "invalid_upsert_key"),
+        (TransferErrorCode.UNSUPPORTED_TYPE, "type", "unsupported_conversion"),
+        (TransferErrorCode.SCHEMA_DRIFT, "decimal precision", "destination_precision"),
+        (TransferErrorCode.SCHEMA_DRIFT, "drift", "destination_schema_incompatible"),
+        (TransferErrorCode.PROVIDER_UNAVAILABLE, "provider", "destination_unavailable"),
+    ],
+)
+def test_read_only_preflight_returns_destination_failure_for_review(code, detail, reason) -> None:
+    from app.services.pipeline_preflight import PipelineReadinessError
+
+    catalog = Mock()
+    schema = ObjectSchema(
+        locator=postgres_table("public", "source"),
+        columns=(ColumnSchema(name="id", data_type="Int64"),),
+    )
+    catalog.preflight_destination.side_effect = ConnectorError(code, detail)
+    with pytest.raises(PipelineReadinessError) as rejected:
+        _read_only_pipeline_preflight(
+            catalog, _snapshot_with_policy(PostgresAppendPolicy()), schema
+        )
+    assert rejected.value.reason_code == reason
+    assert "PostgreSQL destination public.events" in rejected.value.field_errors
+    catalog.preflight_source.assert_not_called()
+    catalog.preflight_destination.assert_called_once()

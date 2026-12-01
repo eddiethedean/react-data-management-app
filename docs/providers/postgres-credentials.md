@@ -153,8 +153,7 @@ Open **Connections → Credentials → PostgreSQL**:
 | **Connect timeout (seconds)** | Optional; form default `10`. Accepted range is `1`–`60`; pgAdmin's `0`/unlimited value is not accepted. |
 | **Application name** | Optional; default `data-mover`, used to identify the client session |
 
-Choose **Save and test connection** for the first save, or **Save and test changes** when replacing
-credentials, then check **Connections → Status**. For an unchanged credential bundle, use
+Choose **Save and test connection** for the first save, or **Save changes** when editing saved credentials, then check **Connections → Status**. For an unchanged credential bundle, use
 **Test connection** to force a fresh check. In live mode, the connector opens a database connection,
 runs `SELECT 1` and an identity query, and reports the database and effective user. It does not
 create a table or test all transfer privileges. Confirm the reported database/user is the expected

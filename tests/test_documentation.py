@@ -41,7 +41,7 @@ def test_current_docs_describe_capability_routes_and_repeatable_demo_seeding() -
     )
     content = "\n".join(_read(name) for name in maintained_docs)
 
-    assert "Route compatibility is\ncapability-driven" in content
+    assert "Route compatibility is capability-driven" in " ".join(content.split())
     assert "recognized legacy demo bundles" in content
     assert "revalidates stale current demo bundles" in content
     assert "does not overwrite existing bundles by default" not in content
@@ -82,9 +82,11 @@ def test_current_docs_describe_change_aware_connection_testing() -> None:
     )
     content = "\n".join(_read(name) for name in current_docs)
 
-    assert "Saving a new or changed connection" in content
+    assert "Saving a new connection" in content
+    assert "enter only the fields you want to" in content
+    assert "without contacting the provider" in content
     assert "Submitting the same normalized bundle" in content
-    assert "neither re-encrypted\nnor retested" in content
+    assert "neither re-encrypted nor retested" in " ".join(content.split())
     assert "saving alone never marks a connection connected" not in content
     assert "Save stores credentials as `untested`" not in content
 

@@ -1298,3 +1298,17 @@ def test_foundry_extract_still_rejects_datasets_without_supported_files(
 
     assert failure.value.code is TransferErrorCode.SOURCE_NOT_FOUND
     assert "no CSV or Parquet files" in failure.value.summary
+
+
+def test_foundry_runtime_rejects_unsupported_saved_ca_profile(tmp_path: Path) -> None:
+    with pytest.raises(ConnectorError) as rejected:
+        FoundryClient(
+            {
+                "endpoint": "https://foundry.example",
+                "token": TOKEN,
+                "ca_profile": "unsupported-profile",
+            },
+            _settings(tmp_path),
+        )
+    assert rejected.value.code == TransferErrorCode.ENDPOINT_BLOCKED
+    assert rejected.value.retryable is False

@@ -156,8 +156,7 @@ Open **Connections → Credentials**, scroll to **Databricks**, and fill in:
 | Startup policy | **Start manually** initially, or **Allow automatic startup** when you intend to authorize it |
 | Token expires at (UTC) | Optional: the token's expiry from Databricks, converted to UTC; leave blank if unknown |
 
-Choose **Save and test connection** for the first save, or **Save and test changes** when replacing
-credentials, then review **Connections → Status**. An unchanged credential submission keeps the
+Choose **Save and test connection** for the first save, or **Save changes** when editing saved credentials, then review **Connections → Status**. An unchanged credential submission keeps the
 previous result without contacting Databricks; use **Test connection** to request a fresh check.
 
 ### See when the token expires
@@ -245,14 +244,12 @@ tag query is not proof of coverage. See the [deployment gates](databricks.md#ope
 
 To rotate an expired or revoked PAT:
 
-1. Open **Connections → Credentials → Databricks** and enter the **complete replacement bundle**:
-   workspace URL, new PAT, compute type, compute ID, SQL HTTP path, and startup policy. Saved
-   values are not prefilled, and submitting only the new PAT fails validation.
-2. Choose **Save and test changes** and review the live result under **Connections → Status**.
-3. Review startup consent. A changed PAT resets the policy to **Start manually**, even if automatic
-   startup was selected in the replacement submission. To authorize it again, submit the same
-   complete bundle with the new PAT and **Allow automatic startup**, subject to the operator's
-   startup control.
+1. Open **Connections → Credentials → Databricks** and enter the new PAT. Leave the other
+   fields blank to keep the saved connection, and enter the new token expiry if known.
+2. Choose **Save changes** and review the live result under **Connections → Status**.
+3. A changed PAT resets startup consent to **Start manually**. To authorize startup again,
+   select **Allow automatic startup** and choose **Save changes** without re-entering the PAT,
+   subject to the operator's startup control.
 
 The app does not refresh PATs automatically. Share sanitized error messages with your operator;
 keep token values out of screenshots, tickets, and logs.

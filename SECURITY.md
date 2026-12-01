@@ -1105,10 +1105,19 @@ destination so its first dataset can be created and validated.
 each operation, and caches only credential-free locator/metadata payloads by owner/provider/namespace;
 credential replacement or deletion invalidates those rows. Pipeline persistence repeats the
 provider-availability check on the server, so hidden or stale browser options cannot be submitted
-directly. A new or changed bundle is tested automatically after its encrypted value commits; an
+directly. A new bundle or a change to access details is tested automatically after its encrypted
+value commits; startup-policy and entered-expiry-only edits retain the previous health result. An
 identical normalized submission is neither re-encrypted nor retested. The explicit **Test
 connection** action repeats that check without changing the bundle. Both check paths decrypt only
 the selected owner's bundle in the web process and close the provider client after the health check.
+Partial edits merge against the authenticated owner's encrypted bundle under a revision fence.
+Changing the authentication server or TLS trust settings requires re-entering the token or
+password. Foundry CA profiles are validated against the supported choices. Advisory expiry edits
+use a distinct envelope revision and preserve the operational credential generation. No plaintext
+credential is repopulated in the form, echoed in an audit event, or used during metadata-only edits.
+Rejected edits preserve only safe submitted non-secret values for a current revision; sensitive
+inputs and drafts from superseded revisions are not repopulated. Credential visibility controls
+only reveal newly entered values.
 Connection-test results are conditional on the credential revision and check ID, so replacement,
 deletion, or a newer check supersedes an older result. Foundry dataset creation captures the secret
 ID and revision used for its provider request, then conditionally writes health and owner/provider

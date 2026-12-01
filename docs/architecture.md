@@ -90,16 +90,19 @@ be rolled back, so a superseded response tells the owner to check Foundry before
 
 MSS, MCS-COP, PostgreSQL, and enabled Databricks credential bundles are stored encrypted at rest under an
 application-managed key ring (`API_TOKEN_ENCRYPTION_KEYS`; the name is retained for configuration
-compatibility). The UI is write/replace oriented after save. Treat decrypted values as high-value
+compatibility). The UI supports owner-scoped field updates without revealing saved values. Treat decrypted values as high-value
 credentials; lifecycle and revocation at the remote provider remain operator responsibility.
 
-Saving a new or changed credential bundle stores it as `untested`, then immediately calls the
-connector and persists the resulting status. An identical normalized bundle is neither re-encrypted
+Saving a new bundle or changing access details stores it as `untested`, then immediately calls the
+connector and persists the resulting status. Policy and entered expiry edits keep the prior
+validation and do not contact the provider. The edit form fences every encrypted-envelope
+revision; expiry-only edits preserve the separate operational generation used by live runs
+and startup observers. An identical normalized bundle is neither re-encrypted
 nor retested. **Test connection** remains available for an explicit retry without a credential
 change. Demo mode uses a process-local emulator on reserved `.demo.invalid` hosts; its result is
 explicitly labeled as emulated and is not evidence that a remote host or credential is valid.
 Any Databricks status-check duration measures local emulator work, not network latency. In real mode,
-credential decryption is limited to an owner-authorized catalog browse or connection test in the
+credential decryption is limited to an owner-authorized connection edit, catalog browse or connection test in the
 request process and to the bundles required by a claimed transfer. Plaintext is request/run scoped
 and is never stored in catalog cache rows, definitions, run snapshots, or events.
 

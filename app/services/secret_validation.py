@@ -50,6 +50,7 @@ class CredentialValidator:
                 timespec="seconds"
             )
         self._validate_choice(specification, normalized, "sslmode", "PostgreSQL SSL mode")
+        self._validate_choice(specification, normalized, "ca_profile", "TLS CA profile")
         self._validate_choice(specification, normalized, "tlsmode", "MongoDB TLS mode")
         if specification.name == "databricks":
             self._validate_databricks(normalized)

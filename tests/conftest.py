@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import ExitStack
 from pathlib import Path
 from shutil import copyfile
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import AliasChoices
 from pytest_mongo import factories
-from sqlalchemy import select
+from sqlalchemy import URL, select
 
 from tests.mongo_support import mongod_executable, mongodb_available, use_external_mongo
 
@@ -24,6 +26,20 @@ def pytest_configure(config: pytest.Config) -> None:
 
     patch = pytest.MonkeyPatch()
     patch.setitem(Settings.model_config, "env_file", None)
+    # Clear application settings inherited from the developer's shell, but
+    # preserve tool/CI variables (PATH, PYTEST_MONGO_NOPROC, etc.).
+    setting_names = {name.casefold() for name in Settings.model_fields}
+    for field in Settings.model_fields.values():
+        alias = field.validation_alias
+        if isinstance(alias, str):
+            setting_names.add(alias.casefold())
+        elif isinstance(alias, AliasChoices):
+            setting_names.update(
+                choice.casefold() for choice in alias.choices if isinstance(choice, str)
+            )
+    for name in tuple(os.environ):
+        if name.casefold() in setting_names:
+            patch.delenv(name, raising=False)
     get_settings.cache_clear()
     config.add_cleanup(get_settings.cache_clear)
     config.add_cleanup(patch.undo)
@@ -40,8 +56,8 @@ def sqlite_database_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture()
-def access_app(tmp_path, sqlite_database_template):
-    """Boot a fresh app against an isolated SQLite database."""
+def access_app(tmp_path, request):
+    """Boot a fresh application; opt-in PostgreSQL uses real migrated tables."""
     from app import database as dbmod
     from app.cli import create_admin
     from app.config import get_settings
@@ -49,13 +65,28 @@ def access_app(tmp_path, sqlite_database_template):
     from app.infrastructure.runtime import ExecutionRuntime
     from tests.helpers import ADMIN_EMAIL, ADMIN_PASSWORD
 
-    db_path = tmp_path / "test.db"
-    copyfile(sqlite_database_template, db_path)
+    if getattr(request, "param", "sqlite") == "postgres":
+        from app.schema import upgrade_schema
+
+        postgres = request.getfixturevalue("postgresql")
+        dsn = postgres.dsn()
+        database_url = URL.create(
+            "postgresql+psycopg",
+            username=dsn["user"],
+            host=dsn["host"],
+            port=dsn["port"],
+            database=dsn["database"],
+        ).render_as_string(hide_password=False)
+        upgrade_schema(database_url=database_url)
+    else:
+        db_path = tmp_path / "test.db"
+        copyfile(request.getfixturevalue("sqlite_database_template"), db_path)
+        database_url = f"sqlite:///{db_path}"
     with ExitStack() as cleanup:
         cleanup.callback(get_settings.cache_clear)
         patch = cleanup.enter_context(pytest.MonkeyPatch.context())
         patch.setenv("APP_ENV", "test")
-        patch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
+        patch.setenv("DATABASE_URL", database_url)
         patch.setenv("PUBLIC_BASE_URL", "http://testserver")
         patch.setenv("JWT_SECRET", "test-jwt-secret-at-least-32-bytes-long!!")
         patch.setenv("SESSION_PEPPER", "test-session-pepper-at-least-32-bytes!!")
@@ -76,6 +107,7 @@ def access_app(tmp_path, sqlite_database_template):
         patch.setenv("PASSWORD_HASH_SCHEME", "pbkdf2_sha256")
         patch.setenv("PBKDF2_ITERATIONS", "100000")
         patch.setenv("DATA_MOVER_MODE", "demo")
+        patch.setenv("PIPELINE_SPOOL_ROOT", "")
         patch.setenv("TRUSTED_PROXY_IPS", "127.0.0.1")
 
         get_settings.cache_clear()
@@ -125,19 +157,22 @@ def client(access_app):
 def request_settings_override(access_app):
     """Deliberately replace request settings for tests of mutable policy values."""
 
-    from app.config import get_settings
+    from app.dependencies import request_settings
 
-    original = access_app.dependency_overrides.get(get_settings)
+    original = access_app.dependency_overrides.get(request_settings)
+    original_settings = access_app.state.settings
 
     def install(settings):
-        access_app.dependency_overrides[get_settings] = lambda: settings
+        access_app.state.settings = settings
+        access_app.dependency_overrides[request_settings] = lambda: settings
 
     yield install
 
+    access_app.state.settings = original_settings
     if original is None:
-        access_app.dependency_overrides.pop(get_settings, None)
+        access_app.dependency_overrides.pop(request_settings, None)
     else:
-        access_app.dependency_overrides[get_settings] = original
+        access_app.dependency_overrides[request_settings] = original
 
 
 @pytest.fixture()

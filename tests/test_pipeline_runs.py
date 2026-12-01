@@ -68,6 +68,9 @@ def test_guarded_transitions_reject_illegal_jumps() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "access_app", ["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)], indirect=True
+)
 def test_queued_pipeline_run_executes_through_fake_connectors(client, demo_connections) -> None:
     web_login(client, next_path="/pipeline")
     page = client.get("/pipeline")

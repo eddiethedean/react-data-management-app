@@ -44,8 +44,8 @@ When enabled, Databricks uses a workspace URL, PAT, compute type/ID, SQL HTTP pa
 See the [user guide](user-guide.md#connections).
 
 **Are saved credentials displayed again?**
-No. Data Mover encrypts complete credential bundles at rest and provides replace/delete actions, not a
-plaintext reveal. Deleting Data Mover's copy does not revoke the credential at its provider.
+No. Data Mover encrypts complete credential bundles at rest and provides field-specific edit and delete actions, not a
+plaintext reveal. Masked placeholders indicate saved values; leave them blank to retain them. Deleting Data Mover's copy does not revoke the credential at its provider.
 
 **What does connection “Connected” mean?**
 In real mode, the latest live PostgreSQL or Foundry health check succeeded. In demo mode it means

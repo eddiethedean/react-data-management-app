@@ -4,11 +4,13 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
+from hashlib import sha256
 from hmac import compare_digest
+from urllib.parse import urlsplit
 
 from fastapi import Request
-from sqlalchemy import delete, select, update
+from sqlalchemy import case, delete, select, update
 from sqlalchemy.orm import Session
 
 from app.application.feedback import connection_failure
@@ -19,7 +21,7 @@ from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.connectors.redaction import redact_text
 from app.connectors.registry import connection_tester_for
 from app.db_compat import execute_dml, insert_for, supports_returning
-from app.domain.token_expiry import TokenExpiry, expiry_from_credentials
+from app.domain.token_expiry import TokenExpiry, expiry_from_credentials, parse_expiry_input
 from app.logging_config import log_event, safe_exception_traceback
 from app.models import (
     ApiTokenKeyUsage,
@@ -73,10 +75,55 @@ class ConnectionNotConfiguredError(SecretStorageError):
     """Raised when a connection test has no stored credential bundle."""
 
 
+class ConnectionEditConflict(ValueError):
+    """An edit was submitted for a different revision of the saved connection."""
+
+
 @dataclass(frozen=True)
 class StoredCredentials:
     secret: UserSecret
     changed: bool
+    requires_test: bool = True
+
+
+def connection_edit_revision(secret: UserSecret) -> str:
+    # The encrypted envelope changes on every edit, even when the connection's
+    # operational generation does not. Return an opaque form fence, not any
+    # credential or encryption metadata.
+    identity = f"{secret.id}:{secret.updated_at.isoformat(timespec='microseconds')}:{secret.nonce}:{secret.key_nonce}"
+    return sha256(identity.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class ConnectionEditHints:
+    present_fields: frozenset[str]
+    startup_policy: str = ""
+    readable: bool = True
+    entered_expiry: str = ""
+
+
+def connection_edit_hints(settings: Settings, secret: UserSecret | None) -> ConnectionEditHints:
+    """Expose field presence and startup preference only; never return saved credentials."""
+    if secret is None:
+        return ConnectionEditHints(frozenset())
+    try:
+        credentials = CredentialEnvelope.decrypt(settings, secret)
+    except CredentialEnvelopeError:
+        return ConnectionEditHints(frozenset(), readable=False)
+    policy = credentials.get("startup_policy", "manual") if secret.provider == "databricks" else ""
+    entered_expiry = ""
+    if credentials.get("token_expires_at"):
+        try:
+            entered_expiry = parse_expiry_input(credentials["token_expires_at"]).strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
+        except ValueError:
+            pass
+    return ConnectionEditHints(
+        frozenset(name for name, value in credentials.items() if value),
+        policy if policy in {"manual", "allow_start"} else "",
+        entered_expiry=entered_expiry,
+    )
 
 
 def _reserve_master_key_use(db: Session, settings: Settings, key_id: str) -> int:
@@ -343,6 +390,250 @@ def _store_encrypted_value(
     return StoredCredentials(secret=stored, changed=True)
 
 
+def edit_saved_connection(
+    db: Session,
+    settings: Settings,
+    *,
+    user: User,
+    provider: str,
+    revision: str,
+    changes: Mapping[str, str],
+    clear_fields: set[str],
+    replace_all: bool = False,
+    request: Request | RequestMetadata | None = None,
+) -> StoredCredentials:
+    """Merge an owner-scoped edit without disclosing or using the retained secrets."""
+    specification = require_secret_provider(provider, settings)
+    fields = {field.name: field for field in specification.fields}
+    if set(changes) - fields.keys() or clear_fields - fields.keys():
+        raise ValueError("Unsupported connection fields were submitted.")
+    if any(fields[name].required or fields[name].options for name in clear_fields):
+        raise ValueError("Only optional text or date fields can be cleared.")
+    if clear_fields.intersection(changes):
+        raise ValueError("Enter a new value or clear the saved value, not both.")
+
+    db.scalar(select(User.id).where(User.id == user.id).with_for_update())
+    stored = db.scalar(
+        select(UserSecret)
+        .where(UserSecret.user_id == user.id, UserSecret.provider == specification.name)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if stored is None or connection_edit_revision(stored) != revision:
+        raise ConnectionEditConflict(
+            "The saved connection changed. Review the current form and submit again."
+        )
+    try:
+        previous = CredentialEnvelope.decrypt(settings, stored)
+    except CredentialEnvelopeError as exc:
+        if not replace_all:
+            raise SecretStorageError("The saved connection could not be read.") from exc
+        previous = {}
+    # A stored optional field can intentionally be absent. Pass an explicit
+    # blank for those fields so validation cannot reintroduce their form defaults.
+    retained = {
+        name: previous.get(name, field.default if field.required else "")
+        for name, field in fields.items()
+    }
+    merged = dict(changes) if replace_all else {**retained, **previous, **changes}
+    for name in clear_fields:
+        merged[name] = fields[name].default
+    if (
+        "token" in changes
+        and changes["token"] != previous.get("token")
+        and "token_expires_at" not in changes
+    ):
+        # An entered expiry belongs to the old token, not its replacement.
+        merged.pop("token_expires_at", None)
+    if specification.name == "databricks":
+        if (
+            not settings.pipeline_databricks_startup_contract_verified
+            and changes.get("startup_policy") != "allow_start"
+        ):
+            merged["startup_policy"] = "manual"
+    normalized = _validate_credentials(specification, merged, settings=settings)
+    origin_changed = bool(
+        previous and _changed_authentication_origin(specification.name, previous, normalized)
+    )
+    trust_changed = bool(
+        previous and _changed_transport_trust(specification.name, previous, normalized)
+    )
+    if origin_changed or trust_changed:
+        credential_field = "password" if specification.name == "postgres" else "token"
+        if not changes.get(credential_field):
+            raise ValueError(
+                f"Changing the connection server or TLS trust settings requires re-entering the saved {credential_field}."
+            )
+    if specification.name == "databricks" and any(
+        previous.get(name, "") != normalized.get(name, "")
+        for name in ("workspace_url", "token", "compute_kind", "compute_id", "http_path")
+    ):
+        normalized["startup_policy"] = "manual"
+
+    changed_fields = {
+        name
+        for name in fields
+        if (retained.get(name, "") if not replace_all else previous.get(name, ""))
+        != normalized.get(name, "")
+    }
+    migrate_local_key = (
+        settings.app_env == "development"
+        and settings.is_demo_mode
+        and stored.master_key_id == "development-v1"
+        and settings.api_token_active_key_id == "development-v2"
+    )
+    if not changed_fields and not migrate_local_key:
+        db.commit()
+        return StoredCredentials(stored, False, False)
+    requires_test = bool(changed_fields - {"startup_policy", "token_expires_at"})
+    operational_change = requires_test or "startup_policy" in changed_fields
+    generation = (
+        max(utcnow(), stored.updated_at + timedelta(microseconds=1))
+        if operational_change
+        else stored.updated_at
+    )
+    encoded = CredentialEnvelope.serialize(normalized)
+    if len(encoded) > _FIELD_MAX_BYTES:
+        raise ValueError("Connection credentials are too large to store.")
+    key_id = settings.api_token_active_key_id
+    _reserve_master_key_use(db, settings, key_id)
+    envelope = CredentialEnvelope.encrypt(
+        settings,
+        user_id=user.id,
+        secret_id=stored.id,
+        provider=specification.name,
+        plaintext=encoded,
+        key_id=key_id,
+    )
+    values = {
+        "ciphertext": envelope.ciphertext,
+        "nonce": envelope.nonce,
+        "encrypted_data_key": envelope.encrypted_data_key,
+        "key_nonce": envelope.key_nonce,
+        "master_key_id": envelope.master_key_id,
+        "updated_at": generation,
+    }
+    if operational_change:
+        values["validation_check_id"] = None
+    if requires_test or "token_expires_at" in changed_fields:
+        expiry = expiry_from_credentials(normalized)
+        same_token = (
+            not origin_changed
+            and previous.get("token") == normalized.get("token")
+            and not replace_all
+        )
+        if same_token:
+            # Preserve authoritative information, including a provider result
+            # arriving from a concurrent check of this same token.
+            provider_expiry = UserSecret.token_expiry_source.in_(("provider", "provider_no_expiry"))
+            values.update(
+                token_expires_at=case(
+                    (provider_expiry, UserSecret.token_expires_at), else_=expiry.expires_at
+                ),
+                token_expiry_source=case(
+                    (provider_expiry, UserSecret.token_expiry_source), else_=expiry.source
+                ),
+            )
+        else:
+            values.update(token_expires_at=expiry.expires_at, token_expiry_source=expiry.source)
+    if requires_test:
+        values.update(
+            validation_status="untested",
+            validated_at=None,
+            validation_mode="untested",
+            validation_scope="",
+            validation_code="connection_saved_untested",
+            validation_reference="",
+            validation_message="Saved. Connection check pending.",
+            runtime_status="",
+            runtime_updated_at=None,
+        )
+    elif (
+        operational_change
+        and specification.name == "databricks"
+        and stored.runtime_status == "STARTING"
+    ):
+        values.update(runtime_status="", runtime_updated_at=None)
+    result = execute_dml(
+        db,
+        update(UserSecret)
+        .where(
+            UserSecret.id == stored.id,
+            UserSecret.user_id == user.id,
+            UserSecret.updated_at == stored.updated_at,
+            UserSecret.nonce == stored.nonce,
+            UserSecret.key_nonce == stored.key_nonce,
+        )
+        .values(**values),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise ConnectionEditConflict(
+            "The saved connection changed. Review the current form and submit again."
+        )
+    if operational_change and specification.name == "databricks":
+        _invalidate_databricks_compute_attempts(db, user.id)
+    if requires_test:
+        db.execute(
+            delete(PipelineCatalogCache).where(
+                PipelineCatalogCache.user_id == user.id,
+                PipelineCatalogCache.provider == specification.name,
+            )
+        )
+    record_event(
+        db,
+        "connection.settings.updated",
+        request=request,
+        actor=user,
+        target=user,
+        detail={
+            "provider": specification.name,
+            "fields": sorted(changed_fields),
+            "key_migrated": migrate_local_key,
+        },
+    )
+    db.commit()
+    db.refresh(stored)
+    return StoredCredentials(stored, True, requires_test)
+
+
+def _changed_authentication_origin(
+    provider: str, previous: Mapping[str, str], updated: Mapping[str, str]
+) -> bool:
+    """Never forward a hidden retained authentication secret to a different server."""
+    if provider == "postgres":
+        return (
+            previous.get("host", "").casefold(),
+            previous.get("port", "5432"),
+        ) != (updated.get("host", "").casefold(), updated.get("port", "5432"))
+    field = "workspace_url" if provider == "databricks" else "endpoint"
+
+    def origin(value: str) -> tuple[str, str, int | None]:
+        parsed = urlsplit(value)
+        return (
+            parsed.scheme.casefold(),
+            (parsed.hostname or "").casefold(),
+            parsed.port or {"https": 443, "http": 80}.get(parsed.scheme.casefold()),
+        )
+
+    try:
+        return origin(previous.get(field, "")) != origin(updated.get(field, ""))
+    except ValueError:
+        # A malformed legacy origin cannot be assumed to be the same server.
+        return True
+
+
+def _changed_transport_trust(
+    provider: str, previous: Mapping[str, str], updated: Mapping[str, str]
+) -> bool:
+    """A different TLS verification policy requires explicit credential entry."""
+    if provider == "postgres":
+        return (previous.get("sslmode") or "require") != (updated.get("sslmode") or "require")
+    if provider in {"mss", "mcscop"}:
+        return (previous.get("ca_profile") or "system") != (updated.get("ca_profile") or "system")
+    return False
+
+
 def test_user_connection(
     db: Session,
     *,
@@ -367,6 +658,7 @@ def test_user_connection(
             raise ConnectionNotConfiguredError("Configure the connection before testing it.")
         secret_id = stored.id
         credential_revision = stored.updated_at
+        credential_nonce = stored.nonce
         credentials = decrypt_user_credentials_for_run(
             db,
             settings,
@@ -527,14 +819,27 @@ def test_user_connection(
             provider_expiry = candidate
     if validation_status == "connected" and latency_ms:
         validation_message = f"{validation_message} · {latency_ms} ms"[:240]
-    expiry_values = (
-        {
-            "token_expires_at": provider_expiry.expires_at,
-            "token_expiry_source": provider_expiry.source,
-        }
-        if provider_expiry is not None
-        else {}
-    )
+    expiry_values = {}
+    if provider_expiry is not None:
+        if provider_expiry.source in {"provider", "provider_no_expiry"}:
+            expiry_values = {
+                "token_expires_at": provider_expiry.expires_at,
+                "token_expiry_source": provider_expiry.source,
+            }
+        else:
+            # A fallback from the tested envelope must not overwrite an
+            # advisory expiry edited while the remote health check was running.
+            same_envelope = UserSecret.nonce == credential_nonce
+            expiry_values = {
+                "token_expires_at": case(
+                    (same_envelope, provider_expiry.expires_at),
+                    else_=UserSecret.token_expires_at,
+                ),
+                "token_expiry_source": case(
+                    (same_envelope, provider_expiry.source),
+                    else_=UserSecret.token_expiry_source,
+                ),
+            }
     update_result = execute_dml(
         db,
         update(UserSecret)

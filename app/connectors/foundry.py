@@ -365,8 +365,12 @@ class FoundryClient:
         self.default_branch = credentials.get("branch", "") or "master"
         ca_profile = (credentials.get("ca_profile") or "system").casefold()
         ca_bundle = self.settings.pipeline_ca_bundle
-        if ca_profile not in {"system", "default", "nipr"} and Path(ca_profile).is_file():
-            ca_bundle = ca_profile
+        if ca_profile not in {"system", "default", "nipr"}:
+            raise ConnectorError(
+                TransferErrorCode.ENDPOINT_BLOCKED,
+                "The saved Foundry TLS CA profile is unsupported. Select an operator-approved profile.",
+                retryable=False,
+            )
         verify: ssl.SSLContext | bool = (
             ssl_context_for_bundle(ca_bundle)
             if ca_bundle and ca_profile not in {"system", "default"}

@@ -191,9 +191,9 @@ with the dependency-light [demo app](demo-app/README.md).
 ## Quick start
 
 ```bash
-python3 -m venv .venv
+uv sync --locked --extra dev
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
-python -m pip install -e ".[dev]"
+uv run playwright install chromium
 cp .env.example .env
 # Edit .env if needed; local defaults work with console email.
 python -m app migrate
@@ -281,7 +281,7 @@ Schema must be current before `create-admin` or `serve` (startup checks).
 
 | Target | Action |
 |--------|--------|
-| `make install` | `pip install -e ".[dev]"` |
+| `make install` | `uv sync --locked --extra dev` |
 | `make migrate` | `python -m app migrate` |
 | `make schema-status` | Show Alembic revisions |
 | `make serve` | `python -m app serve --reload` |
@@ -293,7 +293,8 @@ Schema must be current before `create-admin` or `serve` (startup checks).
 | `make typecheck` | Run basedpyright only |
 | `make test-file FILE=…` | Run one focused pytest file using the repository interpreter |
 | `make docs-check` | Check local Markdown link targets |
-| `make check` | Run the complete CI-quality gate: lint, formatting, types, docs, Hedron/Posit checks, pytest (80% coverage gate), and demo-app tests |
+| `make browser-check` | Run the isolated desktop Chromium workflow (requires Playwright Chromium) |
+| `make check` | Run the complete CI-quality gate: lint, formatting, types, docs, Hedron/Posit checks, pytest (80% aggregate plus critical-module coverage gates), demo-app tests, and desktop Chromium regression tests |
 | `make hedron-check` | Validate Hedron routes and interaction contracts |
 | `make hedron-security-check` | Write the strict Hedron security posture report |
 | `make posit-check` | Validate HedronPosit deployment and cookie-path matrix |

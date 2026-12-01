@@ -44,7 +44,12 @@ from hedron_core import HtmlAttrValue, NodeLike
 from app.dependencies import AuthContext
 from app.models import AuditEvent, DatabricksComputeAttempt, RefreshSession
 from app.services.catalogs import require_catalog_provider
-from app.services.secrets import CredentialField, SecretProvider
+from app.services.secrets import (
+    ConnectionEditHints,
+    CredentialField,
+    SecretProvider,
+    connection_edit_revision,
+)
 from app.ui.design_system import DataMoverPageHeader as PageHeader
 from app.ui.design_system import apply_design_recipe, stacked_surface, surface_card
 from app.ui.forms import compact_password_input, csrf_hidden, submit_button
@@ -156,48 +161,80 @@ def secret_slot(
     error: str = "",
     success: str = "",
     field_errors: dict[str, str] | None = None,
+    edit_hints: ConnectionEditHints | None = None,
+    draft_values: Mapping[str, str] | None = None,
+    draft_clears: set[str] | None = None,
+    draft_secret_reentry: bool = False,
 ) -> Component[Any]:
     configured = secret is not None
+    edit_hints = edit_hints or ConnectionEditHints(frozenset(), readable=False)
     field_errors = field_errors or {}
+    draft_values = draft_values or {}
+    draft_clears = draft_clears or set()
     top_error = error if error and not field_errors else ""
     if configured:
         metadata = (
-            f"Saved {secret.updated_at.strftime('%b %d, %Y at %H:%M')} · "
-            "Encrypted values stay hidden. Review the latest check in Status."
+            f"Access settings saved {secret.updated_at.strftime('%b %d, %Y at %H:%M')} UTC · "
+            "Leave fields blank to keep saved values."
         )
     else:
         metadata = f"No {provider.label} credentials are available to your runs."
 
     def credential_field(field: CredentialField) -> NodeLike:
         field_id = f"{provider.name}-{field.name}"
+        has_saved_value = configured and (
+            not edit_hints.readable or field.name in edit_hints.present_fields
+        )
+        required = field.required and not configured
+        placeholder = "•••••••• Saved" if has_saved_value else field.placeholder
+        default = draft_values.get(field.name, "" if configured else field.default)
+        help_text = None
         if field.options:
-            control = Select(
-                field.name,
-                [
-                    (option, dict(field.option_labels).get(option, option))
-                    for option in field.options
-                ],
-                id=field_id,
-                required=field.required,
-                value=field.default,
-            )
+            options = [
+                (option, dict(field.option_labels).get(option, option)) for option in field.options
+            ]
+            if configured:
+                keep_label = "Keep saved value"
+                if field.name == "startup_policy" and edit_hints.startup_policy:
+                    saved_label = dict(field.option_labels).get(edit_hints.startup_policy, "")
+                    keep_label = (
+                        "Reset to manual (automatic startup disabled by operator)"
+                        if edit_hints.startup_policy not in field.options
+                        else f"Keep saved: {saved_label}"
+                    )
+                elif not has_saved_value:
+                    keep_label = "Leave unchanged"
+                options.insert(0, ("", keep_label))
+            control = Select(field.name, options, id=field_id, required=required, value=default)
         elif field.input_type == "password":
             control = compact_password_input(
                 field.name,
                 id=field_id,
                 autocomplete=field.autocomplete,
-                required=field.required,
-                placeholder=field.placeholder,
-                value=field.default,
+                required=required,
+                placeholder=placeholder,
+                value="",
+                reveal_only_when_entered=True,
             )
         elif field.input_type == "datetime-local":
             control = html.input(
                 name=field.name,
                 id=field_id,
                 type="datetime-local",
-                value=field.default,
+                value=default,
                 class_="hedron-text-input",
             )
+            help_text = (
+                "New UTC date; blank keeps the saved date."
+                if configured
+                else "Optional. UTC date/time from the token page; used when expiry cannot be detected."
+            )
+            if configured and edit_hints.entered_expiry:
+                help_text += f" Saved entered date: {edit_hints.entered_expiry}." + (
+                    " Provider-reported expiry takes precedence."
+                    if provider.name == "databricks"
+                    else ""
+                )
         else:
             control = TextInput(
                 field.name,
@@ -206,26 +243,45 @@ def secret_slot(
                     Literal["text", "email", "password", "search", "tel", "url"],
                     field.input_type,
                 ),
-                autocomplete=field.autocomplete,
-                required=field.required,
-                placeholder=field.placeholder,
-                value=field.default,
+                autocomplete="off" if configured else field.autocomplete,
+                required=required,
+                placeholder=placeholder,
+                value=default,
             )
-        return FormField(
+        field_node = FormField(
             name=field.name,
             label=field.label,
             id=field_id,
-            required=field.required,
+            required=required,
             error=field_errors.get(field.name) or None,
-            help=(
-                "Optional. UTC date/time from the token page; used when expiry cannot be detected."
-                if field.name == "token_expires_at"
-                else "Optional"
-                if not field.required
-                else None
-            ),
+            help=help_text or ("Optional" if not field.required and not configured else None),
             control=control,
         )
+        if configured and not field.required and not field.options and has_saved_value:
+            clear_id = f"{field_id}-clear"
+            return Stack(
+                field_node,
+                Inline(
+                    html.input(
+                        type="checkbox",
+                        id=clear_id,
+                        name=f"clear_{field.name}",
+                        value="1",
+                        checked=field.name in draft_clears,
+                    ),
+                    html.label(
+                        "Clear entered expiry"
+                        if field.name == "token_expires_at"
+                        else "Reset to default"
+                        if field.default
+                        else "Clear saved value",
+                        for_=clear_id,
+                    ),
+                    gap="xs",
+                ),
+                gap="xs",
+            )
+        return field_node
 
     credential_fields = [credential_field(field) for field in provider.fields]
     token_field_index = next(
@@ -242,6 +298,7 @@ def secret_slot(
                     *secondary_fields,
                     columns=2,
                     gap="sm",
+                    alignment="natural",
                 )
                 if secondary_fields
                 else None
@@ -250,14 +307,15 @@ def secret_slot(
         )
     elif provider.name == "postgres":
         credential_layout = Stack(
-            FormGrid(*credential_fields[:3], columns=3, gap="sm"),
-            FormGrid(*credential_fields[3:5], columns=2, gap="sm"),
+            FormGrid(*credential_fields[:3], columns=3, gap="sm", alignment="natural"),
+            FormGrid(*credential_fields[3:5], columns=2, gap="sm", alignment="natural"),
             FormGrid(
                 # A native Stack keeps each field's rows at their natural height
                 # when a neighboring field has optional help text.
                 *[Stack(field, gap="xs") for field in credential_fields[5:]],
                 columns=2,
                 gap="sm",
+                alignment="natural",
             ),
             gap="md",
         )
@@ -266,7 +324,26 @@ def secret_slot(
             *credential_fields,
             columns=2,
             gap="sm",
+            alignment="natural",
         )
+
+    edit_guidance = {
+        "databricks": (
+            "Policy and expiry edits do not retest. Access edits do. Workspace changes require "
+            "re-entering the token. Enter a new expiry when replacing the token."
+        ),
+        "postgres": (
+            "Access changes are tested. Changing the server or TLS trust requires re-entering the password."
+        ),
+        "mss": (
+            "Expiry-only edits do not retest. Access edits do. Server or TLS trust changes require "
+            "re-entering the token. Enter a new expiry when replacing the token."
+        ),
+        "mcscop": (
+            "Expiry-only edits do not retest. Access edits do. Server or TLS trust changes require "
+            "re-entering the token. Enter a new expiry when replacing the token."
+        ),
+    }.get(provider.name, "Access changes are tested.")
 
     return apply_design_recipe(
         "data-mover-inset",
@@ -295,6 +372,14 @@ def secret_slot(
             ),
             alert_box(top_error),
             alert_box(success, kind="success"),
+            Text(
+                "Re-enter any new credential you typed; secret values are not retained after an error.",
+                role="caption",
+                overflow="wrap",
+                effect="none",
+            )
+            if draft_secret_reentry
+            else None,
             Expander(
                 "Where to find connection details",
                 Text(provider.setup_hint, role="caption", effect="none"),
@@ -305,15 +390,38 @@ def secret_slot(
             else None,
             Text(metadata, role="caption", overflow="wrap", effect="none"),
             _token_expiry_notice(provider, secret),
+            Alert(
+                "The saved values cannot be read. Fill in the required fields and use Replace entire connection.",
+                tone="warning",
+            )
+            if configured and not edit_hints.readable
+            else None,
+            Text(edit_guidance, role="caption", overflow="wrap", effect="none")
+            if configured
+            else None,
             Form(
                 csrf_hidden(csrf_token),
+                html.input(
+                    type="hidden", name="edit_revision", value=connection_edit_revision(secret)
+                )
+                if configured
+                else None,
                 credential_layout,
                 ActionGroup(
                     Button(
-                        "Save and test changes" if configured else "Save and test connection",
+                        "Save changes" if configured else "Save and test connection",
                         size="sm",
                         type="submit",
                     ),
+                    Button(
+                        "Replace entire connection",
+                        type="submit",
+                        variant="secondary",
+                        size="sm",
+                        attrs={"name": "replace_all", "value": "1"},
+                    )
+                    if configured and not edit_hints.readable
+                    else None,
                     (
                         Button(
                             "Delete connection",
@@ -873,8 +981,10 @@ def security_tabs(
     secret_slots,
     compute_attempts: list[DatabricksComputeAttempt] | None = None,
     secret_feedback: Mapping[str, Mapping[str, Any]] | None = None,
+    edit_hints: Mapping[str, ConnectionEditHints] | None = None,
 ) -> NavigationTabs:
     secret_feedback = secret_feedback or {}
+    edit_hints = edit_hints or {}
 
     def render_slot(provider, secret) -> NodeLike:
         feedback = secret_feedback.get(provider.name, {})
@@ -883,8 +993,12 @@ def security_tabs(
             provider,
             secret,
             csrf_token=csrf_token,
+            edit_hints=edit_hints.get(provider.name),
             error=str(feedback.get("error", "")),
             field_errors=dict(feedback.get("field_errors", {})),
+            draft_values=feedback.get("draft_values"),
+            draft_clears=set(feedback.get("draft_clears", set())),
+            draft_secret_reentry=bool(feedback.get("draft_secret_reentry", False)),
         )
 
     panels: list[tuple[str, NodeLike]] = [
@@ -896,7 +1010,7 @@ def security_tabs(
                     eyebrow="Encrypted credentials",
                     description=(
                         "Add each system once. Connection credentials stay encrypted at rest. "
-                        "Saved tokens and passwords are never displayed."
+                        "Saved values stay hidden; enter only the fields you want to change."
                     ),
                     level=2,
                     density="compact",

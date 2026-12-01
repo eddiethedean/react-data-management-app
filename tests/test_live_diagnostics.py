@@ -169,6 +169,9 @@ def test_diagnostic_heartbeat_cannot_revive_lost_ownership(access_app, lost) -> 
         assert run is not None and run.lease_expires_at == deadline
 
 
+@pytest.mark.parametrize(
+    "access_app", ["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)], indirect=True
+)
 def test_admin_can_run_and_reopen_owner_scoped_diagnostics(client, make_user) -> None:
     web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
     page = client.get("/admin/diagnostics")
@@ -2488,6 +2491,9 @@ def test_catalog_failure_logs_the_visible_diagnostic_reference(client, monkeypat
     assert "synthetic provider detail" not in response.text
 
 
+@pytest.mark.parametrize(
+    "access_app", ["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)], indirect=True
+)
 def test_diagnostics_checks_saved_demo_connections_and_catalogs(client) -> None:
     from app.config import get_settings
 
@@ -3144,3 +3150,47 @@ def test_diagnostics_waits_resumes_and_retries_sql_after_compute_start(
     assert starts == [True]
     assert catalogs == ["databricks", "databricks"]
     assert len(waits) == 3
+
+
+@pytest.mark.parametrize(
+    ("outcome", "code"),
+    [
+        ("ok", "spool_available"),
+        ("timeout", "spool_timeout"),
+        ("unconfirmed", "spool_cleanup_unconfirmed"),
+        ("launch", "spool_unavailable"),
+    ],
+)
+def test_diagnostic_spool_outcomes_are_persisted(
+    access_app, tmp_path, monkeypatch, outcome, code
+) -> None:
+    import subprocess
+
+    from app.config import get_settings
+    from app.services import live_diagnostics as diagnostics
+
+    settings = get_settings().model_copy(update={"pipeline_spool_root": str(tmp_path)})
+
+    def probe(*args, **kwargs):
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired("synthetic probe", 1)
+        if outcome == "launch":
+            raise diagnostics._SpoolProbeLaunchFailure()
+        return {"ok": outcome == "ok", "cleanup_ok": outcome == "ok"}
+
+    monkeypatch.setattr(diagnostics, "_run_spool_process", probe)
+    monkeypatch.setattr(diagnostics, "_cleanup_spool_probe", lambda *args: outcome != "unconfirmed")
+    with SessionLocal() as db:
+        admin = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert admin is not None
+        run = diagnostics.create_diagnostic_run(db, user=admin, settings=settings)
+        run_id = run.id
+    assert diagnostics._execute_diagnostic_checks(run_id, settings)
+    with SessionLocal() as db:
+        run = db.get(LiveDiagnosticRun, run_id)
+        assert run is not None
+        result = next(
+            check for check in json.loads(run.checks_json) if check["key"] == "deployment.spool"
+        )
+        assert result["code"] == code
+        assert result["status"] == ("passed" if outcome == "ok" else "failed")

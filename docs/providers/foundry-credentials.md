@@ -144,8 +144,7 @@ Use the **MSS** card for MSS and the **MCS-COP** card for MCS-COP:
 | TLS CA profile | **system** or **nipr**, as directed by the deployment operator |
 | Token expires at (UTC) | Optional: the token's expiry from Foundry, converted to UTC; leave blank if unknown |
 
-Choose **Save and test connection** for the first save, or **Save and test changes** when replacing
-credentials, then read **Connections → Status**, including the full message. An unchanged
+Choose **Save and test connection** for the first save, or **Save changes** when editing saved credentials, then read **Connections → Status**, including the full message. An unchanged
 credential submission does not repeat the remote check; use **Test connection** to request a fresh
 check. In live mode, the test lists file metadata and does not upload files or create datasets.
 
@@ -221,7 +220,7 @@ for destination operations. See [deployment](../deploy.md) and [configuration](.
 | Read works, but upload or dataset creation fails | Destination transaction/upload permissions, parent folder permission, branch, and writer policy. |
 | Creation/upload outcome is uncertain | Inspect the remote destination before retrying; the operation may already have committed. See the provider write contract. |
 
-To rotate a token, enter a complete replacement credential bundle on the matching provider card
-and save/test again. The app does not refresh tokens automatically. **Delete connection** removes
+To rotate a token, enter the replacement token on the matching provider card and choose
+**Save changes**. Leave other values blank to retain them, and enter a new expiry if known. The app does not refresh tokens automatically. **Delete connection** removes
 Data Mover's encrypted copy; it does not revoke the remote token. Revoke a development token from
 Foundry's **Settings → Tokens** page when it is no longer needed.

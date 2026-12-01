@@ -3,10 +3,10 @@
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python)
 POSIT_CLI ?= $(if $(wildcard $(dir $(PYTHON))hedron-posit),$(dir $(PYTHON))hedron-posit,hedron-posit)
 
-.PHONY: check format format-check lint typecheck test test-file docs-check skylos demo demo-check databricks-tools databricks-check hedron-check hedron-build hedron-security-check posit-check migrate install serve create-admin schema-status workbench-up workbench-down workbench-test workbench-logs connect-smoke
+.PHONY: check format format-check lint typecheck test test-file docs-check skylos demo demo-check browser-check databricks-tools databricks-check hedron-check hedron-build hedron-security-check posit-check migrate install serve create-admin schema-status workbench-up workbench-down workbench-test workbench-logs connect-smoke
 
 install:
-	$(PYTHON) -m pip install -e ".[dev]"
+	uv sync --locked --extra dev
 
 migrate:
 	$(PYTHON) -m app migrate
@@ -45,7 +45,8 @@ typecheck:
 	$(PYTHON) -m basedpyright
 
 test: databricks-tools
-	DATABRICKS_TEST_TOOLS_REQUIRED=1 $(PYTHON) -m pytest -n auto --cov=app --cov-report=term-missing --cov-fail-under=$(COV_FAIL_UNDER)
+	DATABRICKS_TEST_TOOLS_REQUIRED=1 $(PYTHON) -m pytest -n auto --cov=app --cov-report=term-missing --cov-report=json:test-results/coverage.json --cov-fail-under=$(COV_FAIL_UNDER)
+	$(PYTHON) scripts/check_test_coverage.py test-results/coverage.json
 
 test-file:
 	@test -n "$(FILE)" || (echo "Usage: make test-file FILE=tests/test_example.py" >&2; exit 1)
@@ -63,6 +64,10 @@ check: lint format-check typecheck docs-check
 	$(MAKE) posit-check
 	$(MAKE) test
 	$(MAKE) demo-check
+	$(MAKE) browser-check
+
+browser-check:
+	$(PYTHON) -m pytest tests/e2e -m desktop_browser
 
 demo-check:
 	PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 $(PYTHON) -m pytest demo-app/tests

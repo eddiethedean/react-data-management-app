@@ -714,3 +714,336 @@ def test_resource_intent_is_idempotent_and_transitions_require_identity(
                 to_state="planned",
                 expected_approval_digest=binding_digest,
             )
+
+
+@pytest.fixture()
+def tls_postgres_credentials(postgresql, postgres_credentials):
+    """Enable TLS only on this disposable test server, as the UI requires SSL."""
+    import time
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+
+    import psycopg
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    data = Path(postgresql.base_dir) / "data"
+    key_path = data / "server.key"
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+    )
+    key_path.chmod(0o600)
+    (data / "server.crt").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    dsn = postgresql.dsn()
+    dsn["dbname"] = dsn.pop("database")
+    with psycopg.connect(**dsn, sslmode="disable", autocommit=True) as conn:
+        conn.execute("ALTER SYSTEM SET ssl = 'on'")
+        conn.execute("SELECT pg_reload_conf()")
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            with psycopg.connect(**dsn, sslmode="require"):
+                break
+        except psycopg.OperationalError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+    return {**postgres_credentials, "sslmode": "require", "password": "synthetic-test-only"}
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "removed",
+        "already_removed",
+        "identity_changed",
+        "provider_failure",
+        "approval_changed",
+        "credentials_changed",
+    ],
+)
+def test_approved_postgres_scratch_http_lifecycle(
+    client, make_user, tls_postgres_credentials, monkeypatch, request_settings_override, scenario
+) -> None:
+    """Real disposable database; preview and accept must never write a target."""
+    from urllib.parse import parse_qs, urlsplit
+
+    import psycopg
+    from psycopg import sql
+    from sqlalchemy import func, select
+
+    from app.config import get_settings
+    from app.connectors import registry
+    from app.connectors.postgres import PostgresConnector, connect
+    from app.models import LiveDiagnosticResource, PipelineRun
+    from app.services.secrets import store_user_credentials
+    from tests.helpers import USER_PASSWORD, csrf_from, web_login
+
+    credentials = tls_postgres_credentials
+    approval = _postgres_approval(credentials)
+    settings = get_settings().model_copy(
+        update={"diagnostic_scratch_approvals": json.dumps([approval.model_dump(mode="json")])}
+    )
+    request_settings_override(settings)
+    connector = PostgresConnector(settings)
+    monkeypatch.setattr(registry, "connection_tester_for", lambda _: connector)
+    monkeypatch.setattr(registry, "destination_writer_for", lambda _: connector)
+    owner = make_user("scratch-owner@example.gov", roles=("administrator",))
+    other = make_user("scratch-other@example.gov", roles=("administrator",))
+    with SessionLocal() as db:
+        stored = store_user_credentials(
+            db, settings, user=owner, provider="postgres", credentials=credentials
+        )
+        secret_id = stored.id
+    with connect(credentials, settings) as remote:
+        remote.execute("CREATE SCHEMA scratch")
+        remote.execute("CREATE TABLE scratch.unrelated (value integer)")
+        remote.execute("INSERT INTO scratch.unrelated VALUES (7)")
+
+    client.cookies.clear()
+    web_login(client, owner.email, USER_PASSWORD)
+    page = client.get("/admin/diagnostics")
+    assert "Create preview" in page.text
+    csrf = csrf_from(page.text)
+    form = {
+        "approval_id": approval.approval_id,
+        "submission_key": str(uuid.uuid4()),
+        "csrf_token": csrf,
+    }
+    denied = client.post(
+        "/admin/diagnostics/scratch/preview", data={**form, "approval_id": "not-approved"}
+    )
+    assert denied.status_code == 409
+    preview_response = client.post("/admin/diagnostics/scratch/preview", data=form)
+    assert preview_response.status_code == 303
+    preview_id = parse_qs(urlsplit(preview_response.headers["location"]).query)["preview_id"][0]
+    assert (
+        client.post("/admin/diagnostics/scratch/preview", data=form).headers["location"]
+        == preview_response.headers["location"]
+    )
+    with SessionLocal() as db:
+        preview = db.get(LiveDiagnosticPreview, preview_id)
+        assert preview is not None and preview.status == "previewed"
+        target = json.loads(preview.target_locator_json)
+        locator = PostgresTableLocator.model_validate(target)
+        assert db.scalar(select(func.count()).select_from(PipelineRun)) == 0
+        assert db.scalar(select(func.count()).select_from(LiveDiagnosticResource)) == 0
+        assert connector.identify_diagnostic_target(credentials, locator) is None
+    detail = client.get(preview_response.headers["location"])
+    assert "Scratch namespace create permission: verified without writing." in detail.text
+    assert "Accept this preview" in detail.text
+    accept = f"/admin/diagnostics/scratch/previews/{preview_id}/accept"
+    client.cookies.clear()
+    web_login(client, other.email, USER_PASSWORD)
+    other_csrf = csrf_from(client.get("/admin/diagnostics").text)
+    assert client.post(accept, data={"csrf_token": other_csrf}).status_code == 404
+    client.cookies.clear()
+    web_login(client, owner.email, USER_PASSWORD)
+    csrf = csrf_from(client.get("/admin/diagnostics").text)
+    assert client.post(accept, data={"csrf_token": csrf}).status_code == 303
+    assert client.post(accept, data={"csrf_token": csrf}).status_code == 303
+    assert "Preview status: accepted" in client.get(preview_response.headers["location"]).text
+    assert connector.identify_diagnostic_target(credentials, locator) is None
+
+    # LD-3 accepts previews but does not launch transfers. Simulate a later
+    # transfer's recorded resource using a disposable database only.
+    table = sql.Identifier(locator.schema_name, locator.table)
+    with connect(credentials, settings) as remote:
+        remote.execute(sql.SQL("CREATE TABLE {} (value integer)").format(table))
+    identity = connector.identify_diagnostic_target(credentials, locator)
+    assert identity
+    with SessionLocal() as db:
+        preview = db.get(LiveDiagnosticPreview, preview_id)
+        assert preview is not None and preview.status == "accepted"
+        run = LiveDiagnosticRun(
+            user_id=owner.id,
+            submission_key=str(uuid.uuid4()),
+            suite_version="readiness-v1",
+            mode="live",
+            status="completed",
+        )
+        db.add(run)
+        db.commit()
+        resource = create_resource_intent(
+            db,
+            run_id=run.id,
+            check_key="postgres.transfer",
+            provider="postgres",
+            kind="table",
+            intent={"preview_id": preview.id, "target_locator": target},
+            binding_digest=preview.approval_digest,
+            resource_identity=preview.resource_identity,
+            preview_id=preview.id,
+        )
+        transition_resource(
+            db,
+            resource_id=resource.id,
+            to_state="creating",
+            expected_approval_digest=preview.approval_digest,
+        )
+        transition_resource(
+            db,
+            resource_id=resource.id,
+            to_state="created",
+            expected_approval_digest=preview.approval_digest,
+            remote_identity=identity,
+            cleanup_status="pending",
+        )
+        resource_id = resource.id
+
+    cleanup = f"/admin/diagnostics/resources/{resource_id}/cleanup"
+    client.cookies.clear()
+    web_login(client, other.email, USER_PASSWORD)
+    other_csrf = csrf_from(client.get("/admin/diagnostics").text)
+    assert client.post(cleanup, data={"csrf_token": other_csrf}).status_code == 404
+    client.cookies.clear()
+    web_login(client, owner.email, USER_PASSWORD)
+    csrf = csrf_from(client.get("/admin/diagnostics").text)
+    expected_state, expected_status = "removed", 303
+    if scenario in {"already_removed", "identity_changed"}:
+        with connect(credentials, settings) as remote:
+            remote.execute(sql.SQL("DROP TABLE {}").format(table))
+            if scenario == "identity_changed":
+                remote.execute(sql.SQL("CREATE TABLE {} (value integer)").format(table))
+        if scenario == "identity_changed":
+            assert connector.identify_diagnostic_target(credentials, locator) != identity
+            expected_state = "reconciliation_required"
+    elif scenario == "provider_failure":
+
+        def unavailable(*args, **kwargs):
+            raise psycopg.OperationalError("synthetic provider failure")
+
+        monkeypatch.setattr(connector, "delete_diagnostic_target", unavailable)
+        expected_state = "reconciliation_required"
+    elif scenario == "approval_changed":
+        request_settings_override(
+            settings.model_copy(update={"diagnostic_scratch_approvals": "[]"})
+        )
+        expected_state, expected_status = "created", 409
+    elif scenario == "credentials_changed":
+        with SessionLocal() as db:
+            secret = db.get(UserSecret, secret_id)
+            assert secret is not None
+            from datetime import timedelta
+
+            secret.updated_at += timedelta(seconds=1)
+            db.commit()
+        expected_state, expected_status = "created", 409
+
+    response = client.post(cleanup, data={"csrf_token": csrf})
+    assert response.status_code == expected_status, response.text
+    with SessionLocal() as db:
+        resource = db.get(LiveDiagnosticResource, resource_id)
+        assert resource is not None and resource.state == expected_state
+    assert (connector.identify_diagnostic_target(credentials, locator) is None) == (
+        expected_state == "removed"
+    )
+    with connect(credentials, settings) as remote:
+        assert remote.execute("SELECT value FROM scratch.unrelated").fetchone() == (7,)
+
+
+@pytest.mark.parametrize(
+    ("run_status", "expected_state", "expected_cleanup"),
+    [
+        ("running", "creating", "in_progress"),
+        ("failed", "failed", "not_started"),
+        ("failed_needs_reconciliation", "uncertain", "needs_reconciliation"),
+        ("cancelled", "failed", "not_started"),
+    ],
+)
+def test_worker_records_terminal_diagnostic_scratch_evidence(
+    access_app, make_user, run_status, expected_state, expected_cleanup
+) -> None:
+    from app.config import get_settings
+    from app.connectors.errors import ConnectorError, TransferErrorCode
+    from app.models import LiveDiagnosticChild, LiveDiagnosticResource, PipelineRun
+    from app.worker import _finish_diagnostic_scratch_resource, _prepare_diagnostic_scratch
+
+    user = make_user("scratch-worker@example.gov", roles=("administrator",))
+    with SessionLocal() as db:
+        suite = LiveDiagnosticRun(
+            user_id=user.id,
+            submission_key=str(uuid.uuid4()),
+            suite_version="readiness-v1",
+            mode="demo",
+        )
+        db.add(suite)
+        db.commit()
+        preview = _preview(
+            "postgres",
+            {"kind": "postgres_table", "schema": "scratch", "table": "probe"},
+            {"fixture_id": "ld3-synthetic-v1", "version": "1"},
+        )
+        preview.user_id = user.id
+        db.add(preview)
+        run = PipelineRun(user_id=user.id, definition_snapshot_json="{}", status=run_status)
+        db.add(run)
+        db.commit()
+        child = LiveDiagnosticChild(
+            run_id=suite.id,
+            user_id=user.id,
+            check_key="synthetic",
+            pipeline_run_id=run.id,
+            preview_id=preview.id,
+            idempotency_token=str(uuid.uuid4()),
+            dispatch_state="linked",
+        )
+        db.add(child)
+        db.commit()
+        resource = create_resource_intent(
+            db,
+            run_id=suite.id,
+            check_key=child.check_key,
+            provider="postgres",
+            kind="table",
+            intent={"preview_id": preview.id},
+            binding_digest=preview.approval_digest,
+            resource_identity=preview.resource_identity,
+            preview_id=preview.id,
+        )
+        transition_resource(
+            db,
+            resource_id=resource.id,
+            to_state="creating",
+            cleanup_status="in_progress",
+            expected_approval_digest=preview.approval_digest,
+        )
+        # This deliberately expired test preview cannot authorize a transfer.
+        with pytest.raises(ConnectorError) as denied:
+            _prepare_diagnostic_scratch(
+                db,
+                get_settings(),
+                run=run,
+                user=user,
+                snapshot=None,
+                source_credentials={},
+                destination_credentials={},
+            )
+        assert denied.value.code == TransferErrorCode.CREDENTIALS_STALE
+        _finish_diagnostic_scratch_resource(
+            db, run_id=run.id, settings=get_settings(), destination_credentials={}
+        )
+        db.expire_all()
+        current = db.get(LiveDiagnosticResource, resource.id)
+        assert current is not None and current.state == expected_state
+        assert current.cleanup_status == expected_cleanup

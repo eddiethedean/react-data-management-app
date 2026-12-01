@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import tomllib
+from datetime import datetime
 from pathlib import Path
+
+from app import APP_VERSION
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,7 +28,13 @@ def test_connect_requirements_match_project_runtime_dependencies() -> None:
 def test_project_version_uses_date_release_format() -> None:
     configuration = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text())
 
-    assert configuration["project"]["version"] == "011226.0"
+    version = configuration["project"]["version"]
+    assert version == APP_VERSION
+    date_part, revision = version.split(".")
+    release_date = datetime.strptime(date_part, "%d%m%y")
+    assert date_part == release_date.strftime("%d%m%y")
+    assert revision == str(int(revision))
+    assert int(revision) >= 0
 
 
 def test_connect_requirements_exclude_development_tools() -> None:
@@ -34,7 +43,7 @@ def test_connect_requirements_exclude_development_tools() -> None:
     assert not any(
         package in requirement.casefold()
         for requirement in requirements
-        for package in ("basedpyright", "pytest", "ruff", "rsconnect")
+        for package in ("basedpyright", "pytest", "ruff", "rsconnect", "playwright")
     )
 
 

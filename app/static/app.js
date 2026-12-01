@@ -531,9 +531,38 @@ document.addEventListener("click", (event) => {
   const toggle = event.target.closest("[data-compact-password-toggle]");
   if (!toggle) return;
   queueMicrotask(() => {
-    toggle.textContent = toggle.getAttribute("aria-pressed") === "true" ? "Hide" : "Show";
+    const shown = toggle.getAttribute("aria-pressed") === "true";
+    toggle.textContent = shown ? "Hide" : "Show";
+    if (toggle.matches("[data-credential-reveal-entered]")) {
+      toggle.setAttribute("aria-label", shown ? "Hide entered value" : "Show entered value");
+    }
   });
 });
+
+function syncEnteredCredentialReveal(input) {
+  if (!(input instanceof HTMLInputElement) || !input.matches("[data-credential-reveal-input]")) return;
+  const toggle = document.getElementById(input.id + "-visibility");
+  if (!(toggle instanceof HTMLButtonElement)) return;
+  toggle.disabled = input.value.length === 0;
+  if (toggle.disabled) {
+    input.type = "password";
+    toggle.setAttribute("aria-pressed", "false");
+    toggle.setAttribute("aria-label", "Show entered value");
+    toggle.textContent = "Show";
+  }
+}
+
+function syncCredentialRevealControls(root = document) {
+  root.querySelectorAll?.("[data-credential-reveal-input]").forEach(syncEnteredCredentialReveal);
+}
+
+for (const eventName of ["input", "change", "focusin"]) {
+  document.addEventListener(eventName, event => syncEnteredCredentialReveal(event.target));
+}
+document.addEventListener("DOMContentLoaded", () => syncCredentialRevealControls());
+window.addEventListener("pageshow", () => syncCredentialRevealControls());
+document.addEventListener("htmx:afterSettle", () => syncCredentialRevealControls());
+document.addEventListener("reset", event => queueMicrotask(() => syncCredentialRevealControls(event.target)));
 
 document.addEventListener(
   "pointerdown",

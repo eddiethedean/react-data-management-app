@@ -109,12 +109,29 @@ for screenshots and steps to find the approved API base, development token, data
 and TLS profile. It also explains Palantir's production OAuth requirements and the limits of
 Data Mover's current token-based connection checks.
 
-Saving a new or changed connection validates its field shape, stores the encrypted bundle, and runs
-the provider health check automatically. Submitting the same normalized bundle leaves its encrypted
-value, timestamps, and latest validation result unchanged and does not contact the provider. Saved
-values cannot be displayed again. To change them, enter a complete replacement bundle. Deleting a
-connection removes Data Mover's encrypted copy; it does not revoke or rotate the credential at the
-remote provider.
+Saving a new connection validates its fields, stores the encrypted bundle, and runs the provider
+health check automatically. To edit a configured connection, enter only the fields you want to
+change, then select **Save changes**. Masked placeholders show where a saved value exists; leaving
+fields blank or selecting **Keep saved value** preserves the encrypted values. Use **Clear saved
+value**, **Reset to default**, or **Clear entered expiry** for optional fields when available.
+
+Access-detail changes are tested automatically. Changing only the Databricks startup policy or an
+entered token expiry preserves the previous connection check without contacting the provider.
+Submitting the same normalized bundle leaves its encrypted value, timestamps, and latest
+validation result unchanged and does not contact the provider.
+Changing the authentication server or TLS trust settings requires entering the token or password
+again so a hidden credential is never reused in a changed trust context; the other saved fields
+can remain blank. If a save is rejected, safe non-secret edits remain in the form so you can
+correct them. Enter any newly typed token or password again; the **Show** control is available
+only while a new credential is entered. If another tab has changed the saved connection, review
+the latest settings and enter your intended changes again.
+Changing the Databricks token, workspace, or compute resets startup consent to **Start manually**;
+you can then select **Allow automatic startup** and save without re-entering credentials.
+If operator settings disable automatic startup, the form explicitly indicates that saving resets
+the policy to manual. Expiry-only edits do not interrupt active startup checks or diagnostics.
+Replacing a token clears its old entered expiry unless you provide a new one. Deleting a connection
+removes Data Mover's encrypted copy; it does not revoke or rotate the credential at the remote
+provider.
 
 Use least-privileged credentials. Never paste production tokens into a disposable or shared demo
 deployment.
@@ -135,8 +152,8 @@ to verify dataset access. With a RID, **Connected** means ready for the emulator
 message says that no network request occurred. In real mode the check is a live `SELECT 1` or
 Foundry file list using the default dataset RID.
 
-If a status check fails because a saved value is wrong, correct the complete credential bundle and
-save it; the changed bundle is tested automatically. Use **Test connection** to retry transient
+If a status check fails because a saved value is wrong, correct only the affected fields and
+save the changes; altered access details are tested automatically. Use **Test connection** to retry transient
 provider or network failures without changing the bundle. Data Mover does not reveal which saved
 value was previously entered. For a production credential rotation, replace the bundle in Data
 Mover and rotate or revoke the old credential at the remote provider according to that provider's
@@ -150,8 +167,10 @@ have passed show **Expiry date passed**. The warning is recalculated when the pa
 renders; it is not a background notification or an automatic credential refresh.
 
 The app uses matching Databricks token metadata from a live connection check when available.
-Otherwise, it uses the optional **Token expires at (UTC)** value entered with the complete
-credential bundle, then an `exp` claim if the token is a readable JWT. JWT signatures are not
+Otherwise, it uses the optional **Token expires at (UTC)** value entered on the connection,
+then an `exp` claim if the token is a readable JWT. You can change or clear an entered date without
+re-entering the token or retesting the connection. A known provider-reported date (or no-expiry
+result) retains precedence, and the form separately shows your saved entered date. JWT signatures are not
 verified for this display: these dates are labeled **unverified token claim**. Opaque tokens
 without a supplied date show **Unknown**. A Databricks response with no scheduled expiry says
 so explicitly; it does not mean the token cannot be revoked or invalidated.

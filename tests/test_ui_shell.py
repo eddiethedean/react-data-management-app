@@ -23,6 +23,7 @@ from hedron.testing import (
 from hedron_core import RenderMode
 from starlette.requests import Request
 
+from app import APP_VERSION
 from app.config import Settings
 from app.ui import partials as ui
 from app.ui.design_system import (
@@ -36,7 +37,14 @@ from app.ui.design_system import (
 from app.ui.forms import submit_button
 from app.ui.hedron_styles import desktop_default_styles
 from app.ui.interactions import APP_REGIONS
-from app.ui.layout import alert_box, app_shell, document_head, page_heading
+from app.ui.layout import (
+    UI_SCRIPT_VERSION,
+    UI_SHELL_STYLES_VERSION,
+    alert_box,
+    app_shell,
+    document_head,
+    page_heading,
+)
 from app.ui.urls import hx_attrs
 from tests.helpers import ADMIN_PASSWORD
 
@@ -85,12 +93,16 @@ def test_login_page_document(access_app) -> None:
         assert response.body.count(f'src="/hedron-static/ext/{extension}.js"') == 1
     assert_html_contains(
         response,
-        'href="/app-assets/hedron-desktop.css?v=011226.0&amp;shell=7"',
+        f'href="/app-assets/hedron-desktop.css?v={APP_VERSION}&amp;shell={UI_SHELL_STYLES_VERSION}"',
     )
     assert "/assets/theme.css" not in response.body
     assert "/app-assets/data-mover-components.css" not in response.body
-    assert_html_contains(response, 'src="/assets/app.js?v=011226.0&amp;ui=9"')
-    assert response.body.count('src="/assets/app.js?v=011226.0&amp;ui=9"') == 1
+    assert_html_contains(
+        response, f'src="/assets/app.js?v={APP_VERSION}&amp;ui={UI_SCRIPT_VERSION}"'
+    )
+    assert (
+        response.body.count(f'src="/assets/app.js?v={APP_VERSION}&amp;ui={UI_SCRIPT_VERSION}"') == 1
+    )
     assert_html_contains(response, 'data-hedron-theme="folio"')
     assert_html_contains(
         response,
@@ -110,7 +122,7 @@ def test_login_page_document(access_app) -> None:
     assert_html_contains(response, "Continue to workspace")
     assert_html_contains(response, "Test demo workspace")
     assert_html_contains(response, "Test environment · Transfers are simulated")
-    assert_html_contains(response, "Version 011226.0")
+    assert_html_contains(response, f"Version {APP_VERSION}")
     assert_html_contains(response, "Demo mode")
     assert response.body.index('name="password"') < response.body.index("Forgot password?")
     assert "Sandbox" not in response.body
@@ -181,7 +193,7 @@ def test_live_production_shell_reports_effective_runtime_mode(color_mode) -> Non
         r'data-hedron-environment-banner="true"[^>]*data-hedron-tone="danger"',
         rendered,
     )
-    assert "Version 011226.0" in rendered
+    assert f"Version {APP_VERSION}" in rendered
     assert "Demo" not in rendered
     assert "Sandbox" not in rendered
 
@@ -806,17 +818,18 @@ def test_session_list_and_secret_slot_render_html() -> None:
             _request(),
             SECRET_PROVIDERS[0],
             SimpleNamespace(
+                id="synthetic-secret-id",
                 updated_at=datetime(2026, 1, 1, 12, 0, 0),
+                nonce="synthetic-nonce",
+                key_nonce="synthetic-key-nonce",
                 validation_message="Connection ready",
             ),
             csrf_token="sec-csrf",
         )
     )
-    assert "Save and test changes" in configured_slot
+    assert "Save changes" in configured_slot
     assert "Delete connection" in configured_slot
-    assert configured_slot.index("Save and test changes") < configured_slot.index(
-        "Delete connection"
-    )
+    assert configured_slot.index("Save changes") < configured_slot.index("Delete connection")
 
     postgres_provider = next(
         provider for provider in SECRET_PROVIDERS if provider.name == "postgres"
@@ -1150,3 +1163,84 @@ def test_audit_panel_includes_refresh_button() -> None:
     assert 'hx-target="#audit-results-region"' in html
     assert 'hx-target="#audit-results-region-body"' in html
     assert_ui_targets_subset_of_regions(html, APP_REGIONS)
+
+
+def test_saved_policy_label_explicitly_explains_operator_enforced_manual_start() -> None:
+    from dataclasses import replace
+    from datetime import datetime
+
+    from app.services.secrets import SECRET_PROVIDERS, ConnectionEditHints
+
+    spec = next(provider for provider in SECRET_PROVIDERS if provider.name == "databricks")
+    disabled = replace(
+        spec,
+        fields=tuple(
+            replace(field, options=("manual",)) if field.name == "startup_policy" else field
+            for field in spec.fields
+        ),
+    )
+    markup = render_html(
+        ui.secret_slot(
+            _request(),
+            disabled,
+            SimpleNamespace(
+                id="synthetic-secret-id",
+                updated_at=datetime(2026, 1, 1, 12),
+                nonce="synthetic-nonce",
+                key_nonce="synthetic-key-nonce",
+            ),
+            csrf_token="sec-csrf",
+            edit_hints=ConnectionEditHints(
+                frozenset({"startup_policy"}), startup_policy="allow_start"
+            ),
+        )
+    )
+    assert "Reset to manual (automatic startup disabled by operator)" in markup
+    assert "Keep saved: Allow automatic startup" not in markup
+    assert 'value="allow_start"' not in markup
+
+
+@pytest.mark.parametrize("provider_name", ["mss", "mcscop", "postgres", "databricks"])
+def test_saved_connection_cards_use_natural_alignment_short_placeholders_and_scoped_guidance(
+    provider_name,
+) -> None:
+    import re
+    from datetime import datetime
+
+    from app.services.secrets import SECRET_PROVIDERS, ConnectionEditHints
+
+    provider = next(p for p in SECRET_PROVIDERS if p.name == provider_name)
+    markup = render_html(
+        ui.secret_slot(
+            _request(),
+            provider,
+            SimpleNamespace(
+                id="synthetic-secret-id",
+                updated_at=datetime(2026, 1, 1, 12),
+                nonce="synthetic-nonce",
+                key_nonce="synthetic-key-nonce",
+            ),
+            csrf_token="sec-csrf",
+            edit_hints=ConnectionEditHints(
+                frozenset(field.name for field in provider.fields),
+                startup_policy="manual" if provider_name == "databricks" else "",
+            ),
+        )
+    )
+    assert 'placeholder="•••••••• Saved"' in markup
+    assert 'data-hedron-form-grid-alignment="natural"' in markup
+    assert "Leave fields blank to keep saved values" in markup
+    credential = "password" if provider_name == "postgres" else "token"
+    toggle = re.search(
+        r'<button[^>]*id="' + provider_name + "-" + credential + r'-visibility"[^>]*>', markup
+    )
+    assert toggle is not None and "disabled" in toggle.group(0)
+    assert 'aria-label="Show entered value"' in toggle.group(0)
+    if provider_name == "postgres":
+        assert "Access changes are tested." in markup
+        assert "Expiry-only edits" not in markup and "Policy and expiry edits" not in markup
+    elif provider_name == "databricks":
+        assert "Policy and expiry edits do not retest." in markup
+    else:
+        assert "Expiry-only edits do not retest." in markup
+        assert "Policy and expiry edits" not in markup

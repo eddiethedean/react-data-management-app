@@ -152,3 +152,53 @@ def test_custom_active_key_id_requires_explicit_key_material(tmp_path, monkeypat
             api_token_active_key_id="custom-v3",
         )
     assert not list(tmp_path.iterdir())
+
+
+def test_unchanged_partial_edit_migrates_old_demo_key_without_retest(access_app, tmp_path) -> None:
+    from sqlalchemy import select
+
+    from app.config import get_settings
+    from app.database import SessionLocal
+    from app.models import User
+    from app.services.secret_crypto import CredentialEnvelope
+    from app.services.secrets import (
+        connection_edit_revision,
+        edit_saved_connection,
+        store_user_credentials,
+    )
+    from tests.helpers import ADMIN_EMAIL
+
+    old = get_settings()
+    updated = old.model_copy(
+        update={
+            "app_env": "development",
+            "api_token_encryption_keys": development_api_token_key_ring(tmp_path / "partial-key"),
+            "api_token_active_key_id": "development-v2",
+        }
+    )
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert user is not None
+        stored = store_user_credentials(
+            db,
+            old,
+            user=user,
+            provider="mss",
+            credentials={
+                "endpoint": "https://mss.example",
+                "token": "synthetic-test-token",
+            },
+        )
+        expected = CredentialEnvelope.decrypt(old, stored)
+        result = edit_saved_connection(
+            db,
+            updated,
+            user=user,
+            provider="mss",
+            revision=connection_edit_revision(stored),
+            changes={},
+            clear_fields=set(),
+        )
+        assert result.changed and not result.requires_test
+        assert result.secret.master_key_id == "development-v2"
+        assert CredentialEnvelope.decrypt(updated, result.secret) == expected
