@@ -1,5 +1,13 @@
 # Changelog
 
+## [011226.1] — 2026-12-01
+
+### Changed
+
+- Bumped the application version to `011226.1`.
+- Added partial connection editing with hidden saved values, validation recovery, and provider-specific guidance.
+- Expanded diagnostic, PostgreSQL, and desktop browser testing with critical-module coverage gates and locked `uv` CI.
+
 ## [011226.0] — 2026-12-01
 
 ### Changed

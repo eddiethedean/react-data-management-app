@@ -8,7 +8,8 @@ Published status requires separate tag/package and release-approval evidence.
 | Release note | Status | Scope |
 |---|---|---|
 | [Unreleased changes](../../CHANGELOG.md#unreleased) | Current working-tree additions | Credential-generation guards, timestamp/numeric/CSV integrity, recovery retention, queue wakeups, token expiry, and the four-provider desktop demo |
-| [Data Mover 011226.0](../../CHANGELOG.md#0112260--2026-12-01) | Current repository release | Version bump |
+| [Data Mover 011226.1](../../CHANGELOG.md#0112261--2026-12-01) | Current repository release | Partial connection editing and expanded test quality gates |
+| [Data Mover 011226.0](../../CHANGELOG.md#0112260--2026-12-01) | Historical repository release | Version bump |
 | [Data Mover 301126.0](../../CHANGELOG.md#3011260--2026-11-30) | Historical repository release | Version bump |
 | [Data Mover 171127.1](../../CHANGELOG.md#1711271--2026-11-17) | Historical repository release | Version bump |
 | [Data Mover 171126.0](../../CHANGELOG.md#1711260--2026-11-17) | Historical repository release | Version bump |
