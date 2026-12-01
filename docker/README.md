@@ -71,8 +71,10 @@ Ports (defaults):
 | Data Mover | http://127.0.0.1:8000 |
 | Location-rewrite proxy | http://127.0.0.1:8788 |
 
-Workbench login defaults: user `posit` / password `Xk9#mQ2$vL8!nR4p` (PAM-safe).
-Data Mover admin seed: `admin@example.gov` / `Tr0pic-Maple!River92`.
+Workbench login defaults to user `posit` with an individually generated private password.
+The compose helper creates private local passwords for the seeded Data Mover admin and Workbench
+test user on first use, then reuses them. Set `ADMIN_BOOTSTRAP_PASSWORD` or `PWB_TESTUSER_PASSWD`
+in the shell when you need known interactive credentials.
 
 ## What the tests cover
 
@@ -91,8 +93,9 @@ Data Mover admin seed: `admin@example.gov` / `Tr0pic-Maple!River92`.
 12. Disallowed invitation domain rejected; login through Location-rewrite proxy
 13. Session-mount redirects remain valid through the Location rewrite simulator
 
-Default password is ``Xk9#mQ2$vL8!nR4p`` (PAM rejects short / dictionary / username-containing
-passwords). Override with ``PWB_TESTUSER_PASSWD`` if needed.
+The compose helper creates a private test-user password on first use and reuses it for the local
+stack. Set ``PWB_TESTUSER_PASSWD`` in the shell when you need a known password for interactive
+login. The Docker test fixture reads the same private value for its browser checks.
 
 `make workbench-test` resets the Workbench **home** volume by default so the test user
 is recreated with that password (`ACCESS_REGISTRY_WORKBENCH_RESET=0` to keep it).

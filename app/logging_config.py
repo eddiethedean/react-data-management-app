@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from typing import Any
 
 from app.connectors.redaction import redact_mapping, redact_text
+from app.operational_errors import capture_operational_error
 
 request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
 reference_id_var: ContextVar[str] = ContextVar("reference_id", default="-")
@@ -64,6 +65,10 @@ _DIAGNOSTIC_FIELDS = frozenset(
         "retry_after_seconds",
         "limit_dimension",
         "reason_code",
+        "validation_error_count",
+        "validation_error_types",
+        "validation_missing_fields",
+        "smtp_status",
     }
 )
 _EVENT_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
@@ -144,6 +149,14 @@ _EVENT_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "provider",
         "operation",
         "duration_ms",
+    ),
+    "email.delivery.failed": (
+        "reference_id",
+        "operation",
+        "error_code",
+        "attempt",
+        "retryable",
+        "exception_type",
     ),
     "connection.test.failed": (
         "error_code",
@@ -252,7 +265,7 @@ _EVENT_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
 _EVENT_OUTCOMES: dict[str, frozenset[str]] = {
     "http.request.completed": frozenset({"success", "error"}),
     "http.request.failed": frozenset({"failed"}),
-    "pipeline.run.unexpected_failure": frozenset({"failed"}),
+    "pipeline.run.unexpected_failure": frozenset({"failed", "recoverable"}),
     "auth.login.rejected": frozenset({"rate_limited", "rejected"}),
     "auth.login.completed": frozenset({"success"}),
     "auth.federated.rejected": frozenset({"rejected"}),
@@ -264,6 +277,7 @@ _EVENT_OUTCOMES: dict[str, frozenset[str]] = {
     "security.rate_limited": frozenset({"rejected"}),
     "connection.test.completed": frozenset({"success", "incomplete", "superseded"}),
     "connection.test.failed": frozenset({"failed"}),
+    "email.delivery.failed": frozenset({"failed"}),
     "diagnostic.check.failed": frozenset({"failed"}),
     "connection.save.failed": frozenset({"failed"}),
     "connection.save_test.failed": frozenset({"failed"}),
@@ -351,7 +365,14 @@ def safe_exception_traceback(exc_info: tuple[type[BaseException], BaseException,
     """Render stack locations with the arbitrary exception message removed."""
 
     exception_type, _exception, tb = exc_info
-    return "".join(traceback.format_tb(tb)) + f"{exception_type.__name__}: [redacted]"
+    frames = traceback.extract_tb(tb)
+    # Source lines and absolute paths can contain credentials or deployment
+    # paths. Keep the most recent stack locations, without their source text.
+    locations = [
+        f"{os.path.basename(frame.filename)}:{frame.lineno} in {frame.name}"
+        for frame in frames[-20:]
+    ]
+    return "\n".join([*locations, f"{exception_type.__name__}: [redacted]"])
 
 
 def _redact_log_value(value: object) -> object:
@@ -366,6 +387,34 @@ def _redact_log_value(value: object) -> object:
     return value
 
 
+class OperationalErrorCaptureHandler(logging.Handler):
+    """Record application ERROR logs without copying arbitrary log messages."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not record.name.startswith("app.") or getattr(record, "event", None):
+            return
+        fields: dict[str, object] = {
+            "error_code": "unstructured_application_error",
+            "module": record.name,
+            "function": record.funcName,
+            "line": record.lineno,
+        }
+        for key, value in (
+            ("request_id", request_id_var.get()),
+            ("reference_id", reference_id_var.get()),
+            ("run_id", run_id_var.get()),
+        ):
+            value = str(getattr(record, key, "") or value)
+            if value not in {"", "-"} and _SAFE_CORRELATION.fullmatch(value):
+                fields[key] = value
+        if record.exc_info and record.exc_info[1] is not None:
+            fields["exception_type"] = type(record.exc_info[1]).__name__
+            fields["traceback"] = redact_text(_safe_traceback(record))
+        capture_operational_error(
+            "application.unstructured", "failed", fields, logger=record.name, level=record.levelno
+        )
+
+
 def configure_logging(*, level: int | str | None = None, log_format: str | None = None) -> None:
     """Configure root logging once with a compact or JSON diagnostic format."""
     root = logging.getLogger()
@@ -377,6 +426,7 @@ def configure_logging(*, level: int | str | None = None, log_format: str | None 
     handler.addFilter(RequestIdFilter())
     root.handlers.clear()
     root.addHandler(handler)
+    root.addHandler(OperationalErrorCaptureHandler(level=logging.ERROR))
     configured_level = os.environ.get("LOG_LEVEL", "INFO").upper() if level is None else level
     if isinstance(configured_level, str):
         configured_level = getattr(logging, configured_level, logging.INFO)
@@ -451,10 +501,11 @@ def log_event(
                 logging.ERROR
                 if outcome.casefold() in {"failed", "error", "rejected"}
                 else logging.WARNING
-                if outcome.casefold() in {"uncertain", "incomplete", "rate_limited"}
+                if outcome.casefold() in {"uncertain", "incomplete", "rate_limited", "recoverable"}
                 else logging.INFO
             )
     logger.log(level, "%s", event, extra=safe_fields)
+    capture_operational_error(event, outcome, safe_fields, logger=logger.name, level=level)
 
 
 def clear_request_id() -> None:

@@ -8,9 +8,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 def _requirements(path: Path) -> list[str]:
     return [
-        line.strip()
+        line.partition("#")[0].strip()
         for line in path.read_text().splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
+        if line.strip() and not line.lstrip().startswith("#") and line.partition("#")[0].strip()
     ]
 
 
@@ -25,7 +25,7 @@ def test_connect_requirements_match_project_runtime_dependencies() -> None:
 def test_project_version_uses_date_release_format() -> None:
     configuration = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text())
 
-    assert configuration["project"]["version"] == "301126.0"
+    assert configuration["project"]["version"] == "011226.0"
 
 
 def test_connect_requirements_exclude_development_tools() -> None:
@@ -56,7 +56,11 @@ def test_project_requirements_only_bound_hedron_to_its_tested_feature_line() -> 
     ]
 
 
-def test_workbench_compose_preserves_default_password_literal() -> None:
+def test_workbench_compose_requires_generated_passwords() -> None:
     compose = (PROJECT_ROOT / "docker/compose.workbench.yml").read_text()
 
-    assert "PWB_TESTUSER_PASSWD: ${PWB_TESTUSER_PASSWD:-Xk9#mQ2$$vL8!nR4p}" in compose
+    assert "PWB_TESTUSER_PASSWD: ${PWB_TESTUSER_PASSWD:?Run docker/workbench-compose.sh" in compose
+    assert (
+        "ADMIN_BOOTSTRAP_PASSWORD: ${ADMIN_BOOTSTRAP_PASSWORD:?Run docker/workbench-compose.sh"
+        in compose
+    )

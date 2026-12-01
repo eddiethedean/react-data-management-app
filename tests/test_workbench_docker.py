@@ -547,8 +547,16 @@ def test_app_pipeline_save_redirect_lands_without_a_slash_hop(app_session, workb
     )
     assert saved.status_code == 303
     resolved = urljoin(str(saved.request.url), saved.headers["location"])
-    assert urlsplit(resolved).path == "/pipeline"
-    landed = app_session.get(resolved, follow_redirects=False)
+    request_origin = urlsplit(str(saved.request.url))
+    resolved_origin = urlsplit(resolved)
+    assert (resolved_origin.scheme, resolved_origin.netloc) == (
+        request_origin.scheme,
+        request_origin.netloc,
+    )
+    assert resolved_origin.path == "/pipeline"
+    landed = app_session.get(  # skylos: ignore[SKY-D216] Resolved origin is asserted equal to the local test client origin.
+        resolved, follow_redirects=False
+    )
     assert landed.status_code == 200, landed.text[:300]
 
 

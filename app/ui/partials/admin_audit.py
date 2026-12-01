@@ -34,6 +34,7 @@ from hedron import (
 from hedron_core import HtmlAttrValue, NodeLike
 
 from app.models import AuditEvent
+from app.operational_errors import OPERATIONAL_ERROR_PREFIX
 from app.services.audit import ADMIN_USER_ROLES_CHANGED
 from app.ui.design_system import DataMoverPageHeader as PageHeader
 from app.ui.design_system import apply_data_recipe
@@ -66,6 +67,64 @@ def _audit_event_detail(event: AuditEvent) -> str:
 def _audit_event_disclosure(event: AuditEvent) -> NodeLike:
     detail = _audit_event_detail(event)
     content: NodeLike = html.code(detail)
+    if event.event_type.startswith(OPERATIONAL_ERROR_PREFIX):
+        facts = json.loads(detail)
+        reference = str(facts.get("reference_id") or event.request_id or event.id)
+        report = json.dumps(
+            {
+                "event": event.event_type,
+                "occurred_at_utc": event.occurred_at.isoformat() + "Z",
+                "outcome": event.outcome,
+                "event_id": event.id,
+                "source_ip": event.source_ip,
+                **facts,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        content = html.div(
+            Stack(
+                Text(f"Reference: {reference}", overflow="wrap"),
+                *(
+                    Text(f"{label}: {facts[key]}", overflow="wrap")
+                    for key, label in (
+                        ("error_code", "Error code"),
+                        ("provider", "Provider"),
+                        ("operation", "Operation"),
+                        ("route", "Route"),
+                        ("stage", "Stage"),
+                        ("status", "HTTP status"),
+                        ("http_request_status", "HTTP status"),
+                        ("exception_type", "Exception"),
+                    )
+                    if facts.get(key) not in (None, "")
+                ),
+                Button(
+                    "Copy error details",
+                    type="button",
+                    variant="secondary",
+                    size="sm",
+                    attrs={"data-audit-error-copy": "true"},
+                ),
+                Expander(
+                    "Full diagnostic report",
+                    html.textarea(
+                        report,
+                        readonly=True,
+                        rows=10,
+                        cols=36,
+                        aria={"label": "Detailed error report"},
+                        data={"audit-error-report": "true"},
+                    ),
+                    open=False,
+                    enhance="native",
+                ),
+                html.span("", role="status", data={"audit-error-copy-status": "true"}),
+                gap="sm",
+            ),
+            data={"audit-error-detail": "true"},
+        )
+        return Expander("View error details", content, open=False, enhance="native")
     if event.event_type == ADMIN_USER_ROLES_CHANGED:
         actor_email = event.actor.email_original if event.actor else "Account unavailable"
         target_email = event.target.email_original if event.target else "Account unavailable"
@@ -187,8 +246,8 @@ def audit_panel(
     return Stack(
         PageHeader(
             "Event log",
-            eyebrow="Security records",
-            description="Filter the recorded events or refresh the current result set.",
+            eyebrow="Security and operations",
+            description="Review security activity and detailed application failures.",
             level=2,
             density="compact",
             actions=refresh,
@@ -231,13 +290,13 @@ def _audit_filter_form(request: Request, event_type_filter: str, outcome_filter:
         FormGrid(
             FormField(
                 name="event_type",
-                label="Event type",
+                label="Event type or reference",
                 id="event-type-filter",
                 control=TextInput(
                     "event_type",
                     id="event-type-filter",
                     value=event_type_filter,
-                    placeholder="auth.login",
+                    placeholder="auth.login, error., or ref-…",
                     autocomplete="off",
                 ),
             ),
@@ -258,6 +317,20 @@ def _audit_filter_form(request: Request, event_type_filter: str, outcome_filter:
         ),
         ActionGroup(
             submit_button("Apply filters", variant="secondary", size="sm"),
+            LinkButton(
+                "Errors only",
+                href=page_href(request, "/admin/audit?event_type=error."),
+                appearance="outline",
+                size="sm",
+                attrs=hx_attrs(
+                    request,
+                    method="get",
+                    path="/admin/audit?event_type=error.",
+                    target="#audit-results-region",
+                    push_url=True,
+                    indicator=INDICATOR,
+                ),
+            ),
             (
                 LinkButton(
                     "Clear",
@@ -325,7 +398,10 @@ def audit_results_body(
                             "success"
                             if event.outcome == "success"
                             else "danger"
-                            if event.outcome == "failure"
+                            if event.outcome in {"failure", "failed", "error", "rejected"}
+                            else "warning"
+                            if event.outcome
+                            in {"blocked", "uncertain", "rate_limited", "recoverable"}
                             else "neutral"
                         ),
                     ),
@@ -352,7 +428,7 @@ def audit_results_body(
         results = StateView(
             f"No events ({total_events} total).",
             kind="empty",
-            description="Adjust the filters or wait for new security activity.",
+            description="Adjust the filters or wait for new application activity.",
         )
     base = _filter_base_path(
         request,

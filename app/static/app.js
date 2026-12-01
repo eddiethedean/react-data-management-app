@@ -492,6 +492,26 @@ document.addEventListener("click", async (event) => {
   }
 });
 
+document.addEventListener("click", async (event) => {
+  const button = event.target.closest?.('[data-audit-error-copy="true"]');
+  if (!button) return;
+  const container = button.closest('[data-audit-error-detail="true"]');
+  const report = container?.querySelector('[data-audit-error-report="true"]');
+  const announcement = container?.querySelector('[data-audit-error-copy-status="true"]');
+  if (!report || !announcement) return;
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("Clipboard access unavailable");
+    await navigator.clipboard.writeText(report.value);
+    announcement.textContent = "Error details copied.";
+  } catch {
+    const details = report.closest("details");
+    if (details) details.open = true;
+    report.focus();
+    report.select();
+    announcement.textContent = "Error details selected. Copy them manually.";
+  }
+});
+
 document.addEventListener("htmx:oobAfterSwap", () => {
   syncNewDestinationName();
   syncPipelineEditor();

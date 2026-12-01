@@ -76,12 +76,16 @@ make hedron-build
 Start the isolated fixture in one terminal (port 8876 must be free):
 
 ```sh
+export GUARDRAIL_BASE_URL=http://127.0.0.1:8876
+export DOCS_PASSWORD="$(.venv/bin/python -m app.local_secrets demo-password)"
 .venv/bin/python scripts/docs_guardrail_fixture.py
 ```
 
 In a second terminal, capture the panels:
 
 ```sh
+export GUARDRAIL_BASE_URL=http://127.0.0.1:8876
+export DOCS_PASSWORD="$(.venv/bin/python -m app.local_secrets demo-password)"
 node scripts/capture_guardrail_screenshots.cjs
 ```
 

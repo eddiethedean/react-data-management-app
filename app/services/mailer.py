@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import smtplib
 import threading
 from dataclasses import dataclass
@@ -13,12 +12,12 @@ from fastapi import BackgroundTasks
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.application.email import EmailTransport, OutboundEmail
+from app.application.email import EmailTransport, OutboundEmail, email_action_url
 from app.config import Settings
+from app.logging_config import log_event, safe_exception_traceback
 from app.models import EmailDeliveryState, EmailOutbox, new_id, utcnow
 
 log = logging.getLogger(__name__)
-_URL_PATTERN = re.compile(r"https?://[^\s<>]+")
 _BACKGROUND_DELIVERY_LOCK = threading.Lock()
 
 
@@ -181,9 +180,18 @@ def _deliver_claim(
         state.claim_token = None
         state.claimed_at = None
         db.commit()
-        log.warning(
-            "Email delivery failed",
-            extra={"message_id": message.id, "attempt": attempt, "dead_lettered": dead_lettered},
+        log_event(
+            log,
+            "email.delivery.failed",
+            outcome="failed",
+            reference_id=message.id,
+            operation="send_email",
+            error_code="email_delivery_failed",
+            attempt=attempt,
+            retryable=not dead_lettered,
+            exception_type=type(exc).__name__,
+            smtp_status=exc.smtp_code if isinstance(exc, smtplib.SMTPResponseException) else None,
+            traceback=safe_exception_traceback((type(exc), exc, exc.__traceback__)),
         )
         return False, dead_lettered
 
@@ -307,10 +315,9 @@ def _html_body(message: EmailOutbox, settings: Settings) -> str:
     brand = escape(settings.app_name)
     title = escape(message.subject)
     body = escape(message.body_text).replace("\n", "<br>\n")
-    match = _URL_PATTERN.search(message.body_text)
+    raw_url = email_action_url(message.body_text)
     action = ""
-    if match:
-        raw_url = match.group(0).rstrip(".,;)")
+    if raw_url:
         url = escape(raw_url, quote=True)
         action = (
             '<p style="margin:20px 0">'
@@ -318,7 +325,8 @@ def _html_body(message: EmailOutbox, settings: Settings) -> str:
             "background:#6579dd;color:#fff;text-decoration:none;border-radius:8px;"
             'font-weight:700">Continue to Data Mover</a></p>'
         )
-    return f"""<!doctype html>
+    return (  # skylos: ignore[SKY-D228] All untrusted fields are HTML-escaped; action URL is validated and escaped.
+        f"""<!doctype html>
 <html lang="en">
   <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title></head>
   <body style="margin:0;padding:0;background:#eef1f6;color:#172033;font-family:Arial,Helvetica,sans-serif">
@@ -336,3 +344,4 @@ def _html_body(message: EmailOutbox, settings: Settings) -> str:
     </table>
   </body>
 </html>"""
+    )

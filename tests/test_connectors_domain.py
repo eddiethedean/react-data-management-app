@@ -375,6 +375,13 @@ def test_real_mode_allows_sqlite_for_session_scoped_workbench(tmp_path) -> None:
             public_base_url="https://mover.example.gov",
             pipeline_spool_root=str(spool),
             pipeline_allowed_https_hosts="mss.example.gov",
+            jwt_secret="short",
+            session_pepper="workbench-session-pepper-must-be-long",
+            csrf_secret="workbench-csrf-secret-must-be-long-enuf",
+            api_token_encryption_keys={
+                "workbench-v1": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+            },
+            api_token_active_key_id="workbench-v1",
             cookie_secure=True,
         )
 

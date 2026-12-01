@@ -6,18 +6,21 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-const base = 'http://127.0.0.1:8876';
+const base = process.env.GUARDRAIL_BASE_URL;
+const password = process.env.DOCS_PASSWORD;
 const output = path.resolve(__dirname, '../docs/screenshots/stories');
 const captures = [];
 
 async function main() {
+  if (!base) throw new Error('Set GUARDRAIL_BASE_URL to the isolated fixture URL before capturing');
+  if (!password) throw new Error('Set DOCS_PASSWORD to the generated local demo password');
   const browser = await chromium.launch({ headless: true });
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1100 }, deviceScaleFactor: 1 });
     const page = await context.newPage();
     await page.goto(`${base}/login`);
     await page.locator('[name=email]').fill('docs@example.gov');
-    await page.locator('[name=password]').fill('Quartz-Beacon-62!Harbor');
+    await page.locator('[name=password]').fill(password);
     await page.getByRole('button', { name: 'Continue to workspace', exact: true }).click();
     await page.waitForURL(url => url.pathname !== '/login');
     await page.goto(`${base}/pipeline`);

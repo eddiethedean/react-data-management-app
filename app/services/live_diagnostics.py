@@ -11,13 +11,15 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
 from pydantic import BaseModel
-from sqlalchemy import ColumnElement, and_, or_, select, text, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -27,12 +29,13 @@ from app.application.catalogs import CatalogAccess
 from app.application.ports import RequestMetadata
 from app.config import Settings
 from app.connectors.base import ConnectionHealth, ConnectionTester, Credentials, ObjectSchema
+from app.connectors.databricks_budget import databricks_diagnostic_io
 from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.connectors.registry import connection_tester_for
 from app.database import current_session_factory
 from app.db_compat import execute_dml
 from app.domain.locators import DatabricksTableLocator, PostgresTableLocator
-from app.logging_config import log_event
+from app.logging_config import log_event, safe_exception_traceback
 from app.models import (
     LiveDiagnosticChild,
     LiveDiagnosticPreview,
@@ -72,6 +75,40 @@ HISTORY_LIMIT = 20
 RUN_LEASE_SECONDS = 300
 RUN_HEARTBEAT_SECONDS = RUN_LEASE_SECONDS / 3
 RUN_DEADLINE = timedelta(minutes=30)
+_DIAGNOSTIC_STOP_EVENT: ContextVar[threading.Event | None] = ContextVar(
+    "diagnostic_stop_event", default=None
+)
+_DATABRICKS_READY_STATES = frozenset({"RUNNING", "RESIZING"})
+_DATABRICKS_STOPPED_STATES = frozenset({"TERMINATED", "STOPPED"})
+_DATABRICKS_STARTING_STATES = frozenset({"PENDING", "STARTING", "RESTARTING"})
+_DATABRICKS_FAILED_STATES = frozenset({"INTERNAL_ERROR", "ERROR", "FAILED", "DELETED"})
+_DATABRICKS_STATE_VALUES = (
+    _DATABRICKS_READY_STATES
+    | _DATABRICKS_STOPPED_STATES
+    | _DATABRICKS_STARTING_STATES
+    | _DATABRICKS_FAILED_STATES
+    | {"TERMINATING", "STOPPING", "UNKNOWN"}
+)
+_DATABRICKS_START_OUTCOMES = frozenset(
+    {
+        "not_requested",
+        "start_submitted",
+        "already_starting",
+        "start_uncertain",
+        "already_running",
+        "waiting_for_existing_start",
+    }
+)
+_DATABRICKS_TERMINAL_OBSERVATION_ERRORS = frozenset(
+    {
+        TransferErrorCode.AUTHENTICATION_FAILED,
+        TransferErrorCode.CREDENTIALS_MISSING,
+        TransferErrorCode.CREDENTIALS_STALE,
+        TransferErrorCode.ENDPOINT_BLOCKED,
+        TransferErrorCode.PERMISSION_DENIED,
+        TransferErrorCode.UNSUPPORTED_TYPE,
+    }
+)
 ACTIVE_DIAGNOSTIC_STATUSES = ("queued", "running", "waiting_child")
 TERMINAL_DIAGNOSTIC_CHECK_STATUSES = frozenset(
     {"passed", "succeeded", "failed", "missing", "disabled", "blocked", "skipped"}
@@ -122,6 +159,9 @@ _REPORT_CODES = frozenset(
         "compute_start_timeout",
         "compute_start_uncertain",
         "compute_ready",
+        "compute_ready_after_start",
+        "compute_start_not_authorized",
+        "compute_sql_starting",
         "connection_available",
         "connection_check_failed",
         "connection_check_required",
@@ -359,10 +399,17 @@ def _test_diagnostic_connection(
     health: ConnectionHealth | None = None
     provider_error: Exception | None = None
     try:
-        health = _diagnostic_connection_tester_for(provider).test_connection(credentials)
+        with (
+            _diagnostic_databricks_io(run.deadline_at or utcnow() + RUN_DEADLINE)
+            if provider == "databricks"
+            else nullcontext()
+        ):
+            health = _diagnostic_connection_tester_for(provider).test_connection(credentials)
     except Exception as exc:
         provider_error = exc
 
+    if provider == "databricks":
+        _require_diagnostic_wait_authorized(db, run, user, expected_identity)
     if _active_administrator(db, user.id) is None:
         raise DiagnosticAdministratorUnavailable()
     if _credential_identity(db, user.id, provider) != expected_identity:
@@ -1958,7 +2005,11 @@ def process_pending_diagnostic_runs(runtime) -> bool:
             run_id = run.id if run is not None and run.status == "queued" else None
         if run_id is None:
             return False
-        return _execute_diagnostic_checks(run_id, runtime.execution_settings)
+        token = _DIAGNOSTIC_STOP_EVENT.set(runtime.stop_event)
+        try:
+            return _execute_diagnostic_checks(run_id, runtime.execution_settings)
+        finally:
+            _DIAGNOSTIC_STOP_EVENT.reset(token)
 
 
 def owned_diagnostic_run(db: Session, *, run_id: str, user_id: str) -> LiveDiagnosticRun:
@@ -2039,6 +2090,20 @@ def format_readiness_report(run: LiveDiagnosticRun) -> str:
             lines.append(
                 f"  Child run reference: {_safe_report_token(details['pipeline_run_id'])} "
                 f"(status: {child_status}; destination impact: {impact}; verification: {verification})"
+            )
+        if key == "databricks.compute" and isinstance(details, dict):
+            kind = details.get("compute_kind")
+            kind = kind if kind in {"classic_cluster", "warehouse"} else "unknown"
+            initial = _diagnostic_compute_state(details.get("initial_compute_state"))
+            observed = _diagnostic_compute_state(details.get("last_compute_state"))
+            outcome = details.get("startup_outcome")
+            outcome = (
+                outcome
+                if isinstance(outcome, str) and outcome in _DATABRICKS_START_OUTCOMES
+                else "unknown"
+            )
+            lines.append(
+                f"  Compute kind: {kind}; initial state: {initial}; last observed state: {observed}; startup: {outcome}"
             )
         if key == "deployment.schema":
             details = item.get("details")
@@ -2184,6 +2249,8 @@ def _execute_diagnostic_checks(run_id: str, settings: Settings) -> bool:
             _run_diagnostic_checks(run_id, settings, worker_token)
         except DiagnosticLeaseLost:
             return True
+        except DiagnosticWorkerStopping:
+            _requeue_diagnostic_worker(run_id, worker_token)
         except DiagnosticAdministratorUnavailable:
             _finish_diagnostic_worker(run_id, worker_token, "failed", "administrator_unavailable")
         except DiagnosticCancelled:
@@ -2195,6 +2262,28 @@ def _execute_diagnostic_checks(run_id: str, settings: Settings) -> bool:
         except Exception as exc:
             _record_unexpected_failure(run_id, worker_token, exc)
     return True
+
+
+class DiagnosticWorkerStopping(RuntimeError):
+    """The deployment is shutting down while a diagnostic is waiting for compute."""
+
+
+def _requeue_diagnostic_worker(run_id: str, worker_token: str) -> None:
+    """Release the current diagnostic lease without discarding startup evidence."""
+    with current_session_factory()() as db:
+        now = utcnow()
+        execute_dml(
+            db,
+            update(LiveDiagnosticRun)
+            .where(
+                LiveDiagnosticRun.id == run_id,
+                LiveDiagnosticRun.status == "running",
+                LiveDiagnosticRun.worker_token == worker_token,
+                LiveDiagnosticRun.lease_expires_at > now,
+            )
+            .values(status="queued", worker_token=None, lease_expires_at=None),
+        )
+        db.commit()
 
 
 def _finish_diagnostic_worker(run_id: str, worker_token: str, status: str, code: str) -> None:
@@ -2303,7 +2392,7 @@ def _claim_diagnostic_run(run_id: str) -> str | None:
             )
             .values(
                 status="running",
-                started_at=now,
+                started_at=func.coalesce(LiveDiagnosticRun.started_at, now),
                 worker_token=worker_token,
                 lease_expires_at=now + timedelta(seconds=RUN_LEASE_SECONDS),
             ),
@@ -2359,20 +2448,19 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                     UserSecret.provider == provider,
                 )
             )
+            connection_check = _diagnostic_check(run, f"{provider}.connection")
             if secret is None:
-                _record_check(
-                    db, run, f"{provider}.connection", "missing", "credentials_not_configured"
-                )
-                _record_check(
-                    db, run, f"{provider}.catalog", "blocked", "connection_check_required"
-                )
-                if provider == "databricks":
+                previously_tested = connection_check.get("status") == "passed"
+                if not previously_tested:
                     _record_check(
-                        db, run, "databricks.compute", "blocked", "connection_check_required"
+                        db, run, f"{provider}.connection", "missing", "credentials_not_configured"
                     )
+                code = "credentials_stale" if previously_tested else "connection_check_required"
+                _record_check(db, run, f"{provider}.catalog", "blocked", code)
+                if provider == "databricks":
+                    _record_check(db, run, "databricks.compute", "blocked", code)
                 continue
             tested_identity = (secret.id, secret.updated_at)
-            connection_check = _diagnostic_check(run, f"{provider}.connection")
             checked: ConnectionHealth | None = None
             if connection_check.get("status") == "pending":
                 try:
@@ -2385,11 +2473,7 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                                     status="connected",
                                     message="Previously completed diagnostic connection check.",
                                     latency_ms=0,
-                                    runtime_status=(
-                                        "RUNNING"
-                                        if details.get("compute_ready") == "true"
-                                        else "STOPPED"
-                                    ),
+                                    runtime_status=(_saved_diagnostic_compute_state(details)),
                                 )
                     else:
                         checked = _test_diagnostic_connection(
@@ -2425,7 +2509,14 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                     connection_status = (
                         "missing" if safe_code == "default_dataset_not_configured" else "failed"
                     )
-                    _record_check(db, run, f"{provider}.connection", connection_status, safe_code)
+                    _record_check(
+                        db,
+                        run,
+                        f"{provider}.connection",
+                        connection_status,
+                        safe_code,
+                        exception=exc,
+                    )
                     if provider == "databricks":
                         _record_check(
                             db, run, "databricks.compute", "blocked", "connection_check_failed"
@@ -2467,8 +2558,11 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                     }
                     if provider == "databricks":
                         details["compute_ready"] = (
-                            "true" if checked.runtime_status in {"RUNNING", "RESIZING"} else "false"
+                            "true"
+                            if checked.runtime_status in _DATABRICKS_READY_STATES
+                            else "false"
                         )
+                        details["compute_state"] = _diagnostic_compute_state(checked.runtime_status)
                     _record_check(
                         db,
                         run,
@@ -2486,15 +2580,15 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                     details.get("credential_ref") != tested_identity[0]
                     or details.get("credential_revision") != tested_identity[1].isoformat()
                 ):
+                    if provider == "databricks":
+                        _record_check(db, run, "databricks.compute", "blocked", "credentials_stale")
                     _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
                     continue
                 checked = ConnectionHealth(
                     status="connected",
                     message="Previously completed diagnostic connection check.",
                     latency_ms=0,
-                    runtime_status=(
-                        "RUNNING" if details.get("compute_ready") == "true" else "STOPPED"
-                    ),
+                    runtime_status=(_saved_diagnostic_compute_state(details)),
                 )
             else:
                 _record_check(db, run, f"{provider}.catalog", "blocked", "connection_check_failed")
@@ -2513,9 +2607,7 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                         status="connected",
                         message="Previously completed diagnostic connection check.",
                         latency_ms=0,
-                        runtime_status=(
-                            "RUNNING" if details.get("compute_ready") == "true" else "STOPPED"
-                        ),
+                        runtime_status=(_saved_diagnostic_compute_state(details)),
                     )
             if checked is None:
                 _record_check(db, run, f"{provider}.catalog", "blocked", "connection_check_failed")
@@ -2543,41 +2635,69 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
             if provider == "databricks":
                 compute_check = _diagnostic_check(run, "databricks.compute")
                 if compute_check.get("status") == "pending":
-                    if not _start_check(db, run, "databricks.compute"):
-                        compute_check = _diagnostic_check(run, "databricks.compute")
-                    else:
-                        if checked.runtime_status in {"RUNNING", "RESIZING"}:
+                    if _start_check(db, run, "databricks.compute"):
+                        if checked.runtime_status in _DATABRICKS_READY_STATES:
                             _record_check(db, run, "databricks.compute", "passed", "compute_ready")
                         else:
-                            _record_check(
-                                db, run, "databricks.compute", "running", "compute_starting"
-                            )
-                            startup_result = _request_diagnostic_compute_start(
-                                db,
-                                run=run,
-                                user=user,
-                                settings=settings,
-                                expected_identity=tested_identity,
-                            )
-                            if startup_result == "compute_ready":
-                                checked = ConnectionHealth(
-                                    status="connected",
-                                    message="Databricks compute became ready during diagnostics.",
-                                    latency_ms=0,
-                                    runtime_status="RUNNING",
+                            previous = compute_check.get("details")
+                            prior_details = previous if isinstance(previous, dict) else {}
+                            startup_errors: deque[Exception] = deque(maxlen=1)
+                            try:
+                                startup_result = _request_diagnostic_compute_start(
+                                    db,
+                                    run=run,
+                                    user=user,
+                                    settings=settings,
+                                    expected_identity=tested_identity,
+                                    observed_state=checked.runtime_status,
+                                    prior_details=prior_details,
+                                    on_error=startup_errors.append,
+                                    progress=lambda facts: _record_check(
+                                        db,
+                                        run,
+                                        "databricks.compute",
+                                        "running",
+                                        "compute_starting",
+                                        details=facts,
+                                    ),
                                 )
+                            except DiagnosticCredentialsStale:
+                                db.rollback()
+                                startup_result = "credentials_stale"
+                            if startup_result == "compute_ready":
                                 _record_check(
-                                    db, run, "databricks.compute", "passed", "compute_ready"
+                                    db,
+                                    run,
+                                    "databricks.compute",
+                                    "passed",
+                                    "compute_ready_after_start",
                                 )
                             else:
+                                status = (
+                                    "blocked"
+                                    if startup_result
+                                    in {
+                                        "compute_not_ready",
+                                        "compute_start_not_authorized",
+                                        "sql_operations_disabled",
+                                        "permission_denied",
+                                        "credentials_stale",
+                                    }
+                                    else "failed"
+                                )
                                 _record_check(
-                                    db, run, "databricks.compute", "blocked", startup_result
+                                    db,
+                                    run,
+                                    "databricks.compute",
+                                    status,
+                                    startup_result,
+                                    exception=startup_errors[-1] if startup_errors else None,
                                 )
                                 _record_check(
                                     db, run, f"{provider}.catalog", "blocked", startup_result
                                 )
                                 continue
-                        compute_check = _diagnostic_check(run, "databricks.compute")
+                    compute_check = _diagnostic_check(run, "databricks.compute")
                 if compute_check.get("status") != "passed":
                     _record_check(db, run, f"{provider}.catalog", "blocked", "compute_not_ready")
                     continue
@@ -2605,33 +2725,22 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
             try:
                 if not _start_check(db, run, f"{provider}.catalog"):
                     continue
-                catalog_user = _active_administrator(db, run.user_id)
-                if catalog_user is None:
-                    raise DiagnosticAdministratorUnavailable()
-                catalog = UserCatalog(
+                _probe_diagnostic_catalog(
                     db,
-                    settings,
-                    catalog_user,
-                    credential_resolver=_diagnostic_catalog_credential_resolver(
-                        db, settings, catalog_user, provider, run.id, tested_identity
-                    ),
-                    cache_enabled=False,
-                    allow_compute_start=False,
-                    require_administrator=True,
-                    expected_credential_identity=tested_identity,
+                    run=run,
+                    user=user,
+                    provider=provider,
+                    settings=settings,
+                    expected_identity=tested_identity,
                 )
-                namespaces = catalog.list_namespaces(provider)
-                if _active_administrator(db, run.user_id) is None:
-                    raise DiagnosticAdministratorUnavailable()
-                if _credential_identity(db, user.id, provider) != tested_identity:
-                    raise DiagnosticCredentialsStale()
-                if namespaces:
-                    catalog.list_objects(provider, namespaces[0].name, diagnostic_probe=True)
-                    if _active_administrator(db, run.user_id) is None:
-                        raise DiagnosticAdministratorUnavailable()
-                    if _credential_identity(db, user.id, provider) != tested_identity:
-                        raise DiagnosticCredentialsStale()
-                db.commit()
+            except (
+                DiagnosticCancelled,
+                DiagnosticDeadlineExpired,
+                DiagnosticLeaseLost,
+                DiagnosticWorkerStopping,
+            ):
+                db.rollback()
+                raise
             except DiagnosticAdministratorUnavailable:
                 db.rollback()
                 _record_check(
@@ -2655,11 +2764,19 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                     _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
                     continue
                 if exc.code == TransferErrorCode.COMPUTE_NOT_READY:
-                    _record_check(db, run, f"{provider}.catalog", "blocked", "compute_not_ready")
+                    _record_check(
+                        db,
+                        run,
+                        f"{provider}.catalog",
+                        "blocked",
+                        "compute_not_ready",
+                        exception=exc,
+                    )
                 else:
                     safe_code = _safe_error_code(exc)
-                    _record_check(db, run, f"{provider}.catalog", "failed", safe_code)
-                    _log_catalog_failure(run, provider, safe_code, type(exc).__name__)
+                    _record_check(
+                        db, run, f"{provider}.catalog", "failed", safe_code, exception=exc
+                    )
             except (SecretStorageError, ValueError) as exc:
                 db.rollback()
                 if _active_administrator(db, run.user_id) is None:
@@ -2672,9 +2789,8 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                     _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
                     continue
                 safe_code = _safe_error_code(exc)
-                _record_check(db, run, f"{provider}.catalog", "failed", safe_code)
-                _log_catalog_failure(run, provider, safe_code, type(exc).__name__)
-            except Exception:
+                _record_check(db, run, f"{provider}.catalog", "failed", safe_code, exception=exc)
+            except Exception as exc:
                 db.rollback()
                 if _active_administrator(db, run.user_id) is None:
                     _record_check(
@@ -2685,8 +2801,9 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                 if _credential_identity(db, run.user_id, provider) != tested_identity:
                     _record_check(db, run, f"{provider}.catalog", "blocked", "credentials_stale")
                     continue
-                _record_check(db, run, f"{provider}.catalog", "failed", "provider_unavailable")
-                _log_catalog_failure(run, provider, "provider_unavailable", "Exception")
+                _record_check(
+                    db, run, f"{provider}.catalog", "failed", "provider_unavailable", exception=exc
+                )
             else:
                 if _active_administrator(db, run.user_id) is None:
                     _record_check(
@@ -2931,6 +3048,7 @@ def _record_check(
     code: str,
     *,
     details: dict[str, str] | None = None,
+    exception: Exception | None = None,
 ) -> None:
     _renew_diagnostic_lease(db, run)
     checks = json.loads(run.checks_json)
@@ -2939,13 +3057,46 @@ def _record_check(
         if item["key"] == key:
             if item.get("status") in TERMINAL_DIAGNOSTIC_CHECK_STATUSES:
                 break
-            item.update(status=status, code=code, completed_at=datetime.now(UTC).isoformat())
+            item.update(status=status, code=code)
+            if status in TERMINAL_DIAGNOSTIC_CHECK_STATUSES:
+                item["completed_at"] = datetime.now(UTC).isoformat()
+            else:
+                item.pop("completed_at", None)
             if details:
                 item["details"] = details
             changed = True
             break
     if changed:
         _write_checks_under_lease(db, run, checks)
+        if status == "failed" or (status == "blocked" and exception is not None):
+            provider, _, stage = key.partition(".")
+            log_event(
+                log,
+                "diagnostic.check.failed",
+                outcome="failed",
+                reference_id=run.id,
+                run_id=run.id,
+                user_id=run.user_id,
+                provider=provider,
+                operation=f"{stage}_check",
+                stage=stage,
+                error_code=code,
+                exception_type=type(exception).__name__
+                if exception is not None
+                else "not_applicable",
+                traceback=(
+                    safe_exception_traceback((type(exception), exception, exception.__traceback__))
+                    if exception is not None
+                    else ""
+                ),
+                http_status=exception.http_status
+                if isinstance(exception, ConnectorError)
+                else None,
+                sqlstate=exception.sqlstate if isinstance(exception, ConnectorError) else None,
+                provider_correlation_id=exception.provider_correlation_id
+                if isinstance(exception, ConnectorError)
+                else None,
+            )
 
 
 def _start_check(db: Session, run: LiveDiagnosticRun, key: str) -> bool:
@@ -3084,7 +3235,7 @@ def _record_unexpected_failure(run_id: str, worker_token: str, error: Exception)
                     user_id=user_id,
                     operation="live_diagnostics",
                     exception_type=type(error).__name__,
-                    traceback="Diagnostic worker failed with a child dispatch awaiting reconciliation.",
+                    traceback=safe_exception_traceback((type(error), error, error.__traceback__)),
                 )
                 return
             checks = json.loads(run.checks_json)
@@ -3135,7 +3286,7 @@ def _record_unexpected_failure(run_id: str, worker_token: str, error: Exception)
             user_id=user_id,
             operation="live_diagnostics",
             exception_type=type(error).__name__,
-            traceback="Diagnostic worker failed while executing saved checks.",
+            traceback=safe_exception_traceback((type(error), error, error.__traceback__)),
         )
     except Exception:
         log.error("Unable to finalize diagnostic run %s after worker failure", run_id)
@@ -3215,6 +3366,81 @@ def _diagnostic_catalog_credential_resolver(
     return resolve
 
 
+def _diagnostic_compute_state(value: object) -> str:
+    state = value.upper() if isinstance(value, str) else "UNKNOWN"
+    return state if state in _DATABRICKS_STATE_VALUES else "UNKNOWN"
+
+
+def _saved_diagnostic_compute_state(details: Mapping[str, object]) -> str:
+    if "compute_state" in details:
+        return _diagnostic_compute_state(details["compute_state"])
+    return "RUNNING" if details.get("compute_ready") == "true" else "STOPPED"
+
+
+def _startup_deadline(
+    details: Mapping[str, object], settings: Settings, run: LiveDiagnosticRun
+) -> datetime:
+    previous = details.get("startup_deadline_at")
+    if isinstance(previous, str):
+        try:
+            saved = datetime.fromisoformat(previous)
+            if saved.tzinfo is not None:
+                saved = saved.astimezone(UTC).replace(tzinfo=None)
+        except ValueError:
+            saved = utcnow() + timedelta(
+                seconds=settings.pipeline_databricks_startup_timeout_seconds
+            )
+    else:
+        saved = utcnow() + timedelta(seconds=settings.pipeline_databricks_startup_timeout_seconds)
+    return min(saved, run.deadline_at) if run.deadline_at is not None else saved
+
+
+def _diagnostic_databricks_io(deadline: datetime):
+    stopped = _DIAGNOSTIC_STOP_EVENT.get()
+    return databricks_diagnostic_io(
+        deadline, clock=utcnow, stopping=stopped.is_set if stopped is not None else lambda: False
+    )
+
+
+def _diagnostic_sql_timeout() -> ConnectorError:
+    return ConnectorError(
+        TransferErrorCode.CONNECTION_TIMEOUT,
+        "Databricks SQL did not become available before the diagnostic deadline.",
+        retryable=False,
+    )
+
+
+def _diagnostic_wait(seconds: float) -> None:
+    stopped = _DIAGNOSTIC_STOP_EVENT.get()
+    if stopped is None:
+        time.sleep(seconds)
+    elif stopped.wait(seconds):
+        raise DiagnosticWorkerStopping()
+
+
+def _require_diagnostic_wait_authorized(
+    db: Session, run: LiveDiagnosticRun, user: User, expected_identity: tuple[str, datetime]
+) -> None:
+    stopped = _DIAGNOSTIC_STOP_EVENT.get()
+    if stopped is not None and stopped.is_set():
+        raise DiagnosticWorkerStopping()
+    _renew_diagnostic_lease(db, run)
+    current = db.get(LiveDiagnosticRun, run.id)
+    if current is None:
+        raise DiagnosticLeaseLost()
+    if current.cancel_requested_at is not None:
+        raise DiagnosticCancelled()
+    if current.deadline_at is not None and current.deadline_at <= utcnow():
+        raise DiagnosticDeadlineExpired()
+    if _active_administrator(db, user.id) is None:
+        raise DiagnosticAdministratorUnavailable()
+    if _credential_identity(db, user.id, "databricks") != expected_identity:
+        raise DiagnosticCredentialsStale()
+    # Do not hold a SQLite read transaction or a pooled database connection
+    # during the provider call or while waiting for the next observation.
+    db.commit()
+
+
 def _request_diagnostic_compute_start(
     db: Session,
     *,
@@ -3222,10 +3448,14 @@ def _request_diagnostic_compute_start(
     user: User,
     settings: Settings,
     expected_identity: tuple[str, datetime],
+    observed_state: str = "STOPPED",
+    prior_details: Mapping[str, object] | None = None,
+    progress: Callable[[dict[str, str]], None] | None = None,
+    on_error: Callable[[Exception], None] | None = None,
 ) -> str:
-    """Start stopped Databricks compute under the saved consent and deployment contract."""
+    """Submit an authorized start once, then observe it until ready or terminal."""
     if not settings.pipeline_databricks_startup_contract_verified:
-        return "compute_not_ready"
+        return "sql_operations_disabled"
     if _active_administrator(db, user.id) is None:
         raise DiagnosticAdministratorUnavailable()
     try:
@@ -3241,66 +3471,221 @@ def _request_diagnostic_compute_start(
         raise DiagnosticCredentialsStale() from exc
     if (secret_id, revision) != expected_identity:
         raise DiagnosticCredentialsStale()
-    if credentials.get("startup_policy") != "allow_start":
-        return "compute_not_ready"
-    from app.services.databricks_compute import request_compute_start
 
-    try:
-        result = request_compute_start(
-            db,
-            settings=settings,
-            user=user,
-            credentials=credentials,
-            connector_resolver=connection_tester_for,
-            observed_state="STOPPED",
-            require_opt_in=True,
-            before_start=lambda: _require_diagnostic_compute_start_authorized(
-                db,
-                run_id=run.id,
-                worker_token=run.worker_token or "",
-                user_id=user.id,
-                expected_identity=expected_identity,
-            ),
-        )
-    except (ConnectorError, ValueError, LookupError) as exc:
-        return _safe_error_code(exc)
-    outcome = result.get("outcome")
-    if outcome == "already_running":
+    prior = prior_details or {}
+    state = _diagnostic_compute_state(observed_state)
+    initial_state = _diagnostic_compute_state(prior.get("initial_compute_state", state))
+    kind = credentials.get("compute_kind", "")
+    kind = kind if kind in {"classic_cluster", "warehouse"} else "unknown"
+    outcome = prior.get("startup_outcome", "not_requested")
+    outcome = (
+        outcome
+        if isinstance(outcome, str) and outcome in _DATABRICKS_START_OUTCOMES
+        else "not_requested"
+    )
+    if state in _DATABRICKS_READY_STATES:
         return "compute_ready"
+    if state in _DATABRICKS_FAILED_STATES:
+        return "compute_start_failed"
+    if state in _DATABRICKS_STOPPED_STATES and credentials.get("startup_policy") != "allow_start":
+        return "compute_start_not_authorized"
+    if state not in _DATABRICKS_STOPPED_STATES | _DATABRICKS_STARTING_STATES:
+        return "compute_not_ready"
+    deadline_at = _startup_deadline(prior, settings, run)
+    deadline = time.monotonic() + max(0.0, (deadline_at - utcnow()).total_seconds())
+    if deadline_at <= utcnow():
+        return "compute_start_timeout"
+
+    last_progress: dict[str, str] = {}
+
+    def publish(current_state: str, error_code: str = "") -> None:
+        nonlocal last_progress
+        facts = {
+            "compute_kind": kind,
+            "initial_compute_state": initial_state,
+            "last_compute_state": current_state,
+            "startup_outcome": outcome,
+            "startup_deadline_at": deadline_at.isoformat(),
+        }
+        if error_code:
+            facts["last_poll_error_code"] = error_code
+        if progress is not None and facts != last_progress:
+            progress(facts)
+        last_progress = facts
+
+    _require_diagnostic_wait_authorized(db, run, user, expected_identity)
+    publish(state)
+    # If recovery follows a confirmed or ambiguous submission, observe it
+    # without issuing another provider start. The compute attempt service also
+    # fences a concurrent/crash-window submission for the same compute identity.
+    if outcome == "not_requested":
+        if state in _DATABRICKS_STARTING_STATES:
+            # This is a read-only observation of a start already in progress,
+            # whether initiated by the app or by an external administrator.
+            outcome = "waiting_for_existing_start"
+        else:
+            from app.services.databricks_compute import request_compute_start
+
+            try:
+                with _diagnostic_databricks_io(deadline_at):
+                    result = request_compute_start(
+                        db,
+                        settings=settings,
+                        user=user,
+                        credentials=credentials,
+                        connector_resolver=connection_tester_for,
+                        observed_state=state,
+                        require_opt_in=True,
+                        on_uncertain=on_error,
+                        before_start=lambda: _require_diagnostic_compute_start_authorized(
+                            db,
+                            run_id=run.id,
+                            worker_token=run.worker_token or "",
+                            user_id=user.id,
+                            expected_identity=expected_identity,
+                        ),
+                    )
+            except ConnectorError as exc:
+                _require_diagnostic_wait_authorized(db, run, user, expected_identity)
+                if on_error is not None:
+                    on_error(exc)
+                if exc.code in _DATABRICKS_TERMINAL_OBSERVATION_ERRORS:
+                    return _safe_error_code(exc)
+                # A transient or ambiguous start response must be observed,
+                # not treated as proof that the cluster will never start.
+                if not exc.retryable and exc.code != TransferErrorCode.COMPUTE_NOT_READY:
+                    return _safe_error_code(exc)
+                outcome = "start_uncertain"
+            except (ValueError, LookupError) as exc:
+                if on_error is not None:
+                    on_error(exc)
+                return _safe_error_code(exc)
+            else:
+                returned = result.get("outcome", "start_uncertain")
+                outcome = returned if returned in _DATABRICKS_START_OUTCOMES else "start_uncertain"
+        _require_diagnostic_wait_authorized(db, run, user, expected_identity)
+        publish(state)
 
     connector = _diagnostic_connection_tester_for("databricks")
     status_reader = getattr(connector, "compute_status", None)
     if not callable(status_reader):
         return "internal_error"
-    deadline = time.monotonic() + settings.pipeline_databricks_startup_timeout_seconds
     poll_seconds = max(1, settings.pipeline_databricks_startup_poll_seconds)
-    while time.monotonic() < deadline:
-        _renew_diagnostic_lease(db, run)
-        current = db.get(LiveDiagnosticRun, run.id)
-        if current is None:
-            raise DiagnosticLeaseLost()
-        if current.cancel_requested_at is not None:
-            raise DiagnosticCancelled()
-        if current.deadline_at is not None and current.deadline_at <= utcnow():
-            raise DiagnosticDeadlineExpired()
-        if _active_administrator(db, user.id) is None:
-            raise DiagnosticAdministratorUnavailable()
-        if _credential_identity(db, user.id, "databricks") != expected_identity:
-            raise DiagnosticCredentialsStale()
+    while time.monotonic() < deadline and utcnow() < deadline_at:
+        _require_diagnostic_wait_authorized(db, run, user, expected_identity)
         try:
-            status = status_reader(credentials)
+            with _diagnostic_databricks_io(deadline_at):
+                status = status_reader(credentials)
         except ConnectorError as exc:
-            if outcome == "start_uncertain":
-                return "compute_start_uncertain"
-            return _safe_error_code(exc)
-        state = status.get("state") if isinstance(status, Mapping) else None
-        state = state.upper() if isinstance(state, str) else "UNKNOWN"
-        if state in {"RUNNING", "RESIZING"}:
-            return "compute_ready"
-        if state in {"INTERNAL_ERROR", "ERROR", "FAILED", "DELETED"}:
-            return "compute_start_failed"
-        time.sleep(min(poll_seconds, max(0, deadline - time.monotonic())))
+            _require_diagnostic_wait_authorized(db, run, user, expected_identity)
+            if on_error is not None:
+                on_error(exc)
+            if exc.code in _DATABRICKS_TERMINAL_OBSERVATION_ERRORS:
+                return _safe_error_code(exc)
+            publish(state, _safe_error_code(exc))
+            if utcnow() >= deadline_at:
+                break
+        else:
+            _require_diagnostic_wait_authorized(db, run, user, expected_identity)
+            state = _diagnostic_compute_state(
+                status.get("state") if isinstance(status, Mapping) else None
+            )
+            publish(state)
+            if utcnow() >= deadline_at:
+                break
+            if state in _DATABRICKS_READY_STATES:
+                return "compute_ready"
+            if state in _DATABRICKS_FAILED_STATES:
+                return "compute_start_failed"
+        _diagnostic_wait(min(poll_seconds, max(0, deadline - time.monotonic())))
     return "compute_start_uncertain" if outcome == "start_uncertain" else "compute_start_timeout"
+
+
+def _probe_diagnostic_catalog(
+    db: Session,
+    *,
+    run: LiveDiagnosticRun,
+    user: User,
+    provider: str,
+    settings: Settings,
+    expected_identity: tuple[str, datetime],
+) -> None:
+    """Read catalog data; retry a warming Databricks SQL endpoint after startup."""
+    compute = _diagnostic_check(run, "databricks.compute")
+    details = compute.get("details")
+    waiting_for_sql = provider == "databricks"
+    started_compute = waiting_for_sql and compute.get("code") == "compute_ready_after_start"
+    deadline = (
+        _startup_deadline(details if isinstance(details, dict) else {}, settings, run)
+        if waiting_for_sql
+        else None
+    )
+    last_error: ConnectorError | None = None
+    while True:
+        if waiting_for_sql:
+            _require_diagnostic_wait_authorized(db, run, user, expected_identity)
+        if deadline is not None and utcnow() >= deadline:
+            raise last_error or _diagnostic_sql_timeout()
+        catalog_user = _active_administrator(db, run.user_id)
+        if catalog_user is None:
+            raise DiagnosticAdministratorUnavailable()
+        catalog = UserCatalog(
+            db,
+            settings,
+            catalog_user,
+            credential_resolver=_diagnostic_catalog_credential_resolver(
+                db, settings, catalog_user, provider, run.id, expected_identity
+            ),
+            cache_enabled=False,
+            allow_compute_start=False,
+            require_administrator=True,
+            expected_credential_identity=expected_identity,
+        )
+        try:
+            with _diagnostic_databricks_io(deadline) if deadline is not None else nullcontext():
+                namespaces = catalog.list_namespaces(provider)
+            if deadline is not None:
+                _require_diagnostic_wait_authorized(db, run, user, expected_identity)
+                if utcnow() >= deadline:
+                    raise _diagnostic_sql_timeout()
+            if _active_administrator(db, run.user_id) is None:
+                raise DiagnosticAdministratorUnavailable()
+            if _credential_identity(db, user.id, provider) != expected_identity:
+                raise DiagnosticCredentialsStale()
+            if namespaces:
+                with _diagnostic_databricks_io(deadline) if deadline is not None else nullcontext():
+                    catalog.list_objects(provider, namespaces[0].name, diagnostic_probe=True)
+                if deadline is not None:
+                    _require_diagnostic_wait_authorized(db, run, user, expected_identity)
+                    if utcnow() >= deadline:
+                        raise _diagnostic_sql_timeout()
+                if _active_administrator(db, run.user_id) is None:
+                    raise DiagnosticAdministratorUnavailable()
+                if _credential_identity(db, user.id, provider) != expected_identity:
+                    raise DiagnosticCredentialsStale()
+            db.commit()
+            return
+        except ConnectorError as exc:
+            db.rollback()
+            last_error = exc
+            if deadline is not None:
+                _require_diagnostic_wait_authorized(db, run, user, expected_identity)
+            if (
+                deadline is None
+                or utcnow() >= deadline
+                or not (
+                    exc.retryable
+                    or (started_compute and exc.code == TransferErrorCode.COMPUTE_NOT_READY)
+                )
+            ):
+                raise
+            _record_check(db, run, "databricks.catalog", "running", "compute_sql_starting")
+            _diagnostic_wait(
+                min(
+                    settings.pipeline_databricks_startup_poll_seconds,
+                    max(0.0, (deadline - utcnow()).total_seconds()),
+                )
+            )
 
 
 def _require_diagnostic_compute_start_authorized(
@@ -3357,24 +3742,6 @@ def _block_pending_checks(db: Session, run: LiveDiagnosticRun, code: str) -> Non
             changed = True
     if changed:
         _write_checks_under_lease(db, run, checks)
-
-
-def _log_catalog_failure(
-    run: LiveDiagnosticRun, provider: str, error_code: str, exception_type: str
-) -> None:
-    log_event(
-        log,
-        "diagnostic.check.failed",
-        outcome="failed",
-        reference_id=run.id,
-        run_id=run.id,
-        user_id=run.user_id,
-        provider=provider,
-        operation="catalog_check",
-        stage="catalog",
-        error_code=error_code,
-        exception_type=exception_type,
-    )
 
 
 def _finish_run(db: Session, run: LiveDiagnosticRun, status: str) -> None:

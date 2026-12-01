@@ -4,6 +4,8 @@ import base64
 import json
 import os
 import re
+import secrets
+import stat
 from dataclasses import dataclass
 from functools import lru_cache
 from ipaddress import ip_address
@@ -18,7 +20,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
+from app.local_secrets import development_api_token_key_ring
+
 BASE_DIR = Path(__file__).resolve().parent.parent
+PASSWORD_BLOCKLIST_MAX_BYTES = 10 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -136,11 +141,13 @@ class Settings(BaseSettings):
     public_base_url: str = CONFIG_DEFAULTS.public_base_url
     database_url: str = CONFIG_DEFAULTS.database_url
 
-    jwt_secret: str = "development-only-jwt-secret-change-me"
-    session_pepper: str = "development-only-session-pepper-change-me"
-    csrf_secret: str = "development-only-csrf-secret-change-me"
+    jwt_secret: str = ""
+    session_pepper: str = ""
+    csrf_secret: str = ""
     api_token_encryption_keys: dict[str, str] = Field(
-        default_factory=lambda: {"development-v1": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+        default_factory=lambda: {
+            "development-v1": base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+        }
     )
     api_token_active_key_id: str = "development-v1"
     api_token_max_wraps_per_key: int = Field(
@@ -403,6 +410,30 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> Settings:
+        # Give non-production runs an ephemeral, process-local secret when an
+        # operator has not provided one. Production must configure stable values
+        # explicitly so separate workers agree on token validation.
+        if not self.is_production:
+            for name in ("jwt_secret", "session_pepper", "csrf_secret"):
+                if not getattr(self, name):
+                    setattr(self, name, secrets.token_urlsafe(48))
+
+        # Resolve the local ring before validating its active identifier. A
+        # legacy v1 identifier alone is not an explicitly configured key.
+        if (
+            self.app_env == "development"
+            and self.is_demo_mode
+            and "api_token_encryption_keys" not in self.model_fields_set
+        ):
+            if self.api_token_active_key_id not in {"development-v1", "development-v2"}:
+                raise ValueError(
+                    "A custom API_TOKEN_ACTIVE_KEY_ID requires API_TOKEN_ENCRYPTION_KEYS"
+                )
+            self.api_token_encryption_keys = development_api_token_key_ring(
+                BASE_DIR / ".dev-api-token-key"
+            )
+            self.api_token_active_key_id = "development-v2"
+
         if "pipeline_enable_databricks_writer" not in self.model_fields_set and not all(
             (
                 self.pipeline_enable_databricks,
@@ -636,9 +667,19 @@ class Settings(BaseSettings):
                 raise ValueError("EMAIL_REDACT_SENT_BODIES must be true in production")
             if self.password_blocklist_path:
                 blocklist_path = Path(self.password_blocklist_path)
-                if not blocklist_path.is_file() or not os.access(blocklist_path, os.R_OK):
+                try:
+                    blocklist_stat = blocklist_path.lstat()
+                except OSError:
+                    blocklist_stat = None
+                if (
+                    blocklist_stat is None
+                    or not stat.S_ISREG(blocklist_stat.st_mode)
+                    or blocklist_stat.st_size > PASSWORD_BLOCKLIST_MAX_BYTES
+                    or blocklist_stat.st_mode & 0o022
+                    or not os.access(blocklist_path, os.R_OK)
+                ):
                     # The local common-password and email-context checks remain active when an
-                    # optional deployment-supplied blocklist is unavailable in the content bundle.
+                    # optional deployment-supplied blocklist is unsafe or unavailable.
                     self.password_blocklist_path = ""
             if self.data_mover_mode != "real":
                 raise ValueError("DATA_MOVER_MODE must be real in production")

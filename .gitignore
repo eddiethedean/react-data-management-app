@@ -7,6 +7,11 @@ __pycache__/
 .coverage
 htmlcov/
 .env
+.dev-api-token-key
+.dev-api-token-key-v2
+.dev-workbench-password
+.dev-workbench-admin-password
+.dev-demo-admin-password
 transfer_code/cred.py
 docs/archive/transfer_code/cred.py
 *.db

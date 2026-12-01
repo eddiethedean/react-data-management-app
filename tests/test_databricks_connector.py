@@ -1061,7 +1061,7 @@ def test_writer_rejects_missing_coordinator_conflicting_target_and_schema_drift(
 
 
 def test_publication_timeout_records_uncertain_result_and_history_reconciliation(
-    monkeypatch,
+    monkeypatch, caplog
 ) -> None:
     harness = _SQLHarness(fail_on="create table `main`")
     connector, credentials = _sql_connector(harness, monkeypatch, serverless=True)
@@ -1090,8 +1090,7 @@ def test_publication_timeout_records_uncertain_result_and_history_reconciliation
         )
         == "unknown"
     )
-
-    marker_id = "88888888-8888-4888-8888-888888888888"
+    marker_id = "77777777-7777-4777-8777-777777777777"
     target_marker = _publication_target_marker(locator)
     history_page = SimpleNamespace(
         res=[
@@ -1139,6 +1138,38 @@ def test_publication_timeout_records_uncertain_result_and_history_reconciliation
     )
     assert any(
         statement.startswith("DESCRIBE HISTORY") for statement, _ in classic_history.statements
+    )
+
+
+def test_publication_uncertainty_recording_failure_is_logged_without_masking_original(
+    monkeypatch, caplog
+) -> None:
+    harness = _SQLHarness(fail_on="create table `main`")
+    connector, credentials = _sql_connector(harness, monkeypatch, serverless=True)
+
+    def fail_uncertainty_event(event: str, **_details) -> None:
+        if event == "publish_uncertain":
+            raise RuntimeError("event storage unavailable")
+
+    credentials["_publication_event"] = fail_uncertainty_event
+    locator = _table_locator()
+    schema = ObjectSchema(locator=locator, columns=(ColumnSchema("id", "Int64"),))
+    session = connector.prepare_destination(
+        credentials,
+        locator,
+        schema,
+        DatabricksCreatePolicy(),
+        run_id="88888888-8888-4888-8888-888888888888",
+    )
+
+    with pytest.raises(ConnectorError) as uncertain:
+        connector.finalize(session)
+
+    assert uncertain.value.code is TransferErrorCode.PUBLISH_UNCERTAIN
+    assert "event storage unavailable" not in str(uncertain.value)
+    assert (
+        "Databricks publication uncertainty event could not be recorded (ConnectorError)"
+        in caplog.text
     )
 
 
@@ -1245,7 +1276,7 @@ def test_publication_reconciliation_requires_success_and_exact_target(monkeypatc
     assert [call["page_token"] for call in workspace.query_history_calls] == [None, "next-page"]
 
 
-def test_staging_create_and_cleanup_failures_are_recorded_for_recovery(monkeypatch) -> None:
+def test_staging_create_and_cleanup_failures_are_recorded_for_recovery(monkeypatch, caplog) -> None:
     locator = _table_locator()
     schema = ObjectSchema(locator=locator, columns=(ColumnSchema("id", "Int64"),))
     failed_create_harness = _SQLHarness(fail_on="create table `private`")
@@ -1281,6 +1312,7 @@ def test_staging_create_and_cleanup_failures_are_recorded_for_recovery(monkeypat
     result = connector.finalize(session)
     assert result.details["staging_cleanup_pending"] == "true"
     assert events[-1] == "cleanup_pending"
+    assert "Databricks staging-table cleanup failed" in caplog.text
     cleanup_harness.fail_on = ""
     connector.cleanup_staging(credentials, run_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
     assert any("DROP TABLE IF EXISTS" in statement for statement, _ in cleanup_harness.statements)
@@ -1529,3 +1561,95 @@ def test_create_target_appearing_after_staging_is_not_overwritten(monkeypatch) -
     assert appeared.value.code is TransferErrorCode.DESTINATION_CONFLICT
     assert "publish_submitted" not in events
     assert connector.abort(session) is AbortResult.ROLLED_BACK
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "retryable"),
+    [
+        (503, TransferErrorCode.PROVIDER_UNAVAILABLE, True),
+        (429, TransferErrorCode.RATE_LIMITED, True),
+        (401, TransferErrorCode.AUTHENTICATION_FAILED, False),
+        (403, TransferErrorCode.PERMISSION_DENIED, False),
+    ],
+)
+def test_sql_driver_request_error_classifies_http_context(status, code, retryable) -> None:
+    from databricks.sql.exc import RequestError
+
+    from app.connectors.databricks import _provider_error
+
+    error = _provider_error(
+        RequestError("synthetic provider detail", context={"http-code": status}),
+        "SQL connection",
+    )
+    assert error.code == code
+    assert error.retryable is retryable
+    assert error.http_status == status
+    assert "synthetic provider detail" not in str(error)
+
+
+def test_sql_driver_retry_exhaustion_without_http_status_is_retryable() -> None:
+    from databricks.sql.exc import MaxRetryDurationError, RequestError
+
+    from app.connectors.databricks import _provider_error
+
+    direct = MaxRetryDurationError("synthetic retry exhaustion")
+    wrapped = RequestError("synthetic wrapped retry exhaustion")
+    wrapped.__cause__ = direct
+    for exception in (direct, wrapped):
+        mapped = _provider_error(exception, "SQL connection")
+        assert mapped.code == TransferErrorCode.CONNECTION_TIMEOUT
+        assert mapped.retryable
+        assert "synthetic" not in str(mapped)
+    assert not _provider_error(RequestError("unknown"), "SQL connection").retryable
+
+
+def test_diagnostic_databricks_uses_bounded_clients_and_cancels_pending_query() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.connectors.databricks_budget import databricks_diagnostic_io
+
+    now = [datetime.now(UTC)]
+    sdk_options = []
+    sql_options = []
+    cancelled = []
+    workspace = _ManagementWorkspace(state="RUNNING")
+
+    class Cursor:
+        def execute_async(self, _query, _parameters):
+            pass
+
+        def is_query_pending(self):
+            now[0] += timedelta(seconds=2)
+            return True
+
+        def cancel(self):
+            cancelled.append(True)
+
+        def close(self):
+            pass
+
+    cursor = Cursor()
+    connection = SimpleNamespace(cursor=lambda: cursor, close=lambda: None)
+    connector = DatabricksConnector(
+        _settings(),
+        workspace_client_factory=lambda **kwargs: (sdk_options.append(kwargs), workspace)[-1],
+        sql_connect=lambda **kwargs: (sql_options.append(kwargs), connection)[-1],
+        sleeper=lambda _: None,
+    )
+    with (
+        databricks_diagnostic_io(
+            now[0] + timedelta(seconds=1), clock=lambda: now[0], stopping=lambda: False
+        ),
+        pytest.raises(ConnectorError) as failure,
+    ):
+        connector.list_namespaces(_credentials())
+    assert failure.value.code == TransferErrorCode.CONNECTION_TIMEOUT
+    assert cancelled == [True]
+    assert sdk_options[0]["config"].http_timeout_seconds <= 1
+    assert sdk_options[0]["config"].retry_timeout_seconds == 1
+    assert sql_options[0]["_socket_timeout"] <= 1
+    assert sql_options[0]["_retry_stop_after_attempts_count"] == 1
+    # The budget is scoped to diagnostics: ordinary management calls still use
+    # the adapter's normal factory contract.
+    connector.compute_status(_credentials())
+    assert "config" not in sdk_options[-1]

@@ -82,10 +82,10 @@ From the repository root, create a fresh temporary directory and start the demo 
 
 ```sh
 DOCS_DEMO_DIR=$(mktemp -d)
+export DOCS_PASSWORD="$(.venv/bin/python -m app.local_secrets demo-password)"
 DEMO_DATABASE_URL="sqlite:///${DOCS_DEMO_DIR}/docs.db" \
   DEMO_PORT=8878 \
   DEMO_ADMIN_EMAIL=docs@example.gov \
-  DEMO_ADMIN_PASSWORD='Quartz-Beacon-62!Harbor' \
   make demo
 ```
 
@@ -95,18 +95,23 @@ capture and remove the temporary directory when finished.
 In a second terminal:
 
 ```sh
+export DOCS_BASE_URL=http://127.0.0.1:8878
+export DOCS_PASSWORD="$(.venv/bin/python -m app.local_secrets demo-password)"
 node scripts/capture_docs_screenshots.cjs
 ```
 
 To regenerate the lifecycle GIFs as well, select a Python executable with Pillow:
 
 ```sh
+export DOCS_BASE_URL=http://127.0.0.1:8878
+export DOCS_PASSWORD="$(.venv/bin/python -m app.local_secrets demo-password)"
 DOCS_ANIMATION_PYTHON=/path/to/python-with-pillow \
   node scripts/capture_docs_screenshots.cjs
 ```
 
-The optional environment variables `DOCS_BASE_URL`, `DOCS_EMAIL`, and `DOCS_PASSWORD` can point the
-script at a differently configured isolated demo. The base URL defaults to `http://127.0.0.1:8878`.
+Set `DOCS_PASSWORD` in both terminals to the private local demo password created by the helper
+above. `DOCS_BASE_URL` and `DOCS_EMAIL` can point the script at a differently configured isolated
+demo. The screenshot commands above set the local base URL to `http://127.0.0.1:8878`.
 Use a fresh database per complete capture so saved routes and audit records stay uncluttered.
 The script writes 24 JPEGs and their manifest; GIF-enabled runs also write two animations and
 record their frame counts and observed states. Temporary animation frames are removed automatically.

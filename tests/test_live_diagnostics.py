@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app import APP_VERSION
 from app.database import SessionLocal
 from app.models import (
+    AuditEvent,
     LiveDiagnosticChild,
     LiveDiagnosticResource,
     LiveDiagnosticRun,
@@ -1201,7 +1202,10 @@ def test_diagnostics_requests_authorized_databricks_compute_start(make_user, mon
         lease_expires_at=utcnow() + timedelta(minutes=5),
         deadline_at=utcnow() + timedelta(minutes=10),
     )
-    db = cast(Session, SimpleNamespace(scalar=lambda _statement: run, get=lambda *_args: run))
+    db = cast(
+        Session,
+        SimpleNamespace(scalar=lambda _statement: run, get=lambda *_args: run, commit=lambda: None),
+    )
     settings = get_settings().model_copy(
         update={"pipeline_databricks_startup_contract_verified": True}
     )
@@ -1264,7 +1268,7 @@ def test_diagnostics_requests_authorized_databricks_compute_start(make_user, mon
             settings=settings,
             expected_identity=("secret-1", revision),
         )
-        == "compute_not_ready"
+        == "compute_start_not_authorized"
     )
     assert not calls
 
@@ -1321,7 +1325,7 @@ def test_diagnostics_requests_authorized_databricks_compute_start(make_user, mon
             settings=settings,
             expected_identity=("secret-1", revision),
         )
-        == "compute_not_ready"
+        == "sql_operations_disabled"
     )
     assert not calls
 
@@ -2433,7 +2437,13 @@ def test_catalog_failure_logs_the_visible_diagnostic_reference(client, monkeypat
 
     def provider_rejects_probe(self, provider):
         if provider == "postgres":
-            raise ConnectorError(TransferErrorCode.TLS_FAILED, "synthetic provider detail")
+            raise ConnectorError(
+                TransferErrorCode.TLS_FAILED,
+                "synthetic provider detail",
+                http_status=503,
+                sqlstate="08001",
+                provider_correlation_id="synthetic-correlation",
+            )
         return original_list_namespaces(self, provider)
 
     monkeypatch.setattr(UserCatalog, "list_namespaces", provider_rejects_probe)
@@ -2456,6 +2466,26 @@ def test_catalog_failure_logs_the_visible_diagnostic_reference(client, monkeypat
     assert failure.provider == "postgres"
     assert failure.error_code == "tls_failed"
     assert "synthetic provider detail" not in failure.getMessage()
+    with SessionLocal() as db:
+        events = db.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "error.diagnostic.check.failed")
+        ).all()
+        details = next(json.loads(event.detail) for event in events if run_id in event.detail)
+        assert details["http_status"] == 503
+        assert details["sqlstate"] == "08001"
+        assert details["provider_correlation_id"] == "synthetic-correlation"
+        assert "provider_rejects_probe" in details["traceback"]
+        assert "synthetic provider detail" not in json.dumps(details)
+
+    response = client.get(
+        "/admin/audit/results",
+        params={"event_type": run_id},
+        headers={"HX-Request": "true", "HX-Target": "audit-results-region"},
+    )
+    assert response.status_code == 200
+    assert "Copy error details" in response.text
+    assert "synthetic-correlation" in response.text
+    assert "synthetic provider detail" not in response.text
 
 
 def test_diagnostics_checks_saved_demo_connections_and_catalogs(client) -> None:
@@ -2910,3 +2940,207 @@ def test_diagnostic_resource_resolution_requires_owner_and_confirmation(client, 
         persisted = db.get(LiveDiagnosticResource, resource_id)
         assert persisted is not None
         assert persisted.state == "resolved"
+
+
+@pytest.mark.parametrize(
+    "scenario", ["resume", "changed", "removed", "poll_failure", "late_compute", "late_sql"]
+)
+def test_diagnostics_waits_resumes_and_retries_sql_after_compute_start(
+    client, monkeypatch, scenario
+) -> None:
+    from types import SimpleNamespace
+
+    from databricks.sql.exc import RequestError
+
+    from app.config import get_settings
+    from app.connectors.base import ConnectionHealth
+    from app.connectors.databricks import _provider_error
+    from app.connectors.errors import ConnectorError, TransferErrorCode
+    from app.services import databricks_compute
+    from app.services import live_diagnostics as diagnostics
+    from app.services.catalogs import UserCatalog
+
+    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    settings = get_settings()
+    now = [utcnow()]
+    late = scenario in {"late_compute", "late_sql"}
+    if late:
+        monkeypatch.setattr(diagnostics, "utcnow", lambda: now[0])
+    with SessionLocal() as db:
+        admin = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert admin is not None
+        store_user_credentials(
+            db,
+            settings,
+            user=admin,
+            provider="databricks",
+            credentials={
+                "workspace_url": "https://databricks.demo.invalid",
+                "token": "synthetic-diagnostics-token",
+                "compute_kind": "warehouse",
+                "compute_id": "diagnostics-warehouse",
+                "http_path": "sql/1.0/warehouses/diagnostics-warehouse",
+                "startup_policy": "allow_start",
+            },
+        )
+        run = diagnostics.create_diagnostic_run(db, user=admin, settings=settings)
+        run_id = run.id
+        if late:
+            checks = json.loads(run.checks_json)
+            compute = next(check for check in checks if check["key"] == "databricks.compute")
+            compute["details"] = {
+                "startup_deadline_at": (now[0] + timedelta(seconds=5)).isoformat()
+            }
+            run.checks_json = json.dumps(checks)
+            db.commit()
+
+    original_test = diagnostics._test_diagnostic_connection
+
+    def test_connection(db, **kwargs):
+        if kwargs["provider"] == "databricks":
+            return ConnectionHealth("connected", "synthetic", 0, runtime_status="STOPPED")
+        return original_test(db, **kwargs)
+
+    starts = []
+    observations = iter(["PENDING", "PENDING", "RUNNING"])
+    waits = []
+    catalogs = []
+    monkeypatch.setattr(diagnostics, "_test_diagnostic_connection", test_connection)
+    monkeypatch.setattr(
+        databricks_compute,
+        "request_compute_start",
+        lambda *args, **kwargs: (
+            kwargs["before_start"](),
+            starts.append(True),
+            {"outcome": "start_submitted"},
+        )[-1],
+    )
+
+    def compute_status(_credentials):
+        if scenario == "poll_failure":
+            raise ConnectorError(
+                TransferErrorCode.PERMISSION_DENIED,
+                "synthetic provider detail",
+                http_status=403,
+                provider_correlation_id="safe-compute-reference",
+            )
+        if scenario == "late_compute":
+            now[0] += timedelta(seconds=6)
+            return {"state": "RUNNING"}
+        if scenario == "late_sql":
+            return {"state": "RUNNING"}
+        return {"state": next(observations)}
+
+    monkeypatch.setattr(
+        diagnostics,
+        "_diagnostic_connection_tester_for",
+        lambda provider: SimpleNamespace(compute_status=compute_status),
+    )
+
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 1:
+            if scenario == "changed":
+                with SessionLocal() as db:
+                    secret = db.scalar(
+                        select(UserSecret).where(UserSecret.provider == "databricks")
+                    )
+                    assert secret is not None
+                    secret.updated_at = utcnow() + timedelta(seconds=1)
+                    db.commit()
+            elif scenario in {"resume", "removed"}:
+                raise diagnostics.DiagnosticWorkerStopping()
+
+    monkeypatch.setattr(diagnostics, "_diagnostic_wait", wait)
+    original_list_namespaces = UserCatalog.list_namespaces
+
+    def list_namespaces(self, provider):
+        if provider == "databricks":
+            catalogs.append(provider)
+            if scenario == "late_sql":
+                now[0] += timedelta(seconds=6)
+                return []
+            if len(catalogs) == 1:
+                raise _provider_error(
+                    RequestError("synthetic", context={"http-code": 503}), "SQL connection"
+                )
+        return original_list_namespaces(self, provider)
+
+    monkeypatch.setattr(UserCatalog, "list_namespaces", list_namespaces)
+    assert process_queued_diagnostic_run(client)
+    if scenario in {"poll_failure", "late_compute", "late_sql"}:
+        with SessionLocal() as db:
+            run = db.get(LiveDiagnosticRun, run_id)
+            assert run is not None
+            checks = {c["key"]: c for c in json.loads(run.checks_json)}
+            if scenario == "poll_failure":
+                assert checks["databricks.compute"]["code"] == "permission_denied"
+                assert checks["databricks.compute"]["status"] == "blocked"
+                error = db.scalar(
+                    select(AuditEvent).where(
+                        AuditEvent.event_type == "error.diagnostic.check.failed",
+                        AuditEvent.detail.contains(run_id),
+                    )
+                )
+                assert error is not None
+                facts = json.loads(error.detail)
+                assert facts["http_status"] == 403
+                assert facts["provider_correlation_id"] == "safe-compute-reference"
+                assert "compute_status" in facts["traceback"]
+                assert "synthetic provider detail" not in error.detail
+            elif scenario == "late_compute":
+                assert checks["databricks.compute"]["code"] == "compute_start_timeout"
+                assert not catalogs
+            else:
+                assert checks["databricks.compute"]["status"] == "passed"
+                assert checks["databricks.catalog"]["code"] == "connection_timeout"
+                assert checks["databricks.catalog"]["status"] == "failed"
+        assert starts == [True]
+        return
+    if scenario == "changed":
+        with SessionLocal() as db:
+            run = db.get(LiveDiagnosticRun, run_id)
+            assert run is not None and run.status == "completed_with_gaps"
+            checks = {c["key"]: c for c in json.loads(run.checks_json)}
+            for key in ("databricks.compute", "databricks.catalog"):
+                assert checks[key]["status"] == "blocked"
+                assert checks[key]["code"] == "credentials_stale"
+            assert checks["deployment.database"]["status"] == "passed"
+        assert starts == [True]
+        assert not catalogs
+        return
+    with SessionLocal() as db:
+        run = db.get(LiveDiagnosticRun, run_id)
+        assert run is not None and run.status == "queued"
+        check = next(c for c in json.loads(run.checks_json) if c["key"] == "databricks.compute")
+        assert check["details"]["startup_outcome"] == "start_submitted"
+        deadline = check["details"]["startup_deadline_at"]
+    assert not catalogs
+    if scenario == "removed":
+        with SessionLocal() as db:
+            secret = db.scalar(select(UserSecret).where(UserSecret.provider == "databricks"))
+            assert secret is not None
+            db.delete(secret)
+            db.commit()
+    assert process_queued_diagnostic_run(client)
+    if scenario == "removed":
+        with SessionLocal() as db:
+            run = db.get(LiveDiagnosticRun, run_id)
+            assert run is not None and run.status == "completed_with_gaps"
+            checks = {c["key"]: c for c in json.loads(run.checks_json)}
+            assert checks["databricks.connection"]["status"] == "passed"
+            assert checks["databricks.compute"]["code"] == "credentials_stale"
+            assert checks["databricks.catalog"]["code"] == "credentials_stale"
+        assert starts == [True]
+        assert not catalogs
+        return
+    with SessionLocal() as db:
+        run = db.get(LiveDiagnosticRun, run_id)
+        assert run is not None and run.status == "completed_with_gaps"
+        checks = {c["key"]: c for c in json.loads(run.checks_json)}
+        assert checks["databricks.compute"]["code"] == "compute_ready_after_start"
+        assert checks["databricks.compute"]["details"]["startup_deadline_at"] == deadline
+        assert checks["databricks.catalog"]["status"] == "passed"
+    assert starts == [True]
+    assert catalogs == ["databricks", "databricks"]
+    assert len(waits) == 3

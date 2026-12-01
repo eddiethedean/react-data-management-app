@@ -6,13 +6,11 @@ import logging
 import smtplib
 from email.message import EmailMessage
 from html import escape
-from re import search
 
-from app.application.email import OutboundEmail
+from app.application.email import OutboundEmail, email_action_url
 from app.config import Settings
 
 log = logging.getLogger(__name__)
-_URL_PATTERN = r"https?://[^\s<>]+"
 
 
 class ConsoleEmailTransport:
@@ -57,17 +55,16 @@ class SmtpEmailTransport:
         brand = escape(self.settings.app_name)
         title = escape(message.subject)
         body = escape(message.body_text).replace("\n", "<br>\n")
-        match = search(_URL_PATTERN, message.body_text)
+        raw_url = email_action_url(message.body_text)
         action = ""
-        if match:
-            raw_url = match.group(0).rstrip(".,;)")
+        if raw_url:
             action = (
                 '<p style="margin:20px 0">'
                 f'<a href="{escape(raw_url, quote=True)}" style="display:inline-block;padding:11px 16px;'
                 "background:#6579dd;color:#fff;text-decoration:none;border-radius:8px;"
                 'font-weight:700">Continue to Data Mover</a></p>'
             )
-        return (
+        return (  # skylos: ignore[SKY-D228] All untrusted fields are HTML-escaped; action URL is validated and escaped.
             "<!doctype html><html><body>"
             f'<p style="font-weight:700">{brand}</p><h2>{title}</h2>'
             f"<div>{body}</div>{action}</body></html>"

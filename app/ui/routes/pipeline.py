@@ -293,7 +293,7 @@ def _upsert_keys(
         return ()
     try:
         schema = catalog_access.inspect_object("postgres", postgres_table(namespace, object_name))
-    except Exception:
+    except ConnectorError:
         return ()
     keys = [tuple(schema.primary_key), *map(tuple, schema.unique_constraints)]
     return tuple(dict.fromkeys(key for key in keys if key))
@@ -1581,38 +1581,6 @@ def _saved_run_summary(run: object | None) -> str:
     )
 
 
-def _catalog_data(
-    catalog_access: CatalogAccess,
-    catalogs: tuple[ProviderCatalog, ...],
-    pipelines: list[PipelineDefinition],
-):
-    nodes = []
-    for catalog in catalogs:
-        for namespace, _display in _namespace_entries(catalog_access, catalog.name):
-            objects = [
-                name for name, _label in _object_entries(catalog_access, catalog.name, namespace)
-            ] + list(_created_destination_tables(pipelines, catalog.name, namespace))
-            for table_name in dict.fromkeys(objects):
-                nodes.append(
-                    html.span(
-                        data={
-                            "catalog-provider": catalog.name,
-                            "catalog-schema": namespace,
-                            "catalog-table": table_name,
-                            "records": "—",
-                            "size": "—",
-                            "megabytes": "0",
-                        }
-                    )
-                )
-    return html.div(
-        *nodes,
-        id="pipeline-catalog-data",
-        hidden=True,
-        aria={"hidden": "true"},
-    )
-
-
 def _format_file_size(size_bytes: int) -> str:
     if size_bytes >= 1024 * 1024:
         return f"{size_bytes / (1024 * 1024):.2f} MB"
@@ -1706,7 +1674,7 @@ def _remote_object_preview(
     try:
         page = catalog_access.list_objects(provider, namespace)
         return next((item for item in page.items if item.name == object_name), None)
-    except Exception:
+    except ConnectorError:
         return None
 
 
@@ -1728,7 +1696,7 @@ def _foundry_source_preview(
     paths = normalize_foundry_source_paths(object_name)
     try:
         page = catalog_access.list_objects(provider, namespace)
-    except Exception:
+    except ConnectorError:
         return None
     if paths == "all_supported":
         selected = list(page.items)
@@ -1858,6 +1826,9 @@ def _route_schema_preview(
                 "limitations": (),
             },
         }
+    if provider == "csv":
+        # An unuploaded CSV has no catalog-backed schema to inspect yet.
+        return None
     if creating:
         return {
             "rows": None,
@@ -1909,7 +1880,7 @@ def _route_schema_preview(
             schema_provenance = "catalog"
         if inspected.estimated_rows is not None:
             row_provenance = "estimated"
-    except Exception:
+    except ConnectorError:
         metadata_coverage = "incomplete" if provider == "databricks" else "unavailable"
     if destination and capabilities.exact_row_counts:
         try:
@@ -1922,7 +1893,8 @@ def _route_schema_preview(
             estimated_rows = counted if counted is not None else estimated_rows
             if counted is not None:
                 row_provenance = "exact"
-        except Exception:
+        except ConnectorError:
+            # Row counts are optional preview metadata and do not gate editing.
             pass
     return {
         "rows": estimated_rows,
@@ -3658,6 +3630,150 @@ def _pipeline_workflow(
     )
 
 
+def _pipeline_landing_body(
+    request: Request,
+    connections: dict[str, dict[str, str | bool]],
+    pipelines: list[PipelineDefinition],
+    *,
+    csrf_token: str,
+    loaded_pipeline: PipelineDefinition | None = None,
+    latest_runs: dict[str, object],
+    run_monitor: NodeLike,
+    run_cancel_dialog: NodeLike,
+    run_status: str,
+    demo_mode: bool,
+    writer_policy: WriterPolicy,
+):
+    """Render saved readiness and run history without resolving provider credentials."""
+    ready_count = sum(1 for details in connections.values() if _connection_runnable(details))
+    return [
+        PageHeader(
+            "Pipeline workspace",
+            eyebrow="Data movement",
+            description="Build a route, run a transfer, and review the result.",
+            actions=ActionGroup(
+                Badge(
+                    f"{ready_count}/{len(connections)} connections ready",
+                    tone="success" if connections and ready_count == len(connections) else "info",
+                ),
+                Badge(
+                    "Demo mode" if demo_mode else "Real transfers",
+                    tone="warning" if demo_mode else "success",
+                ),
+                align="end",
+                gap="sm",
+                collapse="never",
+            ),
+            density="compact",
+        ),
+        html.div(
+            _pipeline_workflow(
+                ready_count=ready_count,
+                connection_count=len(connections),
+                pipeline_saved=loaded_pipeline is not None,
+                has_visible_run=run_monitor is not None,
+                run_status=run_status,
+                initial_run_ready=False,
+            ),
+            id="pipeline-workflow-status",
+        ),
+        html.div(id="pipeline-save-notice"),
+        NavigationTabs(
+            (
+                "Route setup",
+                surface_card(
+                    Stack(
+                        PageHeader(
+                            loaded_pipeline.name
+                            if loaded_pipeline is not None
+                            else "Create a pipeline",
+                            eyebrow="Current route" if loaded_pipeline is not None else "New route",
+                            description=(
+                                "Open the saved route to change its configuration."
+                                if loaded_pipeline is not None
+                                else "Choose the source and destination for a new transfer."
+                            ),
+                            level=2,
+                            density="compact",
+                        ),
+                        Text(
+                            "Connection readiness is shown from your last saved checks. "
+                            "Provider catalogs are loaded when you open the route editor."
+                        ),
+                        ActionGroup(
+                            Button(
+                                "Configure route",
+                                type="button",
+                                variant="primary",
+                                attrs=hx_attrs(
+                                    request,
+                                    method="get",
+                                    path=(
+                                        f"/pipeline?pipeline_id={loaded_pipeline.id}"
+                                        if loaded_pipeline is not None
+                                        else "/pipeline?configure=true"
+                                    ),
+                                    target="#main-panel",
+                                    swap="outerHTML",
+                                    push_url=True,
+                                    select="#main-panel",
+                                ),
+                            ),
+                            align="start",
+                        ),
+                        gap="md",
+                    ),
+                    id="pipeline-builder",
+                ),
+            ),
+            (
+                "Live transfer",
+                _pipeline_run_activity(run_monitor, run_cancel_dialog),
+            ),
+            (
+                "Saved routes",
+                _saved_routes_panel(
+                    request,
+                    pipelines,
+                    connections,
+                    csrf_token=csrf_token,
+                    writer_policy=writer_policy,
+                    latest_runs=latest_runs,
+                    demo_mode=demo_mode,
+                ),
+            ),
+            active="Live transfer" if run_monitor is not None else "Route setup",
+            id="pipeline-workspace-tabs",
+        ),
+    ]
+
+
+def _pipeline_run_activity(run_monitor: NodeLike, run_cancel_dialog: NodeLike):
+    return surface_card(
+        PageHeader(
+            "Live transfer",
+            eyebrow="Run activity",
+            description="Follow each stage, counter, and persisted worker event as it happens.",
+            level=2,
+            density="compact",
+        ),
+        html.div(id="pipeline-run-feedback"),
+        run_monitor
+        or html.div(
+            StateView(
+                "Ready for a live transfer",
+                kind="empty",
+                description=(
+                    "Save a pipeline and choose Run transfer. Live progress and the "
+                    "worker event feed will appear here."
+                ),
+            ),
+            id="pipeline-run-monitor",
+        ),
+        html.div(run_cancel_dialog, id=PIPELINE_RUN_CANCEL_DIALOG.id),
+    )
+
+
 def _pipeline_body(
     request: Request,
     catalog_access: CatalogAccess,
@@ -3965,7 +4081,6 @@ def _pipeline_body(
                         html.input(
                             type="hidden", name="pipeline_id", value=pipeline_id, id="pipeline-id"
                         ),
-                        _catalog_data(catalog_access, catalogs, pipelines),
                         PageHeader(
                             pipeline_name if pipeline_id else "Create a pipeline",
                             eyebrow="Current route" if pipeline_id else "New route",
@@ -4543,31 +4658,7 @@ def _pipeline_body(
             ),
             (
                 "Live transfer",
-                surface_card(
-                    PageHeader(
-                        "Live transfer",
-                        eyebrow="Run activity",
-                        description=(
-                            "Follow each stage, counter, and persisted worker event as it happens."
-                        ),
-                        level=2,
-                        density="compact",
-                    ),
-                    html.div(id="pipeline-run-feedback"),
-                    run_monitor
-                    or html.div(
-                        StateView(
-                            "Ready for a live transfer",
-                            kind="empty",
-                            description=(
-                                "Save a pipeline and choose Run transfer. Live progress and the "
-                                "worker event feed will appear here."
-                            ),
-                        ),
-                        id="pipeline-run-monitor",
-                    ),
-                    html.div(run_cancel_dialog, id=PIPELINE_RUN_CANCEL_DIALOG.id),
-                ),
+                _pipeline_run_activity(run_monitor, run_cancel_dialog),
             ),
             (
                 "Saved routes",
@@ -4618,6 +4709,7 @@ def register_pipeline_routes(
         notice: NoticeQuery = "",
         pipeline_id: str = "",
         run_id: str = "",
+        configure: bool = False,
     ) -> Response:
         request.state.hedron_authenticated = True
         connections = {
@@ -4666,47 +4758,54 @@ def register_pipeline_routes(
                 key=lambda item: item.created_at,
                 default=None,
             )
-        body = await run_owned_sync(
-            request,
-            _pipeline_body_in_thread,
-            request,
-            settings,
-            auth.user.id,
-            connections,
-            pipelines,
-            auth.session.csrf_token,
-            notice,
-            loaded_pipeline,
-            loaded_source_upload,
-            loaded_source_inspection,
-            latest_runs,
-            (
-                _run_status_fragment(
-                    request,
-                    db,
-                    displayed_run,
-                    csrf_token=auth.session.csrf_token,
-                )
-                if displayed_run is not None
-                else None
-            ),
-            (
-                _pipeline_run_cancel_dialog(request, displayed_run.id, auth.session.csrf_token)
-                if displayed_run is not None
-                and str(displayed_run.status).lower()
-                not in {
-                    "succeeded",
-                    "blocked",
-                    "failed",
-                    "cancelled",
-                    "failed_needs_reconciliation",
-                }
-                else None
-            ),
-            str(displayed_run.status) if displayed_run is not None else "",
-            settings.is_demo_mode,
-            catalog_runner_factory(request),
+        run_monitor = (
+            _run_status_fragment(request, db, displayed_run, csrf_token=auth.session.csrf_token)
+            if displayed_run is not None
+            else None
         )
+        run_status = str(displayed_run.status) if displayed_run is not None else ""
+        run_cancel_dialog = (
+            _pipeline_run_cancel_dialog(request, displayed_run.id, auth.session.csrf_token)
+            if displayed_run is not None
+            and run_status.lower()
+            not in {"succeeded", "blocked", "failed", "cancelled", "failed_needs_reconciliation"}
+            else None
+        )
+        if configure or (loaded_pipeline is not None and not run_id):
+            body = await run_owned_sync(
+                request,
+                _pipeline_body_in_thread,
+                request,
+                settings,
+                auth.user.id,
+                connections,
+                pipelines,
+                auth.session.csrf_token,
+                notice,
+                loaded_pipeline,
+                loaded_source_upload,
+                loaded_source_inspection,
+                latest_runs,
+                run_monitor,
+                run_cancel_dialog,
+                run_status,
+                settings.is_demo_mode,
+                catalog_runner_factory(request),
+            )
+        else:
+            body = _pipeline_landing_body(
+                request,
+                connections,
+                pipelines,
+                csrf_token=auth.session.csrf_token,
+                loaded_pipeline=loaded_pipeline,
+                latest_runs=dict(latest_runs),
+                run_monitor=run_monitor,
+                run_cancel_dialog=run_cancel_dialog,
+                run_status=run_status,
+                demo_mode=settings.is_demo_mode,
+                writer_policy=lambda provider: writer_enabled(provider, settings=settings),
+            )
         return await render_authenticated_view(
             request,
             body=body,
@@ -4714,7 +4813,7 @@ def register_pipeline_routes(
             settings=settings,
             page_title="Pipeline",
             csrf_token=auth.session.csrf_token,
-            push_path="/pipeline",
+            push_path="/pipeline" + (f"?{request.url.query}" if request.url.query else ""),
             headers={"Cache-Control": "no-store"},
         )
 

@@ -38,6 +38,7 @@ from app.ui.hedron_styles import desktop_default_styles
 from app.ui.interactions import APP_REGIONS
 from app.ui.layout import alert_box, app_shell, document_head, page_heading
 from app.ui.urls import hx_attrs
+from tests.helpers import ADMIN_PASSWORD
 
 
 def _request(root_path: str = "") -> Request:
@@ -84,12 +85,12 @@ def test_login_page_document(access_app) -> None:
         assert response.body.count(f'src="/hedron-static/ext/{extension}.js"') == 1
     assert_html_contains(
         response,
-        'href="/app-assets/hedron-desktop.css?v=301126.0&amp;shell=7"',
+        'href="/app-assets/hedron-desktop.css?v=011226.0&amp;shell=7"',
     )
     assert "/assets/theme.css" not in response.body
     assert "/app-assets/data-mover-components.css" not in response.body
-    assert_html_contains(response, 'src="/assets/app.js?v=301126.0&amp;ui=9"')
-    assert response.body.count('src="/assets/app.js?v=301126.0&amp;ui=9"') == 1
+    assert_html_contains(response, 'src="/assets/app.js?v=011226.0&amp;ui=9"')
+    assert response.body.count('src="/assets/app.js?v=011226.0&amp;ui=9"') == 1
     assert_html_contains(response, 'data-hedron-theme="folio"')
     assert_html_contains(
         response,
@@ -109,7 +110,7 @@ def test_login_page_document(access_app) -> None:
     assert_html_contains(response, "Continue to workspace")
     assert_html_contains(response, "Test demo workspace")
     assert_html_contains(response, "Test environment · Transfers are simulated")
-    assert_html_contains(response, "Version 301126.0")
+    assert_html_contains(response, "Version 011226.0")
     assert_html_contains(response, "Demo mode")
     assert response.body.index('name="password"') < response.body.index("Forgot password?")
     assert "Sandbox" not in response.body
@@ -180,7 +181,7 @@ def test_live_production_shell_reports_effective_runtime_mode(color_mode) -> Non
         r'data-hedron-environment-banner="true"[^>]*data-hedron-tone="danger"',
         rendered,
     )
-    assert "Version 301126.0" in rendered
+    assert "Version 011226.0" in rendered
     assert "Demo" not in rendered
     assert "Sandbox" not in rendered
 
@@ -412,7 +413,7 @@ def test_folio_visual_pass_uses_native_display_and_surface_composition(access_ap
 
 @pytest.mark.parametrize(
     ("path", "columns"),
-    [("/profile", 3), ("/admin/users", 3), ("/security", 2), ("/pipeline", 2)],
+    [("/profile", 3), ("/admin/users", 3), ("/security", 2), ("/pipeline?configure=true", 2)],
 )
 def test_desktop_panels_reflow_with_native_folio_grids(access_app, path, columns) -> None:
     fixture = fastapi_fixture(access_app)
@@ -421,7 +422,7 @@ def test_desktop_panels_reflow_with_native_folio_grids(access_app, path, columns
         "/login",
         data={
             "email": "admin@example.gov",
-            "password": "Tr0pic-Maple!River92",
+            "password": ADMIN_PASSWORD,
             "preauth_csrf_token": _preauth_token(login.body),
             "next": path,
         },
@@ -507,7 +508,7 @@ def test_login_then_profile_via_fastapi_fixture(access_app) -> None:
         "/login",
         data={
             "email": "admin@example.gov",
-            "password": "Tr0pic-Maple!River92",
+            "password": ADMIN_PASSWORD,
             "preauth_csrf_token": token,
             "next": "/profile",
         },
@@ -524,7 +525,7 @@ def test_color_mode_toggle_switches_mode_and_returns_to_current_page(access_app)
         "/login",
         data={
             "email": "admin@example.gov",
-            "password": "Tr0pic-Maple!River92",
+            "password": ADMIN_PASSWORD,
             "preauth_csrf_token": _preauth_token(login_page.text),
             "next": "/profile",
         },
@@ -589,7 +590,7 @@ def test_color_mode_toggle_switches_mode_and_returns_to_current_page(access_app)
         "/login",
         data={
             "email": "admin@example.gov",
-            "password": "Tr0pic-Maple!River92",
+            "password": ADMIN_PASSWORD,
             "preauth_csrf_token": _preauth_token(fresh_login.text),
             "next": "/profile",
         },
@@ -608,7 +609,7 @@ def test_htmx_profile_update_returns_fragment(access_app) -> None:
         "/login",
         data={
             "email": "admin@example.gov",
-            "password": "Tr0pic-Maple!River92",
+            "password": ADMIN_PASSWORD,
             "preauth_csrf_token": token,
             "next": "/profile",
         },
@@ -979,7 +980,7 @@ def test_htmx_nav_swaps_main_panel_without_shell_chrome(access_app) -> None:
         "/login",
         data={
             "email": "admin@example.gov",
-            "password": "Tr0pic-Maple!River92",
+            "password": ADMIN_PASSWORD,
             "preauth_csrf_token": token,
             "next": "/profile",
         },
@@ -1013,7 +1014,7 @@ def test_htmx_profile_update_emits_toast_oob(access_app) -> None:
         "/login",
         data={
             "email": "admin@example.gov",
-            "password": "Tr0pic-Maple!River92",
+            "password": ADMIN_PASSWORD,
             "preauth_csrf_token": token,
             "next": "/profile",
         },

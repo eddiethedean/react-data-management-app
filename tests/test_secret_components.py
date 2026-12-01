@@ -121,3 +121,61 @@ def test_credential_envelope_rejects_tampering() -> None:
     )
     with pytest.raises(CredentialEnvelopeError):
         CredentialEnvelope.decrypt(settings, stored)
+
+
+@pytest.mark.parametrize("legacy_random", [False, True])
+def test_generated_demo_key_ring_reads_both_previous_key_formats(tmp_path, legacy_random) -> None:
+    import base64
+
+    from app.local_secrets import development_api_token_key_ring
+
+    path = tmp_path / ".dev-api-token-key"
+    keys = development_api_token_key_ring(path)
+    old_key = keys["development-v1"] if legacy_random else base64.b64encode(bytes(32)).decode()
+    old = Settings(
+        app_env="development",
+        data_mover_mode="demo",
+        api_token_encryption_keys={"development-v1": old_key},
+        api_token_active_key_id="development-v1",
+    )
+    updated = old.model_copy(
+        update={
+            "api_token_encryption_keys": keys,
+            "api_token_active_key_id": "development-v2",
+        }
+    )
+    envelope = CredentialEnvelope.encrypt(
+        old,
+        user_id="user-1",
+        secret_id="secret-1",
+        provider="mss",
+        plaintext=CredentialEnvelope.serialize({"token": "synthetic-test-token"}),
+        key_id="development-v1",
+    )
+    stored = UserSecret(
+        id="secret-1",
+        user_id="user-1",
+        provider="mss",
+        ciphertext=envelope.ciphertext,
+        nonce=envelope.nonce,
+        encrypted_data_key=envelope.encrypted_data_key,
+        key_nonce=envelope.key_nonce,
+        master_key_id=envelope.master_key_id,
+    )
+    assert CredentialEnvelope.decrypt(updated, stored) == {"token": "synthetic-test-token"}
+    if not legacy_random:
+        with pytest.raises(CredentialEnvelopeError):
+            CredentialEnvelope.decrypt(updated.model_copy(update={"app_env": "test"}), stored)
+        with pytest.raises(CredentialEnvelopeError):
+            CredentialEnvelope.decrypt(
+                updated.model_copy(update={"data_mover_mode": "real"}), stored
+            )
+    new = CredentialEnvelope.encrypt(
+        updated,
+        user_id="user-1",
+        secret_id="secret-1",
+        provider="mss",
+        plaintext=CredentialEnvelope.serialize({"token": "synthetic-test-token"}),
+        key_id=updated.api_token_active_key_id,
+    )
+    assert new.master_key_id == "development-v2"

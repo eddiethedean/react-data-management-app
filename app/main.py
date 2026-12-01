@@ -44,6 +44,7 @@ from app.logging_config import (
     log_event,
     safe_exception_traceback,
 )
+from app.operational_errors import collect_operational_errors, persist_operational_errors
 from app.scheduled_events import midnight_event_scheduler
 from app.schema import assert_schema_current
 from app.security.cookies import APPLICATION_COOKIE_NAMES
@@ -562,7 +563,26 @@ class RuntimeOwnershipMiddleware:
                     await _admission_response(scope, receive, send)
                     return
                 operation_entered = True
-            await self.application(scope, receive, send)
+            with collect_operational_errors() as errors:
+                try:
+                    await self.application(scope, receive, send)
+                finally:
+                    if errors is not None and errors.has_events() and operation_entered:
+                        from app.services.audit import client_ip
+
+                        request = Request(scope)
+                        route = getattr(scope.get("route"), "path", "")
+                        source_ip = client_ip(request)
+                        user_id = state.get("audit_user_id", "")
+                        await execution.run_owned_sync(
+                            lambda: persist_operational_errors(
+                                errors,
+                                execution.sessions,
+                                route=route,
+                                source_ip=source_ip,
+                                user_id=user_id,
+                            )
+                        )
         finally:
             if operation is not None and operation_entered:
                 operation.__exit__(*sys.exc_info())
@@ -632,6 +652,8 @@ async def security_and_session_middleware(request: Request, call_next):
                 if csrf_session is not None:
                     set_session_csrf_cookie(response, request, active_settings, csrf_session)
         response.headers["X-Request-ID"] = request.state.request_id
+        if response.status_code >= 400:
+            response.headers["X-Support-Reference"] = request.state.support_reference
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -660,6 +682,7 @@ async def security_and_session_middleware(request: Request, call_next):
             path=request.url.path,
             status=response.status_code,
             duration_ms=duration_ms,
+            **getattr(request.state, "operational_error_facts", {}),
         )
         return response
     except Exception as exc:
@@ -721,6 +744,10 @@ async def _htmx_error_response(
 
 @app.exception_handler(HTTPException)
 async def friendly_http_errors(request: Request, exc: HTTPException):
+    request.state.operational_error_facts = {
+        "exception_type": type(exc).__name__,
+        "error_code": f"http_{exc.status_code}",
+    }
     active_settings = getattr(request.state, "settings", None) or getattr(
         request.app.state, "settings", settings
     )
@@ -826,6 +853,26 @@ async def friendly_http_errors(request: Request, exc: HTTPException):
 
 @app.exception_handler(RequestValidationError)
 async def friendly_validation_errors(request: Request, exc: RequestValidationError):
+    errors = exc.errors()
+    # These are Pydantic error codes, never the submitted input or raw message.
+    error_types = sorted({str(item.get("type", "unknown")) for item in errors})
+    missing_fields = sorted(
+        {
+            str(item["loc"][1])
+            for item in errors
+            if item.get("type") == "missing"
+            and len(item.get("loc", ())) == 2
+            and item["loc"][0] in {"body", "query", "path"}
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(item["loc"][1]))
+        }
+    )
+    request.state.operational_error_facts = {
+        "exception_type": type(exc).__name__,
+        "error_code": "request_validation_failed",
+        "validation_error_count": len(errors),
+        "validation_error_types": ", ".join(error_types[:20]),
+        "validation_missing_fields": ", ".join(missing_fields[:20]),
+    }
     active_settings = getattr(request.state, "settings", None) or getattr(
         request.app.state, "settings", settings
     )

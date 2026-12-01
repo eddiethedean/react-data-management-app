@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.connectors.registry import ConnectorRegistry, registry_context, settings_facts
+from app.operational_errors import collect_operational_errors, persist_operational_errors
 
 
 class RuntimeAdmissionError(RuntimeError):
@@ -265,6 +266,10 @@ class ExecutionRuntime:
         session_token = bind_runtime(self)
         try:
             with registry_context(self.connectors, self.execution_settings):
-                yield self
+                with collect_operational_errors() as errors:
+                    try:
+                        yield self
+                    finally:
+                        persist_operational_errors(errors, self.sessions)
         finally:
             unbind_runtime(session_token)

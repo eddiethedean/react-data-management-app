@@ -273,8 +273,18 @@ def _store_encrypted_value(
             current = CredentialEnvelope.decrypt(settings, stored)
         except CredentialEnvelopeError:
             current = None
-        if current is not None and compare_digest(
-            CredentialEnvelope.serialize(current), encoded_value
+        # A local demo upgrade should re-encrypt old v1 records when their
+        # owner explicitly saves them, even if the credential value is unchanged.
+        migrate_local_key = (
+            settings.app_env == "development"
+            and settings.is_demo_mode
+            and stored.master_key_id == "development-v1"
+            and settings.api_token_active_key_id == "development-v2"
+        )
+        if (
+            not migrate_local_key
+            and current is not None
+            and compare_digest(CredentialEnvelope.serialize(current), encoded_value)
         ):
             db.commit()
             db.refresh(stored)

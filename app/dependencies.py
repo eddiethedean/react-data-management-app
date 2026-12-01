@@ -116,6 +116,7 @@ def get_optional_auth(
                     candidate_index=index,
                     candidate_count=len(access_tokens),
                 )
+                request.state.audit_user_id = user.id
                 return AuthContext(
                     user=user,
                     session=session,
@@ -170,6 +171,7 @@ def get_optional_auth(
         candidate_index=selected_refresh_index,
         candidate_count=len(refresh_values),
     )
+    request.state.audit_user_id = rotated.session.user.id
     return AuthContext(
         user=rotated.session.user,
         session=rotated.session,

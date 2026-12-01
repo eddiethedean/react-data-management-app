@@ -12,10 +12,10 @@ pydantic-settings>=2.0.0
 pwdlib[argon2]>=0.2
 polars>=1.21
 psycopg[binary]>=3.1.4
-python-multipart>=0.0.9
+python-multipart>=0.0.9  # skylos: ignore[SKY-U005] FastAPI form and CSV-upload parsing loads multipart at runtime.
 setuptools>=75
-standard-pkg-resources==1.0.0
+standard-pkg-resources==1.0.0  # skylos: ignore[SKY-U005] Runtime framework dependencies still import pkg_resources.
 sqlalchemy>=2.0
 uvicorn[standard]>=0.32.0
-databricks-sdk>=0.50
-databricks-sql-connector>=4.1.3
+databricks-sdk>=0.50  # skylos: ignore[SKY-U005] Required by app.connectors.databricks via databricks.sdk imports.
+databricks-sql-connector>=4.6.0  # skylos: ignore[SKY-U005] Required by app.connectors.databricks via databricks.sql imports.

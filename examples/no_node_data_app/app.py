@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from fastapi import Form, Request
 from hedron import (
     Alert,
@@ -21,7 +23,7 @@ from hedron_core.security.urls import UrlPurpose
 app = Hedron(
     title="ADE no-Node data app",
     explorer="off",
-    session_secret="workshop-only-change-me-before-deployment",
+    session_secret=os.environ["HEDRON_SESSION_SECRET"],
 )
 
 

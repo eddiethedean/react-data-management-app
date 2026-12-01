@@ -3,7 +3,7 @@
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python)
 POSIT_CLI ?= $(if $(wildcard $(dir $(PYTHON))hedron-posit),$(dir $(PYTHON))hedron-posit,hedron-posit)
 
-.PHONY: check format format-check lint typecheck test test-file docs-check demo demo-check databricks-tools databricks-check hedron-check hedron-build hedron-security-check posit-check migrate install serve create-admin schema-status workbench-up workbench-down workbench-test workbench-logs connect-smoke
+.PHONY: check format format-check lint typecheck test test-file docs-check skylos demo demo-check databricks-tools databricks-check hedron-check hedron-build hedron-security-check posit-check migrate install serve create-admin schema-status workbench-up workbench-down workbench-test workbench-logs connect-smoke
 
 install:
 	$(PYTHON) -m pip install -e ".[dev]"
@@ -53,6 +53,10 @@ test-file:
 
 docs-check:
 	$(PYTHON) scripts/check_docs.py
+
+# Run the pinned Skylos analyzer without uploading any source or findings.
+skylos:
+	uvx --from skylos==5.8.0 skylos . -a --no-upload
 
 check: lint format-check typecheck docs-check
 	$(MAKE) hedron-check

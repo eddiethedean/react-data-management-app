@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import secrets
 import subprocess
 import uuid
 from pathlib import Path
@@ -14,6 +15,8 @@ from urllib.parse import urlsplit
 
 import httpx2
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+from app.local_secrets import development_password
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_HELPER = ROOT / "docker" / "workbench-compose.sh"
@@ -25,10 +28,18 @@ DEFAULT_WORKBENCH = "http://127.0.0.1:8787"
 DEFAULT_APP = "http://127.0.0.1:8000"
 DEFAULT_REWRITE = "http://127.0.0.1:8788"
 DEFAULT_USER = os.environ.get("PWB_TESTUSER", "posit")
-DEFAULT_PASSWORD = os.environ.get("PWB_TESTUSER_PASSWD", "Xk9#mQ2$vL8!nR4p")
+if os.environ.get("PWB_TESTUSER_PASSWD"):
+    DEFAULT_PASSWORD = os.environ["PWB_TESTUSER_PASSWD"]
+else:
+    DEFAULT_PASSWORD = development_password(
+        Path(__file__).resolve().parents[1] / ".dev-workbench-password"
+    )
+os.environ.setdefault("PWB_TESTUSER_PASSWD", DEFAULT_PASSWORD)
 DEFAULT_APP_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@example.gov")
-DEFAULT_APP_PASSWORD = os.environ.get("ADMIN_BOOTSTRAP_PASSWORD", "Tr0pic-Maple!River92")
-DEFAULT_USER_PASSWORD = "Aspen-Compass-64!River"
+DEFAULT_APP_PASSWORD = os.environ.get("ADMIN_BOOTSTRAP_PASSWORD") or development_password(
+    ROOT / ".dev-workbench-admin-password"
+)
+DEFAULT_USER_PASSWORD = f"Test!{secrets.token_urlsafe(24)}"
 SESSION_MOUNT = "/s/docker-session/p/8000"
 
 

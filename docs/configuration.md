@@ -33,8 +33,7 @@ for those values.
 
 ### Local development
 
-The committed defaults plus the development-only secret placeholders in
-`.env.example` are enough for the Quick start:
+The committed defaults in `.env.example` are enough for the Quick start:
 
 - SQLite stores the disposable local development database.
 - `ALLOWED_EMAIL_DOMAINS` stays in `.env` because it is deployment policy; the
@@ -42,8 +41,15 @@ The committed defaults plus the development-only secret placeholders in
 - `EMAIL_BACKEND=console` puts verification and reset links in the app output instead of sending
   mail. Delivery runs automatically in a FastAPI background task.
 - `DATA_MOVER_MODE=demo` uses fake connectors and cannot be used by production.
-- The example secrets and encryption key are for local work only. Generate new,
-  independent values before sharing a database or deploying anywhere.
+- Signing, session, and CSRF secrets are generated for the local process when unset.
+- Local credential-encryption keys are kept in ignored, owner-only files
+  (`.dev-api-token-key` and `.dev-api-token-key-v2`). New demo credentials use the
+  independent v2 key; earlier demo bundles remain readable and are re-encrypted
+  when saved again. The historical demo-only key format is never accepted in real
+  mode. Keep both files private and do not copy them into a deployment.
+  When no encryption key ring is configured, an omitted, legacy v1, or v2 active
+  identifier all select the generated v2 key. Any custom identifier requires an
+  explicitly configured `API_TOKEN_ENCRYPTION_KEYS` ring.
 
 The `make demo` launcher explicitly selects demo mode and seeds four fake provider bundles.
 Databricks is enabled by default for all startup paths. Set `PIPELINE_ENABLE_DATABRICKS=false` to

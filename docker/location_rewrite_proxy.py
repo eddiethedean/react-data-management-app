@@ -9,7 +9,7 @@ what SOCOM Workbench did to Data Mover redirects. Scheme-absolute Locations
 from __future__ import annotations
 
 import os
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx2
 import uvicorn
@@ -22,6 +22,29 @@ UPSTREAM = os.environ.get("REWRITE_UPSTREAM", "http://app:8000").rstrip("/")
 PROXY_PREFIX = os.environ.get("REWRITE_PROXY_PREFIX", "/proxy/8000").rstrip("/")
 LISTEN_HOST = os.environ.get("REWRITE_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.environ.get("REWRITE_PORT", "8788"))
+
+
+def _upstream_parts():
+    parsed = urlsplit(UPSTREAM)
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("REWRITE_UPSTREAM must have a valid port") from exc
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or "\\" in UPSTREAM
+        or any(character.isspace() for character in UPSTREAM)
+    ):
+        raise ValueError("REWRITE_UPSTREAM must be an absolute HTTP(S) URL without credentials")
+    return parsed
+
+
+_UPSTREAM = _upstream_parts()
 
 
 def _rewrite_location(value: str) -> str:
@@ -39,10 +62,23 @@ def _rewrite_location(value: str) -> str:
     return candidate
 
 
-async def proxy(request: Request) -> Response:
-    target = f"{UPSTREAM}{request.url.path}"
-    if request.url.query:
-        target = f"{target}?{request.url.query}"
+async def proxy(request: Request) -> Response:  # skylos: ignore[SKY-D216] The upstream origin is fixed by validated deployment configuration; request input can only set its relative path and query.
+    request_path = request.url.path
+    parsed_path = urlsplit(request_path)
+    if not request_path.startswith("/") or parsed_path.scheme or parsed_path.netloc:
+        raise ValueError("The proxy request path must be origin-relative.")
+    target = urlunsplit(
+        (
+            _UPSTREAM.scheme,
+            _UPSTREAM.netloc,
+            f"{_UPSTREAM.path.rstrip('/')}/{request_path.lstrip('/')}",
+            request.url.query,
+            "",
+        )
+    )
+    parsed_target = urlsplit(target)
+    if (parsed_target.scheme, parsed_target.netloc) != (_UPSTREAM.scheme, _UPSTREAM.netloc):
+        raise ValueError("The proxy request cannot change the configured upstream origin.")
 
     headers = {
         key: value
@@ -52,7 +88,7 @@ async def proxy(request: Request) -> Response:
     body = await request.body()
 
     async with httpx2.AsyncClient(follow_redirects=False, timeout=30.0) as client:
-        upstream = await client.request(
+        upstream = await client.request(  # skylos: ignore[SKY-D216] Only the configured and origin-checked upstream receives this relative request path.
             request.method,
             target,
             headers=headers,

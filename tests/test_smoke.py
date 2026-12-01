@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-from tests.helpers import assert_redirect_path
+from tests.helpers import ADMIN_PASSWORD, assert_redirect_path
 
 
 def test_health(client: TestClient) -> None:
@@ -53,7 +53,7 @@ def test_login_and_profile(client: TestClient) -> None:
         "/login",
         data={
             "email": "admin@example.gov",
-            "password": "Tr0pic-Maple!River92",
+            "password": ADMIN_PASSWORD,
             "preauth_csrf_token": token,
             "next": "/profile",
         },

@@ -750,3 +750,52 @@ def test_app_lifespan_recovers_a_queued_run(access_app, demo_connections, monkey
 
     assert current is not None
     assert current.status == PipelineRunStatus.SUCCEEDED.value
+
+
+def test_waiting_diagnostic_does_not_block_other_supervisor_work(monkeypatch) -> None:
+    settings = get_settings().model_copy(update={"pipeline_background_poll_seconds": 0.01})
+    runtime = ExecutionRuntime(settings, SessionLocal, current_registry())
+    diagnostic_started = threading.Event()
+    diagnostic_finished = threading.Event()
+    unrelated_work = threading.Event()
+
+    def diagnostic(current_runtime):
+        assert current_runtime is runtime
+        diagnostic_started.set()
+        try:
+            assert runtime.stop_event.wait(5)
+        finally:
+            diagnostic_finished.set()
+        return True
+
+    def observe_compute(current_runtime):
+        assert current_runtime is runtime
+        assert diagnostic_started.wait(2)
+        assert not diagnostic_finished.is_set()
+        unrelated_work.set()
+        return False
+
+    monkeypatch.setattr(pipeline_tasks, "process_pending_diagnostic_run_background", diagnostic)
+    monkeypatch.setattr(pipeline_tasks, "process_pending_pipeline_run_background", lambda _: False)
+    monkeypatch.setattr(
+        pipeline_tasks, "process_pending_databricks_compute_attempt_background", observe_compute
+    )
+    monkeypatch.setattr(
+        pipeline_tasks,
+        "process_pending_databricks_publication_recovery_background",
+        lambda _: False,
+    )
+    monkeypatch.setattr(pipeline_tasks, "run_pipeline_janitor_background", lambda _: None)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(pipeline_tasks.run_background_runtime(runtime=runtime))
+        try:
+            assert await asyncio.to_thread(unrelated_work.wait, 3)
+            assert not diagnostic_finished.is_set()
+        finally:
+            runtime.begin_shutdown()
+            await asyncio.wait_for(task, 3)
+
+    asyncio.run(scenario())
+    assert diagnostic_finished.is_set()
+    assert runtime.lifetime.is_idle()

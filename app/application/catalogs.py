@@ -37,6 +37,3 @@ class CatalogOperationRunner(Protocol):
     def __call__(
         self, actor: ActorContext, operation: Callable[[CatalogAccess], ResultT]
     ) -> ResultT: ...
-
-
-CatalogOperation = Callable[[CatalogAccess], ResultT]

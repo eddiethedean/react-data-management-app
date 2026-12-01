@@ -96,6 +96,9 @@ _RESULT_MESSAGES = {
     "catalog_available": "The provider catalog responded.",
     "databricks_sql_catalog_available": "The Databricks SQL endpoint and catalog responded.",
     "compute_ready": "Databricks compute is ready for SQL access.",
+    "compute_ready_after_start": "Databricks compute became ready after waiting for startup.",
+    "compute_start_not_authorized": "Automatic startup is not enabled for your saved Databricks connection. Open Connections, enable Allow automatic startup, save the connection, and rerun diagnostics.",
+    "compute_sql_starting": "Databricks compute is running. Waiting for the SQL endpoint and catalog to respond.",
     "administrator_unavailable": "The administrator account is no longer active for this run.",
     "provider_unavailable": "The provider check failed. Use the support reference to find the safe application diagnostics.",
     "authentication_failed": "The provider rejected authentication.",
@@ -388,7 +391,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             surface_card(
                 Stack(
                     Text(
-                        "These checks run from the application deployment. They verify application readiness, provider authentication, and catalog access. Databricks compute can be started when the saved connection allows automatic startup and the deployment has enabled its verified startup contract."
+                        "These checks run from the application deployment. They verify application readiness, provider authentication, and catalog access. If your Databricks connection allows automatic startup, a stopped cluster or SQL warehouse will be started and the suite will wait for SQL and catalog readiness before completing. Starting compute may incur charges."
                     ),
                     html.a("Manage connections", href=page_href(request, "/security")),
                     Form(
@@ -1066,6 +1069,26 @@ def _run_overview(request: Request, run: LiveDiagnosticRun | None, *, csrf_token
     return html.div(surface_card(Stack(*children, gap="md")), **attrs)
 
 
+def _diagnostic_compute_wait_label(run: LiveDiagnosticRun) -> str:
+    checks = diagnostic_checks_for_display(run)
+    for check in checks:
+        if not isinstance(check, dict) or check.get("status") != "running":
+            continue
+        if check.get("key") == "databricks.catalog" and check.get("code") == "compute_sql_starting":
+            return "Waiting for Databricks SQL readiness"
+        if check.get("key") == "databricks.compute" and check.get("code") == "compute_starting":
+            details = check.get("details")
+            kind = details.get("compute_kind") if isinstance(details, dict) else ""
+            return (
+                "Starting Databricks cluster"
+                if kind == "classic_cluster"
+                else "Starting Databricks SQL warehouse"
+                if kind == "warehouse"
+                else "Starting Databricks compute"
+            )
+    return ""
+
+
 def _run_announcement(run: LiveDiagnosticRun | None) -> str:
     if run is None:
         return ""
@@ -1082,6 +1105,9 @@ def _run_announcement(run: LiveDiagnosticRun | None) -> str:
                 "Cancellation requested. The current operation is stopping safely. "
                 f"{progress} {summary}."
             )
+        wait_label = _diagnostic_compute_wait_label(run)
+        if wait_label:
+            return f"{wait_label}… The remaining connection checks will run when it is ready. {progress} {summary}."
         phase = (
             "queued"
             if run.status == "queued"
@@ -1132,11 +1158,16 @@ def _run_checks(run: LiveDiagnosticRun | None, *, include_region: bool = True):
                     if status_value == "blocked"
                     else "The check has not completed."
                 )
+            badge_label = status_value.replace("_", " ")
+            if check.get("key") == "databricks.compute" and code == "compute_starting":
+                badge_label = "starting"
+            elif check.get("key") == "databricks.catalog" and code == "compute_sql_starting":
+                badge_label = "waiting for SQL"
             check_children: list[NodeLike] = [
                 Inline(
                     Text(check.get("label", "Diagnostic check")),
                     Badge(
-                        status_value.replace("_", " "),
+                        badge_label,
                         tone=_STATUS_TONES.get(status_value, "neutral"),
                     ),
                     gap="sm",
@@ -1152,6 +1183,23 @@ def _run_checks(run: LiveDiagnosticRun | None, *, include_region: bool = True):
                         Text(f"Database revision: {current} · expected: {expected}")
                     )
             details = check.get("details")
+            if check.get("key") == "databricks.compute" and isinstance(details, dict):
+                state = details.get("last_compute_state")
+                if state in {
+                    "RUNNING",
+                    "RESIZING",
+                    "PENDING",
+                    "STARTING",
+                    "RESTARTING",
+                    "STOPPED",
+                    "TERMINATED",
+                    "FAILED",
+                    "ERROR",
+                    "INTERNAL_ERROR",
+                    "DELETED",
+                    "UNKNOWN",
+                }:
+                    check_children.append(Text(f"Last observed compute state: {state}"))
             if isinstance(details, dict) and isinstance(details.get("pipeline_run_id"), str):
                 pipeline_status = details.get("pipeline_status")
                 if pipeline_status in {

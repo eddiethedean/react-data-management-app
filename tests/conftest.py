@@ -176,11 +176,12 @@ def make_user(access_app):
     from app.database import SessionLocal
     from app.models import Role, User, UserStatus, utcnow
     from app.security.passwords import PasswordService
+    from tests.helpers import USER_PASSWORD
 
     def factory(
         email: str,
         *,
-        password: str = "Aspen-Compass-64!River",
+        password: str = USER_PASSWORD,
         roles: tuple[str, ...] = ("user",),
         status: str = UserStatus.ACTIVE.value,
         verified: bool = True,

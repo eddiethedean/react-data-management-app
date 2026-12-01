@@ -2,5 +2,5 @@
 
 from __future__ import annotations
 
-APP_VERSION = "301126.0"
+APP_VERSION = "011226.0"
 __version__ = APP_VERSION

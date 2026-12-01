@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "access-registry"
-version = "301126.0"
+version = "011226.0"
 description = "Data Mover — saved pipelines with encrypted user-owned connection credentials (Hedron + HTMX UI)"
 readme = "README.md"
 license = "MIT"
@@ -54,7 +54,7 @@ dependencies = [
   "sqlalchemy>=2.0",
   "uvicorn[standard]>=0.32.0",
   "databricks-sdk>=0.50",
-  "databricks-sql-connector>=4.1.3",
+  "databricks-sql-connector>=4.6.0",
 ]
 
 [project.optional-dependencies]
@@ -119,6 +119,10 @@ exclude_lines = [
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.skylos]
+# Historical QA reproductions and archived migration code are evidence, not shipped source.
+exclude = ["artifacts", "docs/archive"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

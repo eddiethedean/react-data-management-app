@@ -3,16 +3,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import os
 import secrets
+import stat
 import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
 
 from pwdlib import PasswordHash
 from pwdlib.exceptions import PwdlibError
 
-from app.config import Settings
+from app.config import PASSWORD_BLOCKLIST_MAX_BYTES, Settings
 
 COMMON_PASSWORDS = {
     "123456789012345",
@@ -22,7 +23,6 @@ COMMON_PASSWORDS = {
     "qwertyqwertyqwerty",
     "welcome123456789",
 }
-DUMMY_PASSWORD = "constant-time-password-verification-value"
 
 
 class PasswordPolicyError(ValueError):
@@ -39,9 +39,22 @@ def normalize_password(password: str) -> str:
 def load_password_blocklist(path: str) -> frozenset[str]:
     if not path:
         return frozenset()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(  # skylos: ignore[SKY-D215] This is an operator-configured blocklist path from immutable application settings, not request data.
+        path, flags
+    )
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("PASSWORD_BLOCKLIST_PATH must identify a regular file")
+        if info.st_size > PASSWORD_BLOCKLIST_MAX_BYTES:
+            raise ValueError("PASSWORD_BLOCKLIST_PATH exceeds the 10 MiB size limit")
+        content = handle.read(PASSWORD_BLOCKLIST_MAX_BYTES + 1)
+    if len(content) > PASSWORD_BLOCKLIST_MAX_BYTES:
+        raise ValueError("PASSWORD_BLOCKLIST_PATH exceeds the 10 MiB size limit")
     values = {
         normalize_password(line.strip()).casefold()
-        for line in Path(path).read_text(encoding="utf-8").splitlines()
+        for line in content.decode("utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     }
     return frozenset(values)
@@ -95,10 +108,10 @@ class PasswordService:
     def verify(self, password: str, password_hash: str | None) -> bool:
         password = normalize_password(password)
         if len(password) > 128:
-            self.hash(DUMMY_PASSWORD)
+            self.hash(secrets.token_urlsafe(32))
             return False
         if not password_hash:
-            self.hash(DUMMY_PASSWORD)
+            self.hash(secrets.token_urlsafe(32))
             return False
         if password_hash.startswith("$argon2"):
             try:

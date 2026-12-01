@@ -49,6 +49,10 @@ def main() -> None:
         from app.schema import upgrade_schema
         from app.services.demo import seed_demo_connections
 
+        admin_password = os.environ.get("DOCS_PASSWORD")
+        if not admin_password:
+            raise RuntimeError("Set DOCS_PASSWORD to the generated local demo password.")
+
         original_inspect = FakeFoundryConnector.inspect_object
         original_prepare = FakePostgresConnector.prepare_destination
 
@@ -90,7 +94,7 @@ def main() -> None:
         FakePostgresConnector.prepare_destination = prepare
 
         upgrade_schema()
-        assert create_admin("docs@example.gov", "Quartz-Beacon-62!Harbor") == 0
+        assert create_admin("docs@example.gov", admin_password) == 0
         with SessionLocal() as db:
             user = db.scalar(select(User).where(User.email == "docs@example.gov"))
             assert user is not None

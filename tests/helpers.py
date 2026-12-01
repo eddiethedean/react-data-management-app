@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import secrets
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from hedron.testing import AdapterResponse, AppScenario
@@ -12,11 +13,11 @@ from app.database import SessionLocal
 from app.models import EmailOutbox
 
 ADMIN_EMAIL = "admin@example.gov"
-ADMIN_PASSWORD = "Tr0pic-Maple!River92"
-USER_PASSWORD = "Aspen-Compass-64!River"
-NEW_PASSWORD = "Quartz-Beacon-62!Harbor"
-ADVANA_TOKEN = "advana-secret-token-value-123456"
-MSS_TOKEN = "mss-secret-token-value-12345678"
+ADMIN_PASSWORD = f"Test!{secrets.token_urlsafe(24)}"
+USER_PASSWORD = f"Test!{secrets.token_urlsafe(24)}"
+NEW_PASSWORD = f"Test!{secrets.token_urlsafe(24)}"
+ADVANA_TOKEN = secrets.token_urlsafe(32)
+MSS_TOKEN = secrets.token_urlsafe(32)
 
 HX_FRAGMENT = {"HX-Request": "true", "Accept": "text/html"}
 

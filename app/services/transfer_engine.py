@@ -107,7 +107,7 @@ def _destination_row_count(destination, credentials, locator) -> int | None:
         return None
     try:
         value = destination.count_rows(credentials, locator)
-    except Exception:
+    except ConnectorError:
         return None
     return int(value) if value is not None else None
 
@@ -525,7 +525,7 @@ def _inspect_destination_schema(destination, credentials, locator) -> ObjectSche
         return None
     try:
         inspected = destination.inspect_object(credentials, locator)
-    except Exception:
+    except ConnectorError:
         return None
     return inspected if inspected.columns else None
 

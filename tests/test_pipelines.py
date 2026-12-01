@@ -49,7 +49,7 @@ def test_pipeline_destination_selection_uses_request_writer_policy(access_app) -
 
 def test_pipeline_workspace_renders_live_feedback_controls(client) -> None:
     web_login(client, next_path="/pipeline")
-    response = client.get("/pipeline")
+    response = client.get("/pipeline?configure=true")
 
     assert response.status_code == 200
     assert "Pipeline workspace" in response.text
@@ -75,8 +75,34 @@ def test_pipeline_workspace_renders_live_feedback_controls(client) -> None:
 
 
 def test_pipeline_workspace_only_lists_configured_connections(client, demo_connections) -> None:
+    with SessionLocal() as db:
+        prior_uses = set(
+            db.scalars(select(AuditEvent.id).where(AuditEvent.event_type == "api_token.used"))
+        )
+
     web_login(client, next_path="/pipeline")
-    response = client.get("/pipeline")
+    landing = client.get("/pipeline")
+    assert landing.status_code == 200
+    assert "4/4 connections ready" in landing.text
+    assert "Configure route" in landing.text
+    assert 'id="pipeline-form"' not in landing.text
+    with SessionLocal() as db:
+        assert (
+            set(db.scalars(select(AuditEvent.id).where(AuditEvent.event_type == "api_token.used")))
+            == prior_uses
+        )
+
+    response = client.get("/pipeline?configure=true")
+    with SessionLocal() as db:
+        uses = [
+            json.loads(event.detail)
+            for event in db.scalars(
+                select(AuditEvent).where(AuditEvent.event_type == "api_token.used")
+            )
+            if event.id not in prior_uses
+        ]
+    assert {event["provider"] for event in uses} == {"postgres", "mss"}
+    assert all(event["purpose"] == "catalog" for event in uses)
 
     assert response.status_code == 200
     assert "4/4 connections ready" in response.text
@@ -142,7 +168,7 @@ def test_pipeline_surface_exposes_metadata_capabilities_and_accessible_regions(
     client, demo_connections
 ) -> None:
     web_login(client, next_path="/pipeline")
-    response = client.get("/pipeline")
+    response = client.get("/pipeline?configure=true")
 
     assert response.status_code == 200
     assert "Route capabilities" in response.text
@@ -310,7 +336,7 @@ def test_pipeline_ui_creates_and_uses_a_new_foundry_dataset(client, demo_connect
         assert stored.validation_status == "untested"
 
     web_login(client, next_path="/pipeline")
-    page = client.get("/pipeline")
+    page = client.get("/pipeline?configure=true")
     assert "Create Foundry dataset" in page.text
 
     created = client.post(
@@ -770,7 +796,8 @@ def test_pipeline_can_create_a_named_destination_table(client, demo_connections)
         assert pipeline.destination_table == "mission_objects_daily"
 
     refreshed = client.get("/pipeline")
-    assert 'data-catalog-table="mission_objects_daily"' in refreshed.text
+    assert "mission_objects_daily" in refreshed.text
+    assert "Create reporting table" in refreshed.text
 
 
 def test_pipeline_can_save_an_enter_committed_destination_table(client, demo_connections) -> None:
@@ -992,7 +1019,7 @@ def test_pipeline_live_writer_flags_select_a_valid_initial_route(
     monkeypatch.setattr(settings, "pipeline_enable_databricks_writer", False)
     request_settings_override(settings)
     web_login(client, next_path="/pipeline")
-    response = client.get("/pipeline")
+    response = client.get("/pipeline?configure=true")
     assert response.status_code == 200
     source = _pipeline_select(response.text, "pipeline-source-select")
     target = _pipeline_select(response.text, "pipeline-target-select")
@@ -1118,7 +1145,7 @@ def test_pipeline_exposes_swap_direction_and_dynamic_write_mode_refresh(
     client, demo_connections
 ) -> None:
     web_login(client, next_path="/pipeline")
-    response = client.get("/pipeline")
+    response = client.get("/pipeline?configure=true")
 
     assert response.status_code == 200
     assert 'data-pipeline-swap="true"' in response.text

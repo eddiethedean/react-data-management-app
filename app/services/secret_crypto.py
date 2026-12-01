@@ -81,11 +81,24 @@ class CredentialEnvelope:
             raise CredentialEnvelopeError("The credential encryption key is unavailable.")
         aad = CredentialEnvelope.associated_data(stored.user_id, stored.id, stored.provider)
         try:
-            data_key = AESGCM(master_key).decrypt(
-                decode(stored.key_nonce),
-                decode(stored.encrypted_data_key),
-                aad + b":data-key:" + stored.master_key_id.encode(),
-            )
+            key_nonce = decode(stored.key_nonce)
+            encrypted_key = decode(stored.encrypted_data_key)
+            key_aad = aad + b":data-key:" + stored.master_key_id.encode()
+            try:
+                data_key = AESGCM(master_key).decrypt(key_nonce, encrypted_key, key_aad)
+            except InvalidTag:
+                # Older disposable demo databases used a public all-zero v1 key.
+                # The intermediate local build also used a private random v1 key.
+                # Read the historical format only with the new demo key ring;
+                # never authorize that key for encryption or for real deployments.
+                if not (
+                    settings.app_env == "development"
+                    and settings.is_demo_mode
+                    and settings.api_token_active_key_id == "development-v2"
+                    and stored.master_key_id == "development-v1"
+                ):
+                    raise
+                data_key = AESGCM(bytes(32)).decrypt(key_nonce, encrypted_key, key_aad)
             plaintext = AESGCM(data_key).decrypt(
                 decode(stored.nonce),
                 decode(stored.ciphertext),

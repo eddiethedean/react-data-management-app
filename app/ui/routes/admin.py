@@ -707,7 +707,7 @@ def register_admin_routes(app: Hedron, fragment_router: HedronRouter) -> None:
             page_heading(
                 "Administration",
                 "Audit activity",
-                "Security-relevant actions recorded by the application.",
+                "Security activity and application errors recorded by Data Mover.",
                 ui.audit_match_count(total),
             ),
             surface_card(

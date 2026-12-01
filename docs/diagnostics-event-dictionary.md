@@ -11,7 +11,7 @@ placeholder values.
 
 | Event | Level | Required fields | Optional fields | Traceback |
 |---|---|---|---|---|
-| `http.request.completed` | INFO or ERROR by response status | `event`, `outcome`, `request_id`, `reference_id`, `method`, `path`, `status`, `duration_ms` | `user_id`, `run_id` | No |
+| `http.request.completed` | INFO or ERROR by response status | `event`, `outcome`, `request_id`, `reference_id`, `method`, `path`, `status`, `duration_ms` | `user_id`, `run_id`, `error_code`, `exception_type`, `validation_error_count`, `validation_error_types`, `validation_missing_fields` | No |
 | `http.request.failed` | ERROR | `event`, `outcome`, `request_id`, `reference_id`, `method`, `path`, `status`, `duration_ms`, `exception_type`, `traceback` | `run_id` | Yes, redacted |
 | `pipeline.run.unexpected_failure` | ERROR | `event`, `outcome`, `reference_id`, `run_id`, `user_id`, `operation`, `exception_type`, `traceback` | None | Yes, redacted |
 | `auth.login.rejected` | ERROR | `event`, `outcome`, `error_code`, `reference_id`, `operation`, `exception_type` | `user_id` | No |
@@ -25,7 +25,8 @@ placeholder values.
 | `security.rate_limited` | ERROR | `event`, `outcome`, `error_code`, `reference_id`, `operation`, `retryable`, `retry_after_seconds`, `limit_dimension` | `user_id` | No |
 | `connection.test.completed` | INFO | `event`, `outcome`, `reference_id`, `provider`, `operation`, `duration_ms` | `user_id` | No |
 | `connection.test.failed` | ERROR | `event`, `outcome`, `error_code`, `reference_id`, `provider`, `operation`, `retryable`, `duration_ms` | `http_status`, `provider_correlation_id`, `sqlstate`, `exception_type`, `traceback`, `user_id` | Unexpected traces are redacted |
-| `diagnostic.check.failed` | ERROR | `event`, `outcome`, `reference_id`, `run_id`, `user_id`, `provider`, `operation`, `stage`, `error_code`, `exception_type` | None | No |
+| `diagnostic.check.failed` | ERROR | `event`, `outcome`, `reference_id`, `run_id`, `user_id`, `provider`, `operation`, `stage`, `error_code`, `exception_type` | `http_status`, `sqlstate`, `provider_correlation_id`, `traceback` | Redacted when available |
+| `email.delivery.failed` | ERROR | `event`, `outcome`, `reference_id`, `operation`, `error_code`, `attempt`, `retryable`, `exception_type` | `smtp_status`, `traceback` | Redacted when available |
 | `connection.save.failed` | ERROR | `event`, `outcome`, `error_code`, `reference_id`, `provider`, `operation`, `exception_type` | `user_id` | No |
 | `connection.save_test.failed` | ERROR | `event`, `outcome`, `error_code`, `reference_id`, `provider`, `operation`, `exception_type` | `user_id` | No |
 | `pipeline.preflight.rejected` | ERROR | `event`, `outcome`, `error_code`, `reference_id`, `operation`, `reason_code` | None | No |

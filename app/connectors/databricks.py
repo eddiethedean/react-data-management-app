@@ -24,11 +24,14 @@ import httpx2
 import polars as pl
 from databricks import sql
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.config import Config
 from databricks.sdk.errors import NotFound
 from databricks.sdk.service.sql import QueryFilter, TimeRange
+from databricks.sql.exc import MaxRetryDurationError, RequestError
 from databricks.sql.parameters import (
     TimestampNTZParameter,  # pyright: ignore[reportPrivateImportUsage]
 )
+from urllib3.exceptions import TimeoutError as UrllibTimeoutError
 
 from app.config import Settings
 from app.connectors.base import (
@@ -44,6 +47,7 @@ from app.connectors.base import (
     TransferBatch,
     bounded_frame_batches,
 )
+from app.connectors.databricks_budget import current_databricks_budget
 from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.connectors.locators import (
     DatabricksAppendPolicy,
@@ -61,12 +65,21 @@ from app.domain.token_expiry import TokenExpiry
 
 log = logging.getLogger(__name__)
 
-_SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-_SAFE_MARKER = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _BATCH_INSERT_ROWS = 500
 _MAX_CATALOG_ENTRIES = 10_000
 _TOKEN_METADATA_TIMEOUT_SECONDS = 2.0
 _MAX_TOKEN_METADATA_BYTES = 1024 * 1024
+
+
+def _cleanup_quietly(operation: Callable[[], Any]) -> None:
+    """Attempt provider cleanup without hiding the original operation's failure."""
+
+    try:
+        operation()
+    except Exception as exc:
+        log.debug("Databricks cleanup failed (%s)", type(exc).__name__)
+
+
 _SQL_TYPES: dict[str, str] = {
     "string": "String",
     "varchar": "String",
@@ -164,9 +177,15 @@ class DatabricksConnector:
         except Exception as exc:
             raise _provider_error(exc, "connection validation") from None
         sql_ready = state in {"RUNNING", "RESIZING"}
-        expiry = self._token_expiry(
-            workspace, str(credentials["token"]), transport=self._token_metadata_transport
-        )
+        # Optional token metadata is not part of the diagnostic readiness probe.
+        budget = current_databricks_budget()
+        if budget is not None:
+            budget.remaining()
+            expiry = TokenExpiry()
+        else:
+            expiry = self._token_expiry(
+                workspace, str(credentials["token"]), transport=self._token_metadata_transport
+            )
         return ConnectionHealth(
             status="connected",
             message=(
@@ -269,6 +288,9 @@ class DatabricksConnector:
                     "Compute is already changing state. Check readiness again before starting it.",
                     retryable=True,
                 )
+            budget = current_databricks_budget()
+            if budget is not None:
+                budget.remaining()
             if compute_kind == "classic_cluster":
                 workspace.clusters.start(cluster_id=str(credentials["compute_id"]))
             else:
@@ -283,7 +305,8 @@ class DatabricksConnector:
         """List accessible Unity Catalog catalog/schema pairs with a hard cap."""
 
         with self._sql_cursor(credentials) as cursor:
-            cursor.execute(
+            self._execute_catalog_query(
+                cursor,
                 "SELECT catalog_name, schema_name "
                 "FROM system.information_schema.schemata "
                 "WHERE catalog_name <> 'system' "
@@ -335,7 +358,7 @@ class DatabricksConnector:
             "WHERE table_schema = ? ORDER BY table_name LIMIT ? OFFSET ?"
         )
         with self._sql_cursor(credentials) as sql_cursor:
-            sql_cursor.execute(query, [schema, 101, offset])
+            self._execute_catalog_query(sql_cursor, query, [schema, 101, offset])
             rows = sql_cursor.fetchall()
         page_rows = rows[:100]
         items: list[RemoteObject] = []
@@ -363,6 +386,28 @@ class DatabricksConnector:
         next_offset = offset + 100
         next_cursor = str(next_offset) if len(rows) > 100 else None
         return CatalogPage(items=tuple(items), cursor=next_cursor)
+
+    def _execute_catalog_query(self, cursor: Any, query: str, parameters: list[Any]) -> None:
+        budget = current_databricks_budget()
+        if budget is None:
+            cursor.execute(query, parameters)
+            return
+        # A synchronous execute may poll a running query indefinitely. The
+        # diagnostic path owns the read-only query and can cancel it safely.
+        budget.remaining()
+        try:
+            cursor.execute_async(query, parameters)
+            while True:
+                budget.remaining()
+                if not cursor.is_query_pending():
+                    break
+                self._sleep(min(0.25, budget.remaining()))
+            budget.remaining()
+            cursor.get_async_execution_result()
+            budget.remaining()
+        except Exception:
+            _cleanup_quietly(cursor.cancel)
+            raise
 
     def inspect_object(self, credentials: Mapping[str, str], locator: Locator) -> ObjectSchema:
         selected = _databricks_locator(locator)
@@ -499,19 +544,10 @@ class DatabricksConnector:
             raise _provider_error(exc, "source extraction") from None
         finally:
             if sql_cursor is not None:
-                try:
-                    sql_cursor.cancel()
-                except Exception:
-                    pass
-                try:
-                    sql_cursor.close()
-                except Exception:
-                    pass
+                _cleanup_quietly(sql_cursor.cancel)
+                _cleanup_quietly(sql_cursor.close)
             if connection is not None:
-                try:
-                    connection.close()
-                except Exception:
-                    pass
+                _cleanup_quietly(connection.close)
 
     def prepare_destination(
         self,
@@ -576,8 +612,11 @@ class DatabricksConnector:
                     run_id=run_id,
                     error=safe_error,
                 )
-            except Exception:
-                pass
+            except Exception as cleanup_exc:
+                log.debug(
+                    "Databricks publication event cleanup failed (%s)",
+                    type(cleanup_exc).__name__,
+                )
             raise _provider_error(exc, "private staging creation", destination=True) from None
         _record_publication_event(
             credentials,
@@ -737,8 +776,12 @@ class DatabricksConnector:
                         run_id=operation_id,
                         error=uncertain,
                     )
-                except Exception:
-                    pass
+                except Exception as event_exc:
+                    log.warning(
+                        "Databricks publication uncertainty event could not be recorded (%s)",
+                        type(event_exc).__name__,
+                        extra={"run_id": operation_id},
+                    )
                 raise ConnectorError(
                     TransferErrorCode.PUBLISH_UNCERTAIN,
                     "Databricks publication was submitted but its outcome could not be confirmed. Review the destination before retrying.",
@@ -755,8 +798,13 @@ class DatabricksConnector:
         try:
             with self._sql_cursor(state.credentials) as cursor:
                 cursor.execute(f"DROP TABLE IF EXISTS {state.staging_name}")
-        except Exception:
+        except Exception as exc:
             cleanup_pending = True
+            log.warning(
+                "Databricks staging-table cleanup failed (%s)",
+                type(exc).__name__,
+                extra={"run_id": operation_id},
+            )
         try:
             _record_publication_event(
                 state.credentials,
@@ -897,8 +945,8 @@ class DatabricksConnector:
                     run_id=run_id,
                     error=error,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Databricks publication event cleanup failed (%s)", type(exc).__name__)
             return AbortResult.UNCERTAIN
         try:
             with self._sql_cursor(state.credentials) as cursor:
@@ -917,8 +965,8 @@ class DatabricksConnector:
                     run_id=run_id,
                     error=safe_error,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Databricks publication event cleanup failed (%s)", type(exc).__name__)
             return AbortResult.UNCERTAIN
         _record_publication_event(
             state.credentials,
@@ -1045,15 +1093,9 @@ class DatabricksConnector:
             raise _provider_error(exc, "SQL operation") from None
         finally:
             if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
+                _cleanup_quietly(cursor.close)
             if connection is not None:
-                try:
-                    connection.close()
-                except Exception:
-                    pass
+                _cleanup_quietly(connection.close)
 
     def _open_sql(
         self,
@@ -1079,6 +1121,13 @@ class DatabricksConnector:
             }
             if query_tags:
                 options["query_tags"] = dict(query_tags)
+            budget = current_databricks_budget()
+            if budget is not None:
+                options.update(
+                    _socket_timeout=budget.socket_timeout(),
+                    _retry_stop_after_attempts_count=1,
+                    _retry_stop_after_attempts_duration=max(1.0, budget.remaining()),
+                )
             return self._sql_connect(**options)
         except Exception as exc:
             raise _provider_error(exc, "SQL connection") from None
@@ -1112,6 +1161,18 @@ class DatabricksConnector:
                 TransferErrorCode.ENDPOINT_BLOCKED,
                 "The saved Databricks workspace is not approved by the current operator policy.",
                 retryable=False,
+            )
+        budget = current_databricks_budget()
+        if budget is not None:
+            return self._workspace_client_factory(
+                config=Config(
+                    host=workspace_url,
+                    token=str(credentials["token"]),
+                    auth_type="pat",
+                    product="DataMover",
+                    http_timeout_seconds=budget.socket_timeout(),
+                    retry_timeout_seconds=1,
+                )
             )
         return self._workspace_client_factory(
             host=workspace_url,
@@ -1625,7 +1686,29 @@ def _provider_error(
     exception: Exception, operation: str, *, destination: bool = False
 ) -> ConnectorError:
     status = getattr(exception, "status_code", None) or getattr(exception, "http_status", None)
+    # The SQL DB-API driver reports the HTTP status in RequestError.context,
+    # unlike the Workspace SDK. Use only the typed numeric status, never the
+    # provider's raw error message or arbitrary exception context.
+    if status is None and isinstance(exception, RequestError):
+        candidate = exception.context.get("http-code")
+        if (
+            isinstance(candidate, int)
+            and not isinstance(candidate, bool)
+            and 100 <= candidate <= 599
+        ):
+            status = candidate
     name = type(exception).__name__.casefold()
+    # Retry exhaustion can be wrapped by the SQL HTTP layer without an HTTP
+    # response. Classify typed timeout/exhaustion causes, not arbitrary messages.
+    retry_exhausted = False
+    cause: BaseException | None = exception
+    for _ in range(8):
+        if cause is None:
+            break
+        if isinstance(cause, (MaxRetryDurationError, TimeoutError, UrllibTimeoutError)):
+            retry_exhausted = True
+            break
+        cause = cause.__cause__ or cause.__context__
     # The SDK exposes some errors as subclasses (e.g. ResourceDoesNotExist)
     # without carrying an HTTP status.
     missing = isinstance(exception, NotFound) or status == 404 or "notfound" in name
@@ -1643,7 +1726,7 @@ def _provider_error(
         else TransferErrorCode.DESTINATION_CONFLICT
         if destination and (status == 409 or "alreadyexists" in name or "conflict" in name)
         else TransferErrorCode.CONNECTION_TIMEOUT
-        if "timeout" in name
+        if retry_exhausted or "timeout" in name
         else TransferErrorCode.PROVIDER_UNAVAILABLE
         if (status and status >= 500) or name in {"connectionerror", "chunkedencodingerror"}
         else TransferErrorCode.INTERNAL_ERROR

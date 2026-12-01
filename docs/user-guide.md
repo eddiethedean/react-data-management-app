@@ -40,7 +40,7 @@ entering real credentials.
    connection check automatically; submitting an identical bundle does not retest it.
 3. Review the result on **Connections → Status**. Select **Test connection** whenever you want to
    repeat the check without changing credentials.
-4. Open **Pipeline → Route setup**, choose a source and destination, and select existing objects or
+4. Open **Pipeline → Route setup → Configure route**, choose a source and destination, and select existing objects or
    create a new destination table or Foundry file name.
 5. Name and save the pipeline. Saving makes the route reusable and enables **Run transfer**.
 6. Select **Run transfer** to enqueue a durable run, then open **Live transfer** to follow persisted
@@ -173,8 +173,10 @@ warnings illustrate saved dates and do not verify real token validity.*
 The Pipeline page starts with a three-step **Connect → Configure → Run** summary, followed by
 three task tabs:
 
-- **Route setup** contains the route name, write mode, source and destination selectors, schema and
-  row-count preview, save/run actions, and provider capability details.
+- **Route setup** shows saved connection readiness. Select **Configure route** to load the route editor,
+  including the route name, write mode, source and destination selectors, schema and row-count preview,
+  save/run actions, and provider capability details. Signing in and viewing the workspace do not
+  access saved provider credentials.
 - **Live transfer** contains the current or most recent run, stage progress, metrics, schema
   comparison, and persisted worker events.
 - **Saved routes** contains reusable pipelines that you can load or run again.
@@ -426,6 +428,21 @@ Set `PIPELINE_ENABLE_DATABRICKS=false` before `make demo` to omit this connectio
   invitation email when the inviter has an email address.
 - Administrators can use **Audit log** to review application-wide events, including connection,
   CSV, pipeline, authentication, and account-management changes.
+
+### Review application errors
+
+Open **Admin → Audit log** and select **Errors only**. This shows new application and provider
+failures, rejected operations, blocked transfers, and uncertain outcomes alongside the normal
+audit history. Open **View error details** to see the reference ID, time, operation, provider,
+run and request identifiers, error code, and available diagnostic facts such as SQLSTATE, HTTP
+status, retryability, and exception stack locations. Select **Copy error details** to share the
+structured report with the support team. You can paste a support reference or run ID into
+**Event type or reference** to find its records.
+
+Reports omit submitted values, provider response bodies, credentials, and arbitrary exception
+messages. The application database stores these records after the operation finishes; if that
+database is unavailable or the process is interrupted before persistence, operators should
+consult the Posit deployment logs using the same reference ID instead.
 
 ### Make an existing user an administrator
 

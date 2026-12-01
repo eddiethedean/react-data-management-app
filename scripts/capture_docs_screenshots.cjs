@@ -8,12 +8,15 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const { execFileSync } = require('node:child_process');
 
-const base = process.env.DOCS_BASE_URL || 'http://127.0.0.1:8878';
+const base = process.env.DOCS_BASE_URL;
+const password = process.env.DOCS_PASSWORD;
 const output = path.resolve(__dirname, '../docs/screenshots');
 const captures = [];
 const errors = [];
 
 async function main() {
+  if (!base) throw new Error('Set DOCS_BASE_URL to the isolated demo URL before capturing');
+  if (!password) throw new Error('Set DOCS_PASSWORD to the generated local demo password');
   if (!['127.0.0.1', 'localhost'].includes(new URL(base).hostname)) throw new Error('Use an isolated loopback demo');
   const browser = await chromium.launch({ headless: true });
   try {
@@ -45,13 +48,14 @@ async function main() {
       await capture(mode === 'dark' ? 'login.jpg' : 'login-light.jpg', `${mode} sign in; synthetic offline demo`);
     }
     await page.locator('[name=email]').fill(process.env.DOCS_EMAIL || 'docs@example.gov');
-    await page.locator('[name=password]').fill(process.env.DOCS_PASSWORD || 'Quartz-Beacon-62!Harbor');
+    await page.locator('[name=password]').fill(password);
     await page.getByRole('button', { name: 'Continue to workspace', exact: true }).click();
     await page.waitForURL(url => url.pathname !== '/login');
     const footer = await page.locator('footer.hedron-app-footer').innerText();
     if (!footer.includes('Transfers are simulated')) throw new Error('Refusing to capture a live environment');
     const appVersion = footer.match(/Version ([\d.]+)/)[1];
     await page.goto(`${base}/pipeline`);
+    await page.getByRole('button', { name: 'Configure route', exact: true }).click();
     await page.getByRole('tab', { name: 'Route setup', exact: true }).click();
     await page.locator('[name=destination_provider]').selectOption('databricks');
     await page.waitForFunction(() => document.querySelector('[name=destination_schema]')?.selectedOptions[0]?.textContent.includes('analytics'));

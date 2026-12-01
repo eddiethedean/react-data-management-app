@@ -17,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.dml import UpdateBase
 
 T = TypeVar("T")
 
@@ -45,14 +46,15 @@ def insert_for(db: Session, table: Any) -> Any:
     return sqlite_insert(table)
 
 
-def execute_dml(db: Session, statement: Any) -> CursorResult[Any]:
+def execute_dml(db: Session, statement: UpdateBase) -> CursorResult[Any]:
     """Execute a SQLAlchemy DML statement and return the cursor result."""
-    return db.execute(statement)  # type: ignore[return-value]
+    # SQLAlchemy UpdateBase renders values as bound parameters, never interpolated SQL text.
+    return db.execute(statement)  # type: ignore[return-value]  # skylos: ignore[SKY-D211] Typed SQLAlchemy DML statement with bound values; request data only appears in value bindings.
 
 
 def scalar_returning(
     db: Session,
-    statement: Any,
+    statement: UpdateBase,
     returning_column: Any,
     *,
     fallback: Callable[[], T | None],

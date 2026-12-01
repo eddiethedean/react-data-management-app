@@ -46,7 +46,15 @@ or superseded workers cannot renew ownership, and heartbeat work stops before th
   deployment.
 - This story does not write to source or destination data. Databricks diagnostics can request
   startup when the saved connection permits automatic startup and the deployment has verified its
-  startup contract. It reports when compute cannot start or does not become ready in time.
+  startup contract. When compute is stopped, the run shows **Starting Databricks cluster** (or
+  SQL warehouse) and waits for readiness rather than completing with gaps immediately. If compute
+  is already starting, the suite waits without sending a duplicate start. Temporary readiness
+  errors and warming SQL endpoints are retried within the configured startup and suite deadlines.
+  Diagnostic provider requests use short network timeouts, and pending catalog queries are
+  cancelled when their probe budget expires. Ordinary transfer timeouts are unchanged.
+  The SQL and catalog checks run after compute becomes ready. If automatic startup is not enabled
+  for the saved connection, the result tells the administrator how to enable it. Cancellation
+  stops diagnostic observation; it does not stop the provider compute.
 - The report omits credentials and raw data values. Share the report and its support references,
   not copied secrets or customer records.
 - A passing check describes connectivity at the time it ran. Provider permissions or network

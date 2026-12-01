@@ -23,8 +23,7 @@ services:
       PWB_LICENSE: ${PWB_LICENSE:?Set PWB_LICENSE in .env}
       PWB_TESTUSER: ${PWB_TESTUSER:-posit}
       # Must be ≥8 chars and must not contain the username (PAM policy in the image).
-      # Compose requires $$ to preserve the literal $ in the default password.
-      PWB_TESTUSER_PASSWD: ${PWB_TESTUSER_PASSWD:-Xk9#mQ2$$vL8!nR4p}
+      PWB_TESTUSER_PASSWD: ${PWB_TESTUSER_PASSWD:?Run docker/workbench-compose.sh so a test password is generated}
       # Reduce launcher flakiness in local smoke tests.
       PWB_LAUNCHER: ${PWB_LAUNCHER:-false}
     volumes:
@@ -53,11 +52,11 @@ services:
       APP_NAME: Data Mover
       PUBLIC_BASE_URL: http://127.0.0.1:8787/s/docker-session/p/8000
       DATABASE_URL: sqlite:////data/access-registry.db
-      JWT_SECRET: workbench-docker-jwt-secret-at-least-32-bytes!!
-      SESSION_PEPPER: workbench-docker-session-pepper-32-bytes!
-      CSRF_SECRET: workbench-docker-csrf-secret-at-least-32b!
-      API_TOKEN_ENCRYPTION_KEYS: '{"development-v1":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}'
-      API_TOKEN_ACTIVE_KEY_ID: development-v1
+      JWT_SECRET: ${JWT_SECRET:?Run docker/workbench-compose.sh so development secrets are generated}
+      SESSION_PEPPER: ${SESSION_PEPPER:?Run docker/workbench-compose.sh so development secrets are generated}
+      CSRF_SECRET: ${CSRF_SECRET:?Run docker/workbench-compose.sh so development secrets are generated}
+      API_TOKEN_ENCRYPTION_KEYS: ${API_TOKEN_ENCRYPTION_KEYS:?Run docker/workbench-compose.sh so development keys are generated}
+      API_TOKEN_ACTIVE_KEY_ID: ${API_TOKEN_ACTIVE_KEY_ID:-development-v1}
       AUTHENTICATION_MODE: local_password
       COOKIE_SECURE: "false"
       ALLOWED_EMAIL_DOMAINS: example.gov,example.mil,socom.mil
@@ -68,9 +67,9 @@ services:
       RATE_LIMIT_LOGIN_PER_ACCOUNT: "100"
       RATE_LIMIT_REGISTRATION_PER_SOURCE: "50"
       RATE_LIMIT_RESET_PER_SOURCE: "50"
-      # Seeded admin for real credential login tests (override via .env if desired).
+      # Seeded admin for local credential login tests.
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.gov}
-      ADMIN_BOOTSTRAP_PASSWORD: ${ADMIN_BOOTSTRAP_PASSWORD:-Tr0pic-Maple!River92}
+      ADMIN_BOOTSTRAP_PASSWORD: ${ADMIN_BOOTSTRAP_PASSWORD:?Run docker/workbench-compose.sh so an admin password is generated}
       # Public origin used for scheme-absolute Locations (must not be path-absolute).
       RS_SERVER_URL: http://127.0.0.1:8787/
       HEDRON_WORKBENCH_MOUNT: /s/docker-session/p/8000

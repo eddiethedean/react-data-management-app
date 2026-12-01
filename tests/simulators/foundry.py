@@ -6,6 +6,7 @@ are octet-stream, so those two routes are FastAPI overlays on the same app.
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Annotated, Any
@@ -21,7 +22,7 @@ from tests.simulators.auth import BearerTokenMiddleware
 from tests.simulators.http import serve_asgi
 from tests.simulators.links import FromFoundryFileList, load_fixture
 
-FOUNDRY_TOKEN = "test-foundry-token-value"
+FOUNDRY_TOKEN = secrets.token_urlsafe(32)
 FOUNDRY_DATASET = "ri.foundry.main.dataset.example"
 DEFAULT_CSV = b"event_id,unit_name\n1,Alpha\n"
 

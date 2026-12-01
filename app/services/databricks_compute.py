@@ -100,6 +100,7 @@ def request_compute_start(
     lease_token: str = "",
     require_opt_in: bool = False,
     before_start: Callable[[], None] | None = None,
+    on_uncertain: Callable[[ConnectorError], None] | None = None,
 ) -> dict[str, str]:
     """Persist and submit one explicit or consented, deduplicated start request."""
 
@@ -248,6 +249,8 @@ def request_compute_start(
                 TransferErrorCode.RATE_LIMITED,
             }:
                 record_start_uncertain(db, attempt_id=attempt.id, error=exc)
+                if on_uncertain is not None:
+                    on_uncertain(exc)
                 return {
                     "outcome": "start_uncertain",
                     "state": attempt.last_state,

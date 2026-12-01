@@ -23,7 +23,7 @@ DEMO_WORKBENCH_URL="${HEDRON_WORKBENCH_PUBLIC_BASE_URL:-${FASTAPI_WORKBENCH_PUBL
 DEMO_REQUEST_DISCOVERY="false"
 DEMO_RSERVER_URL_BIN="${DEMO_RSERVER_URL_BIN:-}"
 DEMO_ADMIN_EMAIL="${DEMO_ADMIN_EMAIL:-demo@example.gov}"
-DEMO_ADMIN_PASSWORD="${DEMO_ADMIN_PASSWORD:-Orbit-Copper!Trail-47}"
+DEMO_ADMIN_PASSWORD="${DEMO_ADMIN_PASSWORD:-$("${PYTHON_BIN}" -m app.local_secrets demo-password)}"
 
 if [[ -z "${DEMO_RSERVER_URL_BIN}" ]]; then
   if command -v rserver-url >/dev/null 2>&1; then
@@ -70,13 +70,16 @@ export PIPELINE_ENABLE_DATABRICKS="${PIPELINE_ENABLE_DATABRICKS:-true}"
 export APP_NAME="Data Mover"
 export PUBLIC_BASE_URL="${DEMO_PUBLIC_URL}"
 export DATABASE_URL="${DEMO_DATABASE_URL:-sqlite:///./data-mover-demo.db}"
-export JWT_SECRET="${JWT_SECRET:-data-mover-local-demo-jwt-secret-2026-08-13}"
-export SESSION_PEPPER="${SESSION_PEPPER:-data-mover-local-demo-session-pepper-2026-08-13}"
-export CSRF_SECRET="${CSRF_SECRET:-data-mover-local-demo-csrf-secret-2026-08-13}"
+export JWT_SECRET="${JWT_SECRET:-$("${PYTHON_BIN}" -c 'import secrets; print(secrets.token_urlsafe(48))')}"
+export SESSION_PEPPER="${SESSION_PEPPER:-$("${PYTHON_BIN}" -c 'import secrets; print(secrets.token_urlsafe(48))')}"
+export CSRF_SECRET="${CSRF_SECRET:-$("${PYTHON_BIN}" -c 'import secrets; print(secrets.token_urlsafe(48))')}"
 if [[ -z "${API_TOKEN_ENCRYPTION_KEYS:-}" ]]; then
-  export API_TOKEN_ENCRYPTION_KEYS='{"development-v1":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}'
+  export API_TOKEN_ENCRYPTION_KEYS="$("${PYTHON_BIN}" -m app.local_secrets api-token-key-ring)"
+  case "${API_TOKEN_ACTIVE_KEY_ID:-development-v2}" in
+    development-v1|development-v2) export API_TOKEN_ACTIVE_KEY_ID=development-v2 ;;
+    *) echo "A custom API_TOKEN_ACTIVE_KEY_ID requires API_TOKEN_ENCRYPTION_KEYS." >&2; exit 2 ;;
+  esac
 fi
-export API_TOKEN_ACTIVE_KEY_ID="${API_TOKEN_ACTIVE_KEY_ID:-development-v1}"
 export AUTHENTICATION_MODE="local_password"
 export COOKIE_SECURE="false"
 export COOKIE_PATH="auto"

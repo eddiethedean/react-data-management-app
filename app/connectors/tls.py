@@ -34,7 +34,7 @@ def ssl_context_for_bundle(ca_bundle: str) -> ssl.SSLContext:
 def apply_internal_ca_fix() -> bool:
     """Call the deployment CA helper once if it is installed. Returns whether it ran."""
     try:
-        import socom_ca_fix  # type: ignore[import-not-found]
+        import socom_ca_fix  # type: ignore[import-not-found]  # skylos: ignore[SKY-D223] Optional NIPR-only helper is injected by the deployment image and is intentionally not a public PyPI dependency.
     except ImportError:
         return False
     adder = getattr(socom_ca_fix, "add_nipr_ca", None)

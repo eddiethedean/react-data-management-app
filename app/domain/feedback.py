@@ -1,5 +1,4 @@
 """Framework-neutral feedback and troubleshooting values.
-
 The application produces one outcome for an operation.  The browser and the
 diagnostic logger intentionally project that outcome differently: the browser
 gets safe, actionable copy while logs retain structured troubleshooting facts.
@@ -85,20 +84,3 @@ class FeedbackOutcome:
     @property
     def has_action(self) -> bool:
         return self.action != FeedbackAction.NONE
-
-    def with_reference(
-        self, reference_id: str, *, kind: ReferenceKind | None = None
-    ) -> FeedbackOutcome:
-        return FeedbackOutcome(
-            code=self.code,
-            severity=self.severity,
-            title=self.title,
-            message=self.message,
-            action=self.action,
-            action_label=self.action_label,
-            retryable=self.retryable,
-            data_impact=self.data_impact,
-            field_errors=dict(self.field_errors),
-            reference_kind=kind or self.reference_kind,
-            reference_id=reference_id,
-        )

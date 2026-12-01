@@ -40,7 +40,7 @@ that want reusable composition without a Node.js build pipeline.
 python -m venv /tmp/hedron-016-smoke
 source /tmp/hedron-016-smoke/bin/activate
 python -m pip install --upgrade pip
-python -m pip install hedron==0.16.0 hedron-posit==0.16.0
+python -m pip install hedron==1.1.3 hedron-posit==1.0.11
 python - <<'PY'
 import hedron
 import hedron_posit
@@ -49,6 +49,10 @@ print(hedron.__version__)
 print(hedron_posit.__version__)
 PY
 ```
+
+The published package versions do not share the proposed product tag. The pair above is the
+compatible pair recorded in this repository's dependency lock; replace it only after verifying
+that a future pair exists on PyPI and passes the clean-install check.
 
 ## Release checklist
 

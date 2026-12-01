@@ -1,5 +1,11 @@
 # Changelog
 
+## [011226.0] — 2026-12-01
+
+### Changed
+
+- Bumped the application version to `011226.0`.
+
 ## [301126.0] — 2026-11-30
 
 ### Changed

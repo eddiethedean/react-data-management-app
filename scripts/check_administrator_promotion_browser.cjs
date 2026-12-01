@@ -371,9 +371,14 @@ async function main() {
   let browser;
   try {
     const base = await waitForBase(server);
+    const fixtureUrl = new URL(base);
+    assert.equal(fixtureUrl.protocol, 'http:');
+    assert.equal(fixtureUrl.hostname, '127.0.0.1');
+    assert.match(fixtureUrl.port, /^\d+$/);
+    const readyUrl = new URL('/ready', fixtureUrl);
     let ready = false;
     for (let attempt = 0; !ready && attempt < 50; attempt++) {
-      try { ready = (await fetch(`${base}/ready`, { signal: AbortSignal.timeout(500) })).ok; } catch { /* startup */ }
+      try { ready = (await fetch(readyUrl, { signal: AbortSignal.timeout(500) })).ok; } catch { ready = false; } // skylos: ignore[SKY-D216] URL is fixed to the loopback fixture's validated origin above.
       if (!ready) await delay(100);
     }
     assert.equal(ready, true, 'Fixture did not become ready');

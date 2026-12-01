@@ -25,6 +25,7 @@ from app.infrastructure.persistence.database import (
     session_factory_implementation_matches,
 )
 from app.infrastructure.runtime import ExecutionRuntime, RuntimeAdmissionError
+from app.operational_errors import log_background_exception
 
 SessionFactory = Callable[[], AbstractContextManager]
 
@@ -633,14 +634,6 @@ def schedule_pipeline_run(
         background_tasks.add_task(process_pipeline_run_background, resolved_runtime, run_id)
 
 
-def _try_acquire_pipeline_lock() -> bool:
-    """Avoid consuming a Starlette thread while another in-app task is running."""
-    acquired = _BACKGROUND_PIPELINE_LOCK.acquire(blocking=False)
-    if not acquired:
-        log.debug("Background pipeline task deferred to the in-process supervisor")
-    return acquired
-
-
 def process_pipeline_run_background(
     settings: Settings | ExecutionRuntime,
     run_id: str,
@@ -686,7 +679,9 @@ def process_pipeline_run_background(
     except Exception:
         # Background task failures happen after the response has been sent;
         # the durable run row and event feed contain the operator-visible state.
-        log.exception("Background pipeline run failed", extra={"run_id": run_id})
+        log_background_exception(
+            log, "Background pipeline run failed", runtime.sessions, run_id=run_id
+        )
     finally:
         operation.release()
 
@@ -732,7 +727,9 @@ def process_pending_pipeline_run_background(
                                 session_factory=factory,
                             )
             except Exception:
-                log.exception("Background pipeline recovery cycle failed")
+                log_background_exception(
+                    log, "Background pipeline recovery cycle failed", runtime.sessions
+                )
                 return False
     finally:
         operation.release()
@@ -778,7 +775,9 @@ def run_pipeline_janitor_background(
                         )
                 log.info("Background pipeline janitor completed", extra=counts)
             except Exception:
-                log.exception("Background pipeline janitor failed")
+                log_background_exception(
+                    log, "Background pipeline janitor failed", runtime.sessions
+                )
     finally:
         operation.release()
 
@@ -796,7 +795,9 @@ def process_pending_diagnostic_run_background(runtime: ExecutionRuntime) -> bool
 
             return process_pending_diagnostic_runs(runtime)
     except Exception:
-        log.exception("Background diagnostic recovery cycle failed")
+        log_background_exception(
+            log, "Background diagnostic recovery cycle failed", runtime.sessions
+        )
         return False
     finally:
         operation.release()
@@ -823,7 +824,9 @@ def process_pending_databricks_compute_attempt_background(
                 connector_resolver=connection_tester_for,
             )
     except Exception:
-        log.exception("Databricks compute observation cycle failed")
+        log_background_exception(
+            log, "Databricks compute observation cycle failed", runtime.sessions
+        )
         return False
     finally:
         operation.release()
@@ -852,7 +855,9 @@ def process_pending_databricks_publication_recovery_background(
                 connector_resolver=connection_tester_for,
             )
     except Exception:
-        log.exception("Databricks publication recovery cycle failed")
+        log_background_exception(
+            log, "Databricks publication recovery cycle failed", runtime.sessions
+        )
         return False
     finally:
         operation.release()
@@ -916,6 +921,7 @@ async def run_background_runtime(
     inspect_queues = True
     next_work: float | None = None
     body_error: BaseException | None = None
+    diagnostic_completion: asyncio.Future[object] | None = None
     try:
         while not stop_event.is_set():
             listening = False
@@ -927,9 +933,20 @@ async def run_background_runtime(
                 if listening and not was_connected:
                     inspect_queues = True
             if inspect_queues:
+                # A suite may wait minutes for provider compute or SQL readiness.
+                # Keep one owned diagnostic invocation in flight, independently
+                # of the transfer, compute-observation and retention queues.
+                if diagnostic_completion is not None and diagnostic_completion.done():
+                    outcome = _completion_result(diagnostic_completion, None)
+                    diagnostic_completion = None
+                    if outcome.error is not None:
+                        raise outcome.error
+                if diagnostic_completion is None:
+                    diagnostic_completion = _submit_sync(
+                        process_pending_diagnostic_run_background, active_runtime
+                    )
                 for process in (
                     process_pending_pipeline_run_background,
-                    process_pending_diagnostic_run_background,
                     process_pending_databricks_compute_attempt_background,
                     process_pending_databricks_publication_recovery_background,
                 ):
@@ -976,14 +993,25 @@ async def run_background_runtime(
         raise
     finally:
         active_runtime.begin_shutdown()
+        diagnostic_outcome = (
+            await _await_completion(diagnostic_completion, active_runtime.begin_shutdown)
+            if diagnostic_completion is not None
+            else _CompletionResult()
+        )
         if listener is not None:
             listener.close()
         if standalone:
             idle_outcome = await _wait_for_runtime_idle(active_runtime)
             drain_outcome = RuntimeDrainOutcome(
+                supervisor_error=diagnostic_outcome.error,
                 drain_error=idle_outcome.error,
-                cancelled=idle_outcome.caller_cancellation is not None,
-                caller_cancellation=idle_outcome.caller_cancellation,
+                cancelled=(
+                    idle_outcome.caller_cancellation is not None
+                    or diagnostic_outcome.caller_cancellation is not None
+                ),
+                caller_cancellation=(
+                    diagnostic_outcome.caller_cancellation or idle_outcome.caller_cancellation
+                ),
             )
             if idle_outcome.error is None:
                 release_legacy_runtime(active_runtime)
@@ -993,5 +1021,16 @@ async def run_background_runtime(
                 body_error=body_error,
                 drain_error=idle_outcome.error,
                 drain_outcome=drain_outcome,
+                disposal_error=None,
+            )
+        else:
+            raise_runtime_shutdown_outcome(
+                body_error=body_error,
+                drain_error=None,
+                drain_outcome=RuntimeDrainOutcome(
+                    supervisor_error=diagnostic_outcome.error,
+                    cancelled=diagnostic_outcome.caller_cancellation is not None,
+                    caller_cancellation=diagnostic_outcome.caller_cancellation,
+                ),
                 disposal_error=None,
             )

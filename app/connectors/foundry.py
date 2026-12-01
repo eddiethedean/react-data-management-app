@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import re
 import shutil
 import ssl
+import stat
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from decimal import Decimal
@@ -731,15 +733,23 @@ class FoundryClient:
                     self._dataset_files_api_version = version
                     written = 0
                     byte_limit = max_bytes or self.settings.pipeline_max_source_bytes
-                    with dest.open("wb") as handle:
-                        for chunk in response.iter_bytes():
-                            written += len(chunk)
-                            if written > byte_limit:
-                                raise ConnectorError(
-                                    TransferErrorCode.SOURCE_LIMIT_EXCEEDED,
-                                    "The dataset file exceeds the configured source size limit.",
-                                )
-                            handle.write(chunk)
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                    descriptor = os.open(dest, flags, 0o600)
+                    complete = False
+                    try:
+                        with os.fdopen(descriptor, "wb") as handle:
+                            for chunk in response.iter_bytes():
+                                written += len(chunk)
+                                if written > byte_limit:
+                                    raise ConnectorError(
+                                        TransferErrorCode.SOURCE_LIMIT_EXCEEDED,
+                                        "The dataset file exceeds the configured source size limit.",
+                                    )
+                                handle.write(chunk)
+                        complete = True
+                    finally:
+                        if not complete:
+                            dest.unlink(missing_ok=True)
                     return written
             raise last_error or ConnectorError(
                 TransferErrorCode.SOURCE_NOT_FOUND, "Could not download the dataset file."
@@ -949,7 +959,13 @@ def _source_file_scan(path: Path, file_path: str) -> pl.LazyFrame:
 
 def _csv_file_scan(path: Path) -> tuple[pl.LazyFrame, tuple[CsvColumnProfile, ...]]:
     try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+        with os.fdopen(descriptor, "r", encoding="utf-8-sig", newline="") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ValueError("The Foundry CSV source must be a regular file.")
             dialect = csv_dialect(handle.read(16_384))
             handle.seek(0)
             reader = csv.reader(handle, dialect=dialect)
