@@ -1,5 +1,21 @@
 # Changelog
 
+## [021226.0] — 2026-12-02
+
+### Added
+
+- LD-4 (CDO-5047): versioned, owner-scoped diagnostic support reports with an exact visible
+  preview, clipboard/manual copy, plain-text download, safe check correlation, and linked
+  verification and cleanup evidence.
+
+### Changed
+
+- Bumped the application version to `021226.0`.
+- Improved diagnostic support evidence for Databricks startup and child pipeline failures.
+- Preserved live child progress, distinguished missing evidence from completed work, and
+  kept cleanup and reconciliation summaries accurate.
+- Added regression coverage and administrator documentation for LD-4.
+
 ## [011226.1] — 2026-12-01
 
 ### Changed
@@ -35,10 +51,6 @@
 ## [Unreleased]
 
 ### Added
-
-- LD-4 (CDO-5047): versioned, owner-scoped diagnostic support reports with an exact visible
-  preview, clipboard/manual copy, plain-text download, safe check correlation, and linked
-  verification and cleanup evidence.
 
 - Owner-visible token expiry dates and sources for Foundry and Databricks connections, including
   optional UTC entry, advisory JWT claims, best-effort Databricks metadata, and seven-day/past-date
