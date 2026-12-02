@@ -777,8 +777,7 @@ Migration and mounted tests confirmed historical classification, owner and CSRF 
 All coverage gates (including the two new smoke modules) passed: aggregate coverage
 82.78% and branch coverage 72.01%. The
 [desktop capture metadata](../screenshots/diagnostic-smoke-capture.json) records
-the simulated demonstration. CI for these local changes and NIPR operator acceptance
-remain pending until the corresponding deployment work is performed.
+the simulated demonstration. The [CI run for release `021226.1`](https://github.com/eddiethedean/user-token-management-app/actions/runs/46925900330) passed on Python 3.11, 3.12 and 3.13. NIPR operator acceptance remains pending.
 
 | Evidence | Environment |
 | --- | --- |
@@ -791,11 +790,377 @@ remain pending until the corresponding deployment work is performed.
 
 ### Data Mover: Expand route and write mode coverage (LD-6)
 
-**Planned — not executable through LD-5.** Generate the capability-driven route matrix, extend
-approved remote fixtures and bounded provider readback, and add permitted PostgreSQL, Foundry,
-and Databricks write scenarios. Preserve distinct target allocations and all provider gates.
-See [planned full-epic coverage](#planned-full-epic-coverage) and the
-[backlog and existing estimates](../../artifacts/jira/data-mover-live-diagnostics-issues.csv).
+[CDO-5058](https://idstjira.socom.mil/jira/browse/CDO-5058) · Depends on CDO-5054 (LD-5), CDO-5042 (LD-3), CDO-5047 (LD-4), and CDO-5037 (LD-2).
+**18h** of the existing 100-hour epic. **Implemented locally; NIPR deployment acceptance pending.**
+Keep the five existing task IDs, names, estimates, and acceptance scope; see the [issue export](../../artifacts/jira/data-mover-live-diagnostics-issues.csv).
+
+**User outcome:** An administrator can preview and explicitly run approved synthetic
+transfers across configured provider directions and destination write policies, see which
+cases cannot run and why, verify what actually arrived, and identify any outstanding cleanup.
+A failed or unavailable provider does not make unrelated routes disappear. The report distinguishes
+a successful connection, a successful write, verified destination content, and settled resources.
+
+#### Refinement baseline and story boundary
+
+At the start of LD-6, version `021226.1` provides LD-5's fixed CSV-to-new-PostgreSQL scenario; its local implementation
+and the [three-version GitHub CI run](https://github.com/eddiethedean/user-token-management-app/actions/runs/46925900330)
+passed. Actual NIPR Connect operator acceptance remains pending.
+
+- [Registry](../../app/connectors/registry.py): `listed_capabilities`, `route_allowed`,
+  and `writer_enabled` are the existing source/destination and policy authorities.
+  Discover supported pairs from the runtime registry; never make a provider writable because
+  it appears in a diagnostic matrix.
+- [Scratch approval and preview](../../app/services/diagnostic_scratch.py) currently bind one
+  destination approval, exact source selector, credential generation, create-only target, bounded
+  limits, and cleanup policy. Cross-provider sources, existing-target policies and optional
+  Foundry folder provisioning need explicit, versioned extensions; current approvals must
+  remain strict and readable, not implicitly expanded.
+- [Durable suite and child supervisor](../../app/services/live_diagnostics.py),
+  [models](../../app/models.py), [enqueue](../../app/services/pipeline_runs.py), and
+  [worker](../../app/worker.py) provide the normal execution, leases, single deployment-wide
+  admission slot, one active or uncertain child per suite, and ownership/retention contracts.
+  The pre-LD-6 smoke admission compares a single suite binding to one preview. LD-6 introduces
+  a versioned per-case binding contract rather than weakening that comparison.
+- [LD-5 fixture](../../app/services/diagnostic_smoke_fixture.py),
+  [settlement](../../app/services/diagnostic_smoke.py), and [report projection](../../app/services/diagnostic_reports.py)
+  establish deterministic synthetic materialization, independently verified typed readback, and
+  fenced settlement. Reuse the contracts; keep historical smoke and readiness reports unchanged.
+  Only PostgreSQL currently implements the identity-conditional diagnostic cleanup adapter.
+  Foundry and Databricks diagnostic destination disposal remains manual unless a separately
+  proven, explicitly approved adapter is available.
+- LD-6 proves the route and write-policy matrix using small canonical fixtures. LD-7 owns the
+  broader scalar/cast/timezone/batch, empty-source, sensitivity-review, Hash/Remove and opt-in
+  live cancellation scenarios. LD-8 owns consolidated release and operator acceptance.
+  Do not introduce arbitrary uploads, arbitrary query/SQL entry, production data inspection,
+  scheduled transfers, alternative transfer engines, or new provider integrations in LD-6.
+
+| Task | Original estimate | Implementation and evidence |
+| --- | ---: | --- |
+| LD-6-T01 · Generate the route and scenario matrix | 2h 30m | Versioned catalog, selection/preview/launch, durable multi-case execution, safe matrix report and recovery |
+| LD-6-T02 · Cover PostgreSQL write modes | 3h 15m | Six cases, seed/operation identity, independent typed value and schema readback, automatic or manual cleanup |
+| LD-6-T03 · Cover MSS and MCS-COP scratch writes | 4h 15m | Separate provider cases, committed file replacement, unchanged sibling, explicitly approved optional dataset provisioning |
+| LD-6-T04 · Cover Databricks Delta and compute scenarios | 4h 45m | Create/append/replace, staged publication, bounded Delta verification, startup gates and independent cleanup |
+| LD-6-T05 · Package remote source fixtures and provider preflight | 3h 15m | Canonical remote fixtures, independently approved source/destination, pre-write verification and integrated acceptance |
+| **Total** | **18h** | Original task scope and estimates preserved |
+
+#### LD-6-T01 · Generate the route and scenario matrix
+
+1. Add a server-owned, versioned scenario catalog (for example `route-matrix-v1`) in the
+   diagnostic service layer. Each definition has a stable scenario/check key, source and
+   destination provider roles, fixed fixture version, required policy and setup phases,
+   expected evidence and cleanup eligibility. Registry capabilities determine eligible
+   candidates; only registered diagnostic scenario definitions can execute. Distinguish the
+   selected destination's logical create intent from the normal connector's write-policy kind:
+   PostgreSQL create is a replace-policy pipeline with `destination_create=true`; Foundry
+   committed file replace and Databricks Delta create are their own policies.
+2. Provide the administrator three explicit matrix selections in addition to existing
+   connection checks and LD-5 launch:
+
+   | Selection | Planned cases |
+   | --- | --- |
+   | CSV fan-out | One representative new-target write to each enabled scratch writer: PostgreSQL create, MSS/MCS-COP committed file write, Databricks create. Readback and cleanup are required evidence. |
+   | Remote source verification | Each configured, independently approved remote source to one explicitly selected approved reference sink, using its representative new-target policy. Prefer PostgreSQL when the administrator's approved configuration permits it; do not silently substitute a sink. |
+   | Full coverage | All supported directed pairs expanded by the destination's applicable policies, including same-provider routes only with distinct source and destination objects. |
+
+   With the four remote providers and CSV, the current theoretical maximum is **20 directed
+   pairs and 55 route/write-policy cases** before capability and approval gates: 30 PostgreSQL
+   (5 × 6), 10 Foundry (5 × 2 provider slots × committed file replace), 15 Databricks (5 × 3).
+   Optional Foundry dataset creation is up to two separate provider provisioning cases, not new
+   route pairs. Compute readiness/start is prerequisite evidence, not a duplicate write case.
+   CSV is source-only. Do not multiply optional provisioning or startup by route. No missing,
+   disabled, unsupported, unapproved, or blocked candidate is silently dropped or reported
+   as passed. Show fixed reason and the relevant source/destination or policy; distinguish
+   out-of-scope selections from unavailable selected cases.
+
+3. Extend the existing mounted Diagnostics page with a plan/preview of selected cases,
+   proposed generated targets and setup operations, separate approval and explicit launch.
+   Accept only server-issued case IDs and approved source/destination mappings; show required
+   permissions, bounded row/byte/deadline budgets, startup consent and cleanup before accepting.
+   Preview may perform bounded read-only checks but never seed, write, provision, or start
+   compute. One launch binds an immutable ordered case selection, manifest and current preview
+   digests to a versioned suite. Use the existing database active slot and submission
+   idempotency; a repeated launch of the same accepted plan returns the original suite.
+   Legacy readiness and single-smoke previews retain their existing behavior. An expired or
+   changed unlaunched plan requires explicit preview and acceptance again.
+
+4. Reuse `LiveDiagnosticPreview`, `LiveDiagnosticChild` and `LiveDiagnosticResource` where
+   possible. Persist the ordered plan digest and per-case approval/fixture/credential bindings
+   in a versioned shape; each executable case references an individual accepted preview,
+   and each seed/transfer/provisioning phase has a stable, unique durable identity. If the
+   existing bindings/ledger cannot represent a necessary invariant, add only the minimal
+   additive migration and backfill/preserve old records; don't repurpose a single-preview
+   LD-5 binding or loosen fixture/owner checks. Bind all admitted previews transactionally.
+   Keep reservations continuous for accepted active cases even before their resource intent
+   exists and after preview expiry. Resource ownership must persist beyond the first seed
+   child — no ordinary pipeline or other administrator may write the held target between
+   phases. Only exactly bound, authorized phases of that case can use it.
+
+5. Dispatch one child at a time through the normal enqueue/worker. Stable suite/case/phase
+   tokens and generated definition/upload identifiers recover the same child after lost
+   acknowledgements; never replay publication. Record target/seed intent before the first
+   provider mutation. A seed is not a successful route test or an independently disposable
+   object: it must settle successfully and verify its expected baseline/identity before the
+   selected write phase can start. Do not run final cleanup between seed and operation.
+   Renew and fence both execution and settlement leases; check current owner, approvals,
+   both credential revisions, endpoint, locators, limits and policy at every phase, before
+   publication and before conditional cleanup. Recovery resumes only safe unfinished
+   phases of the original plan. If a phase's publication is ambiguous, retain the hold and
+   stop further mutating admissions while the existing active/uncertain-child invariant
+   forbids dispatch. Record later cases as skipped/blocked with a reason rather than bypassing
+   that constraint. A determinate preflight or connection failure blocks dependent cases only;
+   unrelated safe cases may continue.
+
+6. Keep one active suite per deployment and existing finite suite deadline (currently 30 min),
+   bounded provider timeouts, and row/byte quotas. A full matrix may not fit a single live
+   run; allow explicit case groups/subsets and fresh preview/launch for remaining cases, never
+   automatically extend deadlines, launch another suite, or retry a published case. Preserve
+   which cases were selected, attempted, verified, skipped or not reached at deadline/cancellation.
+   Include seed phases in check/ledger budgeting and enforce the report's current 256-check
+   bound or explicitly page/version bounded evidence without losing unresolved totals. Do not
+   silently truncate a selected matrix or mislabel partial coverage as complete.
+
+7. Display each case's readiness, pipeline child reference(s), actual write/impact, expected
+   versus observed row counts when measured, typed/schema verification, and resource states
+   independently. Extend the LD-4 allowlist using only catalog-defined labels/scenario keys
+   and fixed reason codes, not user-provided names or raw provider output. Keep owner-only
+   drill-down, terminal-only report, clipboard/download parity and legacy report-v1 compatibility;
+   version extensions explicitly if necessary. Missing evidence remains unavailable, and
+   unresolved manual/uncertain cleanup must not hide a verified readback or imply a fully
+   settled suite.
+
+**Acceptance:** Deterministic matrix covers all supported route/policy combinations, including
+separate MSS and MCS-COP slots, with disabled/missing/unsupported reasons and no CSV destination.
+Mounted preview/accept/launch is owner/admin/CSRF protected, creates at most one suite for the
+same submission, binds exact approved cases, and performs no writes before launch. Recovery
+and cancellation preserve progress, single-child admission, cleanup holds and report parity.
+
+#### LD-6-T02 · Cover PostgreSQL write modes
+
+Use the existing [PostgreSQL connector](../../app/connectors/postgres.py),
+[write policies](../../app/domain/locators.py), normal preflight, worker and reversible
+transactional staging. Keep LD-5's create-only enforcement for the initial allocation;
+a case may update an existing object only if the same suite owns it, the ledger records its
+confirmed identity and expected baseline, and the operator approved the requested mode.
+A generated name matching the prefix or an occupied newly allocated name is not ownership.
+
+Reuse the six-row synthetic LD-5 input (keys 1–6) and versioned independently specified
+baseline manifests. Allocate a fresh case target for every mode, not a shared mutable table.
+Seed only suite-created tables through the normal pipeline; use a fixed key and schema.
+
+| Case | Expected behavior and independent verification |
+| --- | --- |
+| Create | Absent target → exactly the six typed fixture rows and approved schema/key. No existing-table replacement. |
+| Append | Seed disjoint synthetic keys (e.g. 7–8); after write, exact union of seed/input with eight rows and unchanged seed values. No duplicate keys. |
+| Upsert update | Seed conflicting keys 1–2 with distinct baseline values and sentinel key 7; after write, six fixture keys have incoming values, sentinel unchanged (seven rows). |
+| Upsert ignore | Same independently allocated baseline; conflicts retain original values, new keys inserted and sentinel unchanged (seven rows). |
+| Compatible replace | Seed a different compatible row set; after write, exactly input rows, no obsolete/sentinel rows, compatible typed schema/key retained. |
+| Replace with schema recreation | Seed a suite-owned deliberately incompatible synthetic schema; after approved recreation, exact new schema and fixture rows, old schema absent. Track publication identity transition rather than assuming the original relation identifier survives. |
+
+1. Specify exact typed baseline/expected sets and policy objects
+   (`PostgresAppendPolicy`, `PostgresUpsertPolicy` with conflict key and update/ignore action,
+   `PostgresReplacePolicy` with require-compatible/recreate). Require approval of create for
+   seeding plus the selected write mode, and explicit recreate intent for recreation —
+   no unrestricted existing-table privileges. Verify actual baseline immediately before
+   operation and require the identity/precondition at the provider's transactional mutation
+   boundary. Apply the stricter approval and deployment limits to source, seed, combined
+   expected state and destination readback; block cases that cannot fit before writes.
+2. Generalize LD-5's identity-bound, bounded readback and fixed typed normalization for
+   scenario-specific counts/key sets/schema/value comparisons. Test count-only false positives:
+   unchanged conflict value, wrong key, duplicate/unexpected/missing row, wrong schema, and
+   unreadable/over-limit results. Store only measured facts and fixed mismatch categories.
+   Preserve unrelated scratch tables. For recreation, record old and confirmed new identity
+   from normal publication evidence. If publication identity cannot be established, retain hold.
+3. Settle with the existing identity-conditional cleaner for automatic approvals, only on
+   the confirmed final scratch object, after evidence is durable. Handle manual policy,
+   conditional cleanup mismatch/failure, rollback/absent target, interrupted seed, and
+   settlement restart without re-creating or touching a replacement/sibling.
+
+**Acceptance:** Disposable real PostgreSQL integrations (all supported policies, separate
+seeded targets) prove expected final typed values and schema, correct update/ignore behavior,
+no duplicate keys and no unrelated object changes. Occupied targets, changed identity,
+unapproved mode, stale baseline, failed preflight/readback and cleanup uncertainty produce
+distinct outcomes and retained obligations, not a pass.
+
+#### LD-6-T03 · Cover MSS and MCS-COP scratch writes
+
+Treat MSS and MCS-COP as separate provider slots with independently approved endpoint,
+dataset RID and branch bindings. Use the normal [Foundry connector](../../app/connectors/foundry.py),
+[MSS adapter](../../app/connectors/mss.py), [MCS-COP adapter](../../app/connectors/mcscop.py),
+and committed `FoundryReplaceFilePolicy`. Do not permit preview-upload fallback to count as
+committed readback verification.
+
+1. A committed-file replacement case uses an exact generated file in the approved scratch
+   dataset/branch. Bind an explicit create/seed and replace approval. Establish absence
+   before first publication, persist intent, seed the known synthetic file using ordinary
+   writer flow, verify committed baseline/identity, and then replace only that same
+   suite-owned path through the normal writer. Never replace the dataset or broad file
+   selection. Explicitly bind an approved sibling fixture file (operator-provisioned or
+   separately tracked suite-created fixture); inspect bounded committed evidence before
+   and after replacement to prove it survived unchanged. A sibling not approved or not
+   observable makes the preservation check blocked/incomplete, not a pass. Confirm exact
+   committed file/branch and bounded typed rows/schema via existing source read contracts;
+   do not treat a legacy preview upload, missing acknowledgement, changed identity or a
+   row counter as proof of committed replacement. In a same-provider route use distinct
+   fixture file paths and preserve the source.
+2. Optional dataset creation is an independent per-provider provisioning case, with an
+   exact operator-approved scratch parent folder, generated name and explicit creation
+   consent. The existing approval shape has dataset/branch, not folder grants; add a
+   narrow backward-compatible explicit folder/provisioning contract or keep the case
+   blocked until such approval exists. Reuse [Foundry provisioning service rules](../../app/services/foundry_datasets.py)
+   for capabilities, writer gates, folder/name validation and current credential checks.
+   Keep any diagnostic-created dataset receipt/record isolated from ordinary saved
+   destinations; persist intended creation before calling the provisioner. Verify returned
+   dataset identity and parent binding when available. If creation acknowledgement is
+   lost or identity cannot be proven, preserve a reconciliation hold; do not create another
+   dataset based on a name match or add arbitrary folder access.
+3. Existing Foundry cleanup is manual. Persist confirmed created file/dataset and any
+   sibling created by the suite as separate cleanup obligations; never delete an existing
+   operator-provided fixture. Keep the exact internal references for operator review, but
+   exclude RID, paths, branch, parent, transaction IDs and raw provider responses from
+   the support report. Manual resolution follows existing identity/absence confirmation,
+   and no ambiguous or unauthorized resource is removed by the app.
+
+**Acceptance:** Separate isolated MSS and MCS-COP emulator/HTTP tests prove committed
+replacement, typed readback and unchanged sibling content, source/destination isolation,
+provider-specific approval and optional creation gates. Missing commitment, stale credentials,
+missing permission, unapproved folder or sibling and uncertain provisioning block or retain
+obligations without a duplicate write. Live provider acceptance is operator-recorded separately.
+
+#### LD-6-T04 · Cover Databricks Delta and compute scenarios
+
+Use the normal [Databricks connector](../../app/connectors/databricks.py),
+[compute and deployment gates](../providers/databricks.md), typed write policies, durable
+compute attempts and publication records. Never create compute or bypass metadata, staging,
+writer, startup-contract or owner-consent gates.
+
+1. Bind the approved saved workspace fingerprint, exact catalog/schema, compute kind/id
+   and dedicated approved staging namespace to every case. Validate config and credential
+   generation before SQL or publication. Preview only observes current management/SQL readiness;
+   a stopped cluster/warehouse may be reported as needing startup, with explicit launch
+   consent required if the saved policy and startup contract permit it. Do not pretend a
+   namespace has been inspected while compute is stopped. After consent, reuse the existing
+   durable compute startup/wait path, verify actual SQL/catalog readiness and revalidate
+   all deferred prerequisites before any seed/write. If already ready, do not start it;
+   if starting, observe the existing attempt; if startup is disallowed/fails/times out,
+   record blocked/failure for dependent cases and do not write. Do not stop compute at
+   the end of diagnostics or change the administrator's startup preference.
+2. Cases use separate generated Delta targets and approved staging; create from confirmed
+   absence (six expected input rows), append to independently verified disjoint seed (eight
+   rows including unchanged seed), and replace a distinct compatible seeded target (only
+   six input rows). Use `DatabricksCreatePolicy`, `DatabricksAppendPolicy`,
+   `DatabricksReplacePolicy` and the normal publication protocol. Require create for
+   a seed and the chosen mode for the operation. Check confirmed table identity and expected
+   baseline before mutation; bind the provider's available publication identity/fence at
+   the write boundary. Verify typed fixture content/schema and key set using bounded
+   actual destination readback; matching aggregate metrics are not sufficient. If the
+   provider cannot prove identity/consistent readback, record incomplete or uncertainty.
+3. Track both normal staging/publication settlement and diagnostic target disposition.
+   Ordinary publication recovery may clean its own known staging artifacts using already
+   supported rules; that is not proof the diagnostic target was removed. Keep target
+   cleanup manual unless a safe identity-conditional adapter is separately proven and
+   approved. Preserve staging obligations/fences, remote identity changes and ambiguous
+   commit evidence; a restarted supervisor must not automatically run another Delta write
+   or repeat a compute start. Distinguish readiness, metadata, publication, readback,
+   stage cleanup and manual target cleanup in the report.
+
+**Acceptance:** Offline Databricks emulator, isolated MiniLake management/SDK and
+WireMock/Toxiproxy transport tests cover create/append/replace, seeded expected state and
+existing compute startup/wait behavior for warehouse and classic-cluster paths. Gate-disabled,
+unapproved startup, stopped/starting/ready transitions, timeout or provider failure,
+metadata/staging drift, uncertain publication and cleanup retention are visible without
+unsafe writes. Emulator/transport evidence is not proof of live Delta/SQL behavior;
+record available NIPR operator observations and leave unavailable cases pending.
+
+#### LD-6-T05 · Package remote source fixtures and provider preflight
+
+1. Publish a code-owned manifest for a canonical small remote fixture corresponding to
+   LD-5's six typed rows, with provider-specific expected normalized schema, key set,
+   row count and canonical content comparison; version the baseline and expected outcome
+   definitions separately. Provide documented operator setup for dedicated PostgreSQL table,
+   MSS/MCS-COP committed fixture file(s) and Databricks Delta table, including exact locators,
+   required existing permissions and bounded fixture size. Fixtures contain only synthetic
+   values, no customer data. Provide fixture files or safe isolated setup instructions
+   using ordinary supported provider workflows. Never seed or overwrite a source as a
+   side effect of diagnostic execution. No arbitrary user SQL, wildcard foundry selection,
+   production source discovery, or automatic creation in arbitrary namespaces.
+2. Extend the strict operator manifest with independently authorized source selectors and
+   destination mappings, including source-only approval where necessary. Cross-provider
+   previews must bind source approval ID/digest, canonical source endpoint/locator and saved
+   source secret revision independently of destination approval/digest and destination secret
+   revision. Existing same-provider source selector grants remain narrowly scoped and older
+   previews stay readable; a legacy binding cannot be promoted to executable cross-provider
+   consent. CSV source is only the code-owned fixture. Do not require a source-only provider's
+   writer to be enabled to read an approved source. Use canonical identity and exact file
+   selection; same-provider and physical endpoint aliases across slots must not overlap the
+   destination or sibling. Exclude the application database from diagnostic source fixtures and scratch destinations.
+3. Reuse catalog/connector capabilities, schema inspection, ordinary owner-scoped
+   [pipeline preflight](../../app/services/pipeline_preflight.py), worker extraction and
+   bounded readback interfaces to validate role/credential/approval, actual endpoint,
+   source fixture identity/schema/content, destination availability or seed identity,
+   staging, mode compatibility, permissions and quotas before mutation. Use the stricter
+   source/destination approval and deployment caps for all observations and transfer phases.
+   Revalidate dispatch/claim/resume and actual extracted typed data before destination
+   staging/publication; a pre-preview checksum alone is insufficient if the source changes
+   afterward. Compare the normal bounded extraction/spool against the versioned expected
+   manifest, not a second unbounded query or export. If fixture identity/content cannot be
+   established (including denied read or stale schema), block the dependent case; do not
+   write before validation. Avoid repeating expensive preflight/readback when durable valid
+   evidence suffices, but never trust stale evidence for a new provider mutation.
+4. Add focused matrix, fixture, HTTP, worker and persistence regressions. Exercise role
+   revocation, independent source/destination credential rotation, stale approvals, fixture
+   drift between preview/claim/extraction, duplicate launch/dispatch, cancellation, deadline,
+   interrupted seeding, settlement lease loss, partial suite failures, and unresolved resource
+   review in disposable local/CI environments. Assert all report fields and counts are
+   allowlisted and no raw values, provider locations or credentials escape. Verify existing
+   readiness and LD-5 smoke behavior, normal pipeline operations, retention and database
+   migration compatibility. Desktop Chromium plus mounted HTTP tests cover selection,
+   preview/accept/launch, blocked cells, progress/reopen, manual cleanup and exact report
+   parity. Run the locked full local/CI quality gate. Add a user-facing LD-6 story page,
+   update epic/configuration/troubleshooting/runbook/report guidance and capture desktop
+   screens when implemented; label local evidence and live acceptance separately.
+
+**Acceptance:** All four remote source fixture types and fixed CSV source are represented;
+independent endpoint/credential/approval bindings and actual bounded source validation
+prevent fixture substitution and stale/unauthorized writes. Missing fixtures, preflight
+failure, disabled writer and other unavailable prerequisites are localized to affected cases.
+Correctly selected independent cases continue only while lifecycle invariants permit. The
+operator can see all selected outcomes, link safe reports to internal cases/children and
+understand which resources still require cleanup.
+
+#### Implementation and acceptance evidence
+
+The working-tree implementation is versioned as `route-matrix-v1` and stores immutable plan
+membership in migration `0033_diag_matrix_plan`. The administrator workflow, approval extensions,
+and verified results are documented in the [LD-6 story guide](../stories/live-deployment-diagnostics-route-and-write-mode-coverage.md).
+The existing five tasks and estimates remain unchanged. Isolated tests exercise the full
+catalog, all six disposable PostgreSQL policies, committed Foundry HTTP uploads/sibling
+preservation, Delta object/version fences, startup consent and SQL warm-up, source-only
+and stale-source separation, source drift and ambiguous dataset creation. Live acceptance
+remains an operator action against the approved NIPR deployment; the tests do not prove it.
+
+#### Delivery order and acceptance evidence
+
+Start with T01's versioned plan/ledger and scenario contract, and T05's fixture/dual-approval
+binding and preflight contract before enabling new writes. Deliver T02 first to prove
+multi-phase seed/write/readback/cleanup through a real disposable PostgreSQL adapter; then
+T03 and T04 add provider-specific adapters, with T05 completing integrated source coverage,
+documentation and validation. Keep feature availability gated by implemented scenario
+definitions and existing deployment policy, not by the presence of a matrix row.
+
+| Evidence | Environment |
+| --- | --- |
+| Case generation, gates, exact fixture/policy expectations, selection/deadline and safe report projection | Unit tests and isolated database |
+| Multi-case admission, durable phase intent, one active child, no replay, independent failures and retention/cleanup holds | Supervisor, worker, migration and mounted HTTP regressions |
+| PostgreSQL six modes with verified seeded outcomes and cleanup | Temporary real PostgreSQL local/CI |
+| MSS/MCS-COP committed file replace, sibling preservation and approved provisioning behavior | Separate fake provider and isolated Foundry HTTP transport evidence |
+| Delta create/append/replace, compute/readiness and publication/cleanup settlement | Databricks emulator, MiniLake and WireMock/Toxiproxy local/CI |
+| User-visible selection, review, progress, safe reports and navigation | Mounted HTTP and desktop Chromium |
+| Approved live cases, measured readback, independent cleanup/hold and safe references | Authorized NIPR Posit Connect operator; pending until observed |
+
+For live acceptance record which approved cases actually ran, mode, app/suite/fixture version,
+safe suite and child references, expected/observed facts, verification, cleanup status and
+reason for every unexecuted case. Do not claim the theoretical 55 cases are live-proven
+because the matrix or local tests pass. Existing LD-5 NIPR acceptance also remains pending.
 
 ### Data Mover: Verify data integrity and guardrail behavior (LD-7)
 
@@ -831,7 +1196,7 @@ pending/blocked evidence for unavailable operators or providers. See
    approved manual sharing. Use the [LD-5 administrator guide](../stories/live-deployment-diagnostics-postgresql-smoke-transfer.md)
    for cleanup and reconciliation. NIPR operator execution remains pending.
 
-### Planned expansion (LD-6 through LD-8)
+### Route matrix and planned expansion (LD-6 through LD-8)
 
 The broader target workflow adds selection of additional smoke routes and **Full coverage**,
 including approved remote fixtures, scratch writers and applicable write modes. It will present
@@ -847,9 +1212,8 @@ do not look for these suite choices in the LD-5 UI.
 
 ### Planned full-epic coverage
 
-The following matrix describes the intended end-state of the epic, not all currently available
-diagnostic scenarios. Beyond the fixed LD-5 case, route/write-mode coverage belongs to LD-6,
-and the extended integrity and guardrail matrix belongs to LD-7. LD-8 completes operator
+The following matrix describes the intended end-state of the epic. Route/write-mode coverage
+is implemented in LD-6; the extended integrity and guardrail matrix belongs to LD-7. LD-8 completes operator
 guidance and release acceptance.
 
 | Check | Evidence |

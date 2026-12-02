@@ -459,9 +459,18 @@ the [cleanup and reconciliation procedure](stories/live-deployment-diagnostics-p
 before releasing it. See the [CDO-5054 administrator guide](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md)
 for configuration, launch and result interpretation.
 
+### Verify routes and write policies
+
+Choose **Admin → Diagnostics → Route and write mode diagnostics** to preview CSV fan-out,
+remote source verification to an explicit reference sink, or full/subset route coverage.
+Prepare the exact approved synthetic fixtures and scratch mappings first. Review generated
+targets and limits, accept the plan, then explicitly launch it. Seed verification, final readback
+and cleanup remain separate outcomes. See the [LD-6 route matrix guide](stories/live-deployment-diagnostics-route-and-write-mode-coverage.md)
+for policy expectations, startup consent and cleanup.
+
 ### Share a live diagnostic support report
 
-Open **Admin → Diagnostics**, run connection checks or the approved PostgreSQL smoke transfer,
+Open **Admin → Diagnostics**, run connection checks, the approved PostgreSQL smoke transfer or an accepted route matrix,
 and reopen the owned run after it finishes.
 Under **Support report**, review the exact sanitized plain text. Select **Copy report**,
 select the text yourself if clipboard access is unavailable, or **Download report**.

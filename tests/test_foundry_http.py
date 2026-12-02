@@ -1312,3 +1312,166 @@ def test_foundry_runtime_rejects_unsupported_saved_ca_profile(tmp_path: Path) ->
         )
     assert rejected.value.code == TransferErrorCode.ENDPOINT_BLOCKED
     assert rejected.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    ("provider", "adapter"), [("mss", MssConnector), ("mcscop", McscopConnector)]
+)
+def test_matrix_committed_file_seed_replace_and_sibling(foundry_sim, tmp_path, provider, adapter):
+    from app.services.diagnostic_matrix_catalog import SCENARIOS
+    from app.services.diagnostic_matrix_verification import MatrixFence, read_fixture
+    from app.services.diagnostic_smoke_fixture import COLUMNS, EXPECTED
+
+    foundry_sim.strict_files = True
+    connector = adapter(_settings(tmp_path))
+    credentials = {
+        "endpoint": foundry_sim.base_url,
+        "token": TOKEN,
+        "dataset_rid": DATASET,
+        "branch": "master",
+        "_diagnostic_exact_branch": "true",
+    }
+    case = SCENARIOS[f"matrix.csv.{provider}.replace"]
+    target = FoundryUploadLocator(
+        dataset_rid=DATASET, branch="master", file_name="matrix-test.parquet"
+    )
+    sibling = FoundryDatasetFilesLocator(
+        dataset_rid=DATASET, branch="master", file_paths=["matrix-sibling.parquet"]
+    )
+    read_locator = FoundryDatasetFilesLocator(
+        dataset_rid=DATASET, branch="master", file_paths=[target.file_name]
+    )
+    dtypes = dict(
+        zip(
+            (str(name) for name in COLUMNS),
+            [pl.Int64, pl.String, pl.Int64, pl.Decimal(5, 2), pl.Boolean, pl.String],
+            strict=True,
+        )
+    )
+    sibling_frame = pl.DataFrame(EXPECTED, schema=dtypes, orient="row")
+    sibling_output = io.BytesIO()
+    sibling_frame.write_parquet(sibling_output)
+    foundry_sim.files[sibling.file_paths[0]] = sibling_output.getvalue()
+    limits = {"rows": 100, "bytes": 1_048_576}
+    sibling_identity = connector.matrix_file_identity(
+        credentials, sibling, max_bytes=limits["bytes"]
+    )
+    assert sibling_identity
+
+    def stage(seed, expected_identity):
+        frame = pl.DataFrame(case.input_rows(seed=seed), schema=dtypes, orient="row")
+        schema = ObjectSchema(
+            locator=target,
+            columns=tuple(ColumnSchema(name, str(dtype)) for name, dtype in frame.schema.items()),
+        )
+        fence = MatrixFence(
+            case, seed, expected_identity, limits, sibling.model_dump(mode="json"), sibling_identity
+        )
+        session = connector.prepare_matrix_destination(
+            credentials,
+            target,
+            schema,
+            case.policy(seed=seed),
+            run_id=f"matrix-{'seed' if seed else 'write'}",
+            fence=fence,
+        )
+        connector.write_batch(
+            session, TransferBatch(frame, frame.height, int(frame.estimated_size()), 1)
+        )
+        return session
+
+    seeded = connector.finalize(stage(True, None))
+    seed_identity = seeded.details["matrix_target_identity"]
+    assert seed_identity == connector.matrix_file_identity(
+        credentials, target, max_bytes=limits["bytes"]
+    )
+    assert (
+        read_fixture(connector, credentials, read_locator, case=case, seed=True, limits=limits)[
+            "diagnostic_readback_state"
+        ]
+        == "verified"
+    )
+    operation = stage(False, seed_identity)
+    # A changed sibling is a determinate pre-publication conflict.
+    foundry_sim.files["matrix-sibling.parquet"] = b"changed synthetic sentinel"
+    with pytest.raises(ConnectorError):
+        connector.finalize(operation)
+    assert (
+        connector.matrix_file_identity(credentials, target, max_bytes=limits["bytes"])
+        == seed_identity
+    )
+    foundry_sim.files["matrix-sibling.parquet"] = sibling_output.getvalue()
+    manifest = connector.finalize(stage(False, seed_identity))
+    assert manifest.details["publication"] == "committed_upload"
+    assert manifest.details["matrix_target_identity"] == connector.matrix_file_identity(
+        credentials, target, max_bytes=limits["bytes"]
+    )
+    assert (
+        read_fixture(connector, credentials, read_locator, case=case, seed=False, limits=limits)[
+            "diagnostic_readback_state"
+        ]
+        == "verified"
+    )
+    assert (
+        connector.matrix_file_identity(credentials, sibling, max_bytes=limits["bytes"])
+        == sibling_identity
+    )
+    receipt = connector.create_matrix_dataset(
+        credentials, parent_folder_rid="ri.compass.main.folder.matrix-test", name="dm_diag_test"
+    )
+    assert receipt["parent_match"] is True
+    assert receipt["name_match"] is True
+
+
+def test_matrix_foundry_never_falls_back_to_preview(foundry_sim, tmp_path):
+    foundry_sim.legacy_preview_only = True
+    client = FoundryClient({"endpoint": foundry_sim.base_url, "token": TOKEN}, _settings(tmp_path))
+    path = tmp_path / "matrix.parquet"
+    pl.DataFrame({"id": [1]}).write_parquet(path)
+    with pytest.raises(ConnectorError) as denied:
+        client.upload_file(DATASET, "matrix.parquet", path, branch="master", committed_only=True)
+    assert denied.value.code is TransferErrorCode.PERMISSION_DENIED
+    assert "matrix.parquet" not in foundry_sim.files
+    assert foundry_sim.last_upload_publication == ""
+    client.close()
+
+
+def test_matrix_connection_never_falls_back_to_another_branch(tmp_path, monkeypatch):
+    class MissingApprovedBranch:
+        default_rid = DATASET
+        default_branch = "approved"
+
+        def resolve_branch(self, dataset_rid, preferred_branch=None):
+            assert (dataset_rid, preferred_branch) == (DATASET, "approved")
+            raise ConnectorError(TransferErrorCode.SOURCE_NOT_FOUND, "Missing exact branch")
+
+        def close(self):
+            pass
+
+    connector = FoundryConnector(_settings(tmp_path))
+    monkeypatch.setattr(connector, "_client", lambda _credentials: MissingApprovedBranch())
+    with pytest.raises(ConnectorError, match="Missing exact branch"):
+        connector.test_connection({"_diagnostic_exact_branch": "true"})
+
+
+def test_matrix_foundry_extract_enforces_aggregate_file_bytes(foundry_sim, tmp_path):
+    foundry_sim.strict_files = True
+    foundry_sim.files = {
+        "a.csv": b"id,label\n1,alpha\n",
+        "b.csv": b"id,label\n2,bravo\n",
+    }
+    connector = FoundryConnector(_settings(tmp_path / "spool"))
+    credentials = {
+        "endpoint": foundry_sim.base_url,
+        "token": TOKEN,
+        "dataset_rid": DATASET,
+        "branch": "master",
+        "_diagnostic_exact_branch": "true",
+        "_diagnostic_max_bytes": str(len(foundry_sim.files["a.csv"])),
+    }
+    locator = FoundryDatasetFilesLocator(
+        dataset_rid=DATASET, branch="master", file_paths=["a.csv", "b.csv"]
+    )
+    with pytest.raises(ConnectorError) as failure:
+        list(connector.extract(credentials, locator, batch_rows=10, batch_bytes=1024))
+    assert failure.value.code == TransferErrorCode.SOURCE_LIMIT_EXCEEDED

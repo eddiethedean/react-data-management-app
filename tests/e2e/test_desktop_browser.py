@@ -43,7 +43,8 @@ def demo_server(tmp_path):
                     "postgres", DEMO_CONNECTION_CREDENTIALS["postgres"]
                 ),
                 "namespace": {"schema": "staging"},
-                "write_modes": ["create"],
+                "write_modes": ["create", "append", "upsert", "replace"],
+                "matrix": {"allow_recreate": True},
                 "cleanup": "automatic",
             }
         ]
@@ -410,6 +411,98 @@ def test_desktop_smoke_transfer(demo_server, tmp_path):
                 assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
                 page.locator("#diagnostic-run").screenshot(
                     path=str(tmp_path / f"smoke-result-{theme}.png"), animations="disabled"
+                )
+        finally:
+            browser.close()
+
+
+def test_desktop_route_matrix(demo_server, tmp_path):
+    """Run a seeded policy with the actual admin preview, worker, and report UI."""
+    import os
+    from pathlib import Path
+
+    output = Path(os.environ.get("DATA_MOVER_MATRIX_CAPTURE_DIR", str(tmp_path)))
+    output.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        context = browser.new_context(viewport={"width": 1440, "height": 1000})
+        context.grant_permissions(["clipboard-read", "clipboard-write"], origin=demo_server)
+        page = context.new_page()
+        try:
+            page.goto(demo_server + "/login")
+            page.locator("[name=email]").fill("admin@example.gov")
+            page.locator("[name=password]").fill(SYSTEM_PASSWORD)
+            page.get_by_role("button", name="Continue to workspace").click()
+            page.wait_for_url(lambda url: not url.endswith("/login"))
+            page.goto(demo_server + "/admin/diagnostics")
+            plan = page.locator("#diagnostic-matrix-setup")
+            expect(plan).to_be_visible()
+            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
+                context.add_cookies(
+                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
+                )
+                page.set_viewport_size({"width": width, "height": height})
+                page.reload()
+                expect(plan).to_be_visible()
+                suffix = "" if theme == "dark" else "-light"
+                page.screenshot(
+                    path=str(output / f"live-diagnostics{suffix}.jpg"),
+                    type="jpeg",
+                    quality=88,
+                    full_page=True,
+                    animations="disabled",
+                )
+            page.locator("#diagnostic-matrix-selection").select_option("full")
+            plan.get_by_text("Optional: choose a smaller full-coverage case subset").click()
+            plan.locator("[value='matrix.csv.postgres.append']").check()
+            plan.locator("[value='matrix.csv.mss.replace']").check()
+            plan.get_by_role("button", name="Preview route matrix").click()
+            expect(plan.get_by_text("1 bound · 1 unavailable · 53 not selected")).to_be_visible()
+            expect(plan.get_by_text("Seed, verify, then write", exact=False)).to_be_visible()
+            plan.get_by_role("button", name="Accept route plan").click()
+            expect(plan.get_by_role("button", name="Run accepted route matrix")).to_be_visible()
+            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
+                context.add_cookies(
+                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
+                )
+                page.set_viewport_size({"width": width, "height": height})
+                page.reload()
+                expect(plan.get_by_role("button", name="Run accepted route matrix")).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+                plan.screenshot(
+                    path=str(output / f"diagnostic-matrix-preview-{theme}.png"),
+                    animations="disabled",
+                )
+            plan.get_by_role("button", name="Run accepted route matrix").click()
+            report = page.get_by_role("textbox", name="Support report preview")
+            expect(report).to_be_visible(timeout=45000)
+            canonical = report.input_value()
+            assert "Suite version: route-matrix-v1" in canonical
+            assert "matrix_seed_verified" in canonical
+            assert "matrix_transfer_verified" in canonical
+            assert "expected rows: 8; observed destination rows: 8" in canonical
+            assert "dm_diag_" not in canonical
+            assert "matrix.csv.mss.replace]: blocked" in canonical
+            with page.expect_download() as download:
+                page.get_by_role("link", name="Download report").click()
+            assert download.value.path().read_text() == canonical
+            page.get_by_role("button", name="Copy report").click()
+            assert page.evaluate("navigator.clipboard.readText()") == canonical
+            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
+                context.add_cookies(
+                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
+                )
+                page.set_viewport_size({"width": width, "height": height})
+                page.reload()
+                expect(report).to_have_value(canonical)
+                assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+                page.locator("#diagnostic-run").screenshot(
+                    path=str(output / f"diagnostic-matrix-result-{theme}.png"),
+                    animations="disabled",
+                )
+                page.locator("#diagnostic-checks").screenshot(
+                    path=str(output / f"diagnostic-matrix-checks-{theme}.png"),
+                    animations="disabled",
                 )
         finally:
             browser.close()

@@ -550,6 +550,77 @@ class DatabricksConnector:
             if connection is not None:
                 _cleanup_quietly(connection.close)
 
+    def matrix_table_identity(self, credentials, locator, *, expected_run_id: str = ""):
+        """Identify a specific Delta object and committed version for bounded readback."""
+        inspected = self.inspect_object(credentials, locator)
+        target = inspected.locator
+        if not isinstance(target, DatabricksTableLocator) or not target.object_id:
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT,
+                "The Delta diagnostic target identity is unavailable.",
+            )
+        try:
+            with self._sql_cursor(credentials) as cursor:
+                cursor.execute(f"DESCRIBE HISTORY {_qualified(target)} LIMIT 1")
+                row = cursor.fetchone()
+                names = [str(column[0]).casefold() for column in cursor.description]
+        except ConnectorError:
+            raise
+        except Exception as exc:
+            raise _provider_error(exc, "diagnostic Delta history") from None
+        values = dict(zip(names, row or (), strict=False))
+        version = values.get("version")
+        if type(version) is not int or version < 0:
+            raise ConnectorError(
+                TransferErrorCode.VERIFICATION_FAILED, "Delta did not return a committed version."
+            )
+        if (
+            expected_run_id
+            and not self._is_serverless_warehouse(credentials)
+            and str(values.get("usermetadata") or "") != expected_run_id
+        ):
+            raise ConnectorError(
+                TransferErrorCode.VERIFICATION_FAILED,
+                "The Delta commit marker did not match this diagnostic publication.",
+            )
+        return f"delta:{target.object_id}:{version}"
+
+    def _require_matrix_baseline(self, credentials, locator, fence):
+        from app.services.diagnostic_matrix_verification import (
+            read_fixture,
+            require_verified_baseline,
+        )
+
+        if fence.creates:
+            return
+        before = self.matrix_table_identity(credentials, locator)
+        if not fence.expected_identity or before != fence.expected_identity:
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT,
+                "The approved Delta seed identity or version changed.",
+            )
+        require_verified_baseline(
+            read_fixture(
+                self, credentials, locator, case=fence.case, seed=True, limits=fence.limits
+            )
+        )
+        if self.matrix_table_identity(credentials, locator) != before:
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT,
+                "The approved Delta baseline changed during readback.",
+            )
+
+    def prepare_matrix_destination(
+        self, credentials, locator, schema, write_policy, *, run_id, fence
+    ):
+        self._require_matrix_baseline(credentials, locator, fence)
+        fence.authorize()
+        session = self.prepare_destination(
+            credentials, locator, schema, write_policy, run_id=run_id
+        )
+        self._load_state(session).matrix_fence = fence
+        return session
+
     def prepare_destination(
         self,
         credentials: Mapping[str, str],
@@ -700,6 +771,8 @@ class DatabricksConnector:
 
     def finalize(self, load_session: LoadSession) -> DestinationManifest:
         state = self._load_state(load_session)
+        if state.matrix_fence is not None:
+            self._require_matrix_baseline(state.credentials, state.locator, state.matrix_fence)
         self._validate_target(
             state.credentials,
             state.locator,
@@ -749,6 +822,8 @@ class DatabricksConnector:
                     cursor.execute(
                         "SET spark.databricks.delta.commitInfo.userMetadata = ?", [operation_id]
                     )
+                if state.matrix_fence is not None:
+                    state.matrix_fence.authorize()
                 _record_publication_event(
                     state.credentials,
                     "publish_submitted",
@@ -815,6 +890,23 @@ class DatabricksConnector:
             )
         except Exception:
             cleanup_pending = True
+        matrix_identity = ""
+        if state.matrix_fence is not None:
+            try:
+                unpinned = state.locator.model_copy(
+                    update={
+                        "object_id": "",
+                        "schema_fingerprint": "",
+                        "sensitivity_fingerprint": "",
+                    }
+                )
+                matrix_identity = self.matrix_table_identity(
+                    state.credentials, unpinned, expected_run_id=operation_id
+                )
+            except ConnectorError:
+                # Commit is already recorded. A missing version/marker is
+                # incomplete evidence, never permission to retry the write.
+                pass
         self._loads.pop(operation_id, None)
         return DestinationManifest(
             locator=state.locator,
@@ -824,6 +916,7 @@ class DatabricksConnector:
             details={
                 "write_mode": state.policy.kind.removeprefix("databricks_"),
                 "staging_cleanup_pending": str(cleanup_pending).lower(),
+                **({"matrix_target_identity": matrix_identity} if matrix_identity else {}),
             },
         )
 
@@ -977,6 +1070,17 @@ class DatabricksConnector:
         )
         self._loads.pop(run_id, None)
         return AbortResult.ROLLED_BACK
+
+    def validate_staging_recovery(self, *, run_id: str, staging_name: str) -> None:
+        """Do not drop a same-named table in a replacement staging namespace."""
+        catalog, schema = _staging_schema(self.settings)
+        table = f"data_mover_{run_id.replace('-', '')[:32]}"
+        if staging_name != f"{catalog}.{schema}.{table}":
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT,
+                "The recorded staging namespace differs from the current configuration.",
+                retryable=False,
+            )
 
     def cleanup_staging(self, credentials: Mapping[str, str], *, run_id: str) -> None:
         """Idempotently drop only the deterministic staging table for a run."""
@@ -1402,6 +1506,7 @@ class _LoadState:
     bytes: int
     target_existed: bool = False
     target_object_id: str = ""
+    matrix_fence: Any = None
     target_schema_fingerprint: str = ""
     publish_submitted: bool = False
 

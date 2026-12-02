@@ -245,3 +245,20 @@ fresh preview for a new attempt.
 See the [CDO-5054 cleanup and reconciliation procedure](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md#resolve-cleanup-and-reconciliation)
 and [synthetic report example](stories/live-deployment-diagnostics-support-report.md#csv-to-postgresql-smoke-report-example).
 Share only the reviewed sanitized report through the approved support channel.
+
+
+### A route matrix case is blocked or unverified
+
+Open **Admin → Diagnostics** and review the case-specific reason, seed outcome and child
+pipeline. A bound plan is not proof of provider permission. If the writer is disabled or an
+exact source/destination, sibling, staging or folder grant is missing, ask the operator to
+review the [route matrix approval fields](configuration.md#configure-route-and-write-mode-diagnostics).
+If the fixture changed, restore only the separately approved synthetic fixture using the
+normal provider workflow and preview a new plan. Never substitute a production source.
+If Databricks is stopped, verify the approved compute, saved startup policy, deployment gates
+and per-plan consent; wait for SQL/catalog readiness. A failed seed prevents the dependent
+write, while ambiguous publication retains a target hold and stops further mutation. After
+terminal outcome, inspect the exact resource and child reconciliation before confirming
+cleanup. Use the [LD-6 guide](stories/live-deployment-diagnostics-route-and-write-mode-coverage.md) for expected row counts
+and safe report sharing. A full plan may exceed the 30-minute runtime; select the remaining
+cases in a new plan rather than replaying a published case.

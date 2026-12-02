@@ -663,6 +663,7 @@ def execute_transfer(
     diagnostic_limits: Mapping[str, int] | None = None,
     diagnostic_authorization_check: Callable[[], None] | None = None,
     diagnostic_create_only: bool = False,
+    diagnostic_matrix_fence=None,
     clock: Clock = system_clock,
     sleeper: Sleeper = system_sleep,
 ) -> None:
@@ -858,8 +859,12 @@ def execute_transfer(
             source.extract(
                 source_credentials,
                 snapshot.source,
-                batch_rows=settings.pipeline_batch_rows,
-                batch_bytes=settings.pipeline_batch_target_bytes,
+                batch_rows=min(settings.pipeline_batch_rows, max_rows + 1)
+                if max_rows is not None
+                else settings.pipeline_batch_rows,
+                batch_bytes=min(settings.pipeline_batch_target_bytes, max_bytes)
+                if max_bytes is not None
+                else settings.pipeline_batch_target_bytes,
             )
         )
         last_heartbeat = started
@@ -1150,6 +1155,13 @@ def execute_transfer(
         if diagnostic_authorization_check is not None:
             diagnostic_authorization_check()
 
+        if diagnostic_matrix_fence is not None:
+            from app.services.diagnostic_matrix_verification import verify_input
+
+            verify_input(source_manifest_schema, spool.batches(), diagnostic_matrix_fence)
+            if diagnostic_authorization_check is not None:
+                diagnostic_authorization_check()
+
         pipeline_runs.transition(
             db,
             run,
@@ -1158,21 +1170,51 @@ def execute_transfer(
             message="Starting destination load.",
         )
         _demo_stage_pause(settings, sleeper=sleeper)
-        prepare = destination.prepare_destination
-        if diagnostic_create_only:
-            prepare = getattr(destination, "prepare_diagnostic_destination", None)
-            if not callable(prepare):
+        if diagnostic_matrix_fence is not None:
+            from dataclasses import replace
+
+            if lease_lost():
+                raise RunConflictError("This worker no longer holds the run lease.")
+            if cancel_requested():
+                pipeline_runs.cancel_claimed_run(db, run, lease_token=lease_token)
+                return
+            if diagnostic_authorization_check is not None:
+                diagnostic_authorization_check()
+            diagnostic_matrix_fence = replace(
+                diagnostic_matrix_fence, authorization_check=diagnostic_authorization_check
+            )
+            matrix_prepare = getattr(destination, "prepare_matrix_destination", None)
+            if not callable(matrix_prepare):
                 raise ConnectorError(
                     TransferErrorCode.PERMISSION_DENIED,
-                    "The diagnostic create-only writer is unavailable.",
+                    "The provider's guarded diagnostic writer is unavailable.",
+                    retryable=False,
                 )
-        prepared_session = prepare(
-            destination_credentials,
-            snapshot.destination,
-            schema,
-            snapshot.write_policy,
-            run_id=run.id,
-        )
+            prepared_session = matrix_prepare(
+                destination_credentials,
+                snapshot.destination,
+                schema,
+                snapshot.write_policy,
+                run_id=run.id,
+                fence=diagnostic_matrix_fence,
+            )
+        else:
+            prepare = destination.prepare_destination
+            if diagnostic_create_only:
+                prepare = getattr(destination, "prepare_diagnostic_destination", None)
+                if not callable(prepare):
+                    raise ConnectorError(
+                        TransferErrorCode.PERMISSION_DENIED,
+                        "The diagnostic create-only writer is unavailable.",
+                        retryable=False,
+                    )
+            prepared_session = prepare(
+                destination_credentials,
+                snapshot.destination,
+                schema,
+                snapshot.write_policy,
+                run_id=run.id,
+            )
         if not isinstance(prepared_session, LoadSession):
             raise ConnectorError(
                 TransferErrorCode.INTERNAL_ERROR, "The destination session is invalid."

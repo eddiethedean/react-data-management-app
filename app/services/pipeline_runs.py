@@ -143,7 +143,28 @@ def enqueue_run(
             raise LookupError("That diagnostic pipeline is no longer available.")
     elif diagnostic_child_id is not None:
         raise LookupError("That pipeline is no longer available.")
-    if diagnostic_child is not None and diagnostic_child.preview_id is not None:
+    if (
+        diagnostic_child is not None
+        and diagnostic_suite is not None
+        and diagnostic_suite.suite_version == "route-matrix-v1"
+    ):
+        from app.config import get_settings
+        from app.services.diagnostic_matrix import preview_for_phase, validate_phase
+
+        settings = diagnostic_settings or get_settings()
+        preview = preview_for_phase(db, diagnostic_suite, diagnostic_child.check_key, settings)
+        if preview.id != diagnostic_child.preview_id:
+            raise ValueError("The matrix dispatch preview changed.")
+        validate_phase(
+            db,
+            run=diagnostic_suite,
+            check=diagnostic_child.check_key,
+            preview=preview,
+            definition=locked_pipeline,
+            settings=settings,
+            snapshot=snapshot,
+        )
+    elif diagnostic_child is not None and diagnostic_child.preview_id is not None:
         from app.config import get_settings
         from app.services.diagnostic_scratch import (
             require_current_preview,
@@ -220,6 +241,7 @@ def enqueue_run(
         legacy_resource_identity=diagnostic_target_identity(locked_pipeline),
         exclude_run_id=diagnostic_suite_id,
         exclude_preview_id=(diagnostic_child.preview_id if diagnostic_child else None),
+        destination_locator=snapshot.destination,
     )
     from app.services.destination_identity import destination_connection_identity
 

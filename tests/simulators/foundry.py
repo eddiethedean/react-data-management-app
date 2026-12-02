@@ -75,6 +75,7 @@ class FoundrySimulator:
     def __init__(self, *, token: str = FOUNDRY_TOKEN) -> None:
         self.token = token
         self.files: dict[str, bytes] = {"notes.csv": DEFAULT_CSV}
+        self.strict_files = False
         self.created_datasets: list[dict[str, str]] = []
         self.legacy_create_only = False
         self.legacy_upload_only = False
@@ -92,6 +93,24 @@ class FoundrySimulator:
         self.base_url = ""
 
     def _with_binary_routes(self, app: FastAPI) -> FastAPI:
+        @app.middleware("http")
+        async def strict_listing(request: Request, call_next):
+            if (
+                self.strict_files
+                and request.method == "GET"
+                and request.url.path.endswith("/files")
+            ):
+                return JSONResponse(
+                    {
+                        "data": [
+                            {"path": name, "sizeBytes": len(body)}
+                            for name, body in self.files.items()
+                        ],
+                        "nextPageToken": "",
+                    }
+                )
+            return await call_next(request)
+
         @app.post("/api/v2/datasets", status_code=201)
         async def create_dataset(request: Request):
             if self.legacy_create_only:
@@ -131,7 +150,10 @@ class FoundrySimulator:
         async def download_content(dataset_rid: str, file_path: str, branchName: str = "master"):
             del dataset_rid
             self.last_download_branch = branchName
-            body = self.files.get(unquote(file_path), DEFAULT_CSV)
+            path = unquote(file_path)
+            if self.strict_files and path not in self.files:
+                return Response(status_code=404)
+            body = self.files.get(path, DEFAULT_CSV)
             return Response(content=body, media_type="application/octet-stream")
 
         @app.get("/api/v1/datasets/{dataset_rid}/files/{file_path}/content")

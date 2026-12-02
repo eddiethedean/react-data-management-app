@@ -1,0 +1,7 @@
+id,label,units,amount,active,note
+1,alpha,10,12.50,true,sample
+2,beta,0,0.00,false,
+3,gamma,-3,-7.25,true,sample
+4,delta,7,100.01,false,checked
+5,epsilon,42,19.90,true,
+6,zeta,1,0.05,false,checked

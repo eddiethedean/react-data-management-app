@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.connectors.errors import TransferErrorCode
 from app.domain.feedback import DataImpact
 from app.models import (
+    DatabricksPublication,
     LiveDiagnosticChild,
     LiveDiagnosticPreview,
     LiveDiagnosticResource,
@@ -27,6 +28,7 @@ from app.models import (
     PipelineRunStatus,
 )
 from app.schema import alembic_config
+from app.services.diagnostic_matrix_catalog import PROVISION_CASES, REPORT_CASE_LABELS
 from app.services.diagnostic_smoke_fixture import readback_state
 from app.services.pipeline_state import STAGE_FOR_STATUS
 
@@ -230,13 +232,14 @@ REPORT_MESSAGES = {
 # Registered checks/scenarios only. LD-5/LD-6 must add their IDs to this registry.
 REPORT_LABELS["diagnostic.transfer.synthetic"] = "Diagnostic transfer"
 REPORT_LABELS["diagnostic.transfer.csv_postgres_smoke"] = "CSV to PostgreSQL smoke transfer"
+REPORT_LABELS.update(REPORT_CASE_LABELS)
 REPORT_MESSAGES.update(
     {
         "transfer_prerequisite_failed": "A required deployment or PostgreSQL readiness check did not pass.",
         "transfer_fixture_or_preview_invalid": "The approved smoke fixture or preview was not current.",
         "transfer_verified": "All expected typed smoke fixture values and schema matched.",
-        "transfer_verification_mismatch": "The published smoke table did not match the expected fixture.",
-        "transfer_verification_incomplete": "The pipeline completed, but exact smoke readback was incomplete.",
+        "transfer_verification_mismatch": "The published diagnostic target did not match the expected fixture.",
+        "transfer_verification_incomplete": "The pipeline completed, but exact diagnostic readback was incomplete.",
         "transfer_cleanup_manual": "The fixture was verified; approved manual cleanup remains outstanding.",
         "transfer_cleanup_failed": "Scratch cleanup or publication identity requires reconciliation.",
         "readback_schema_mismatch": "The scratch schema or key constraint did not match.",
@@ -246,6 +249,32 @@ REPORT_MESSAGES.update(
         "readback_value_mismatch": "The observed typed fixture values did not match.",
         "readback_byte_limit_exceeded": "The readback exceeds its approved or deployment byte limit.",
         "readback_evidence_inconsistent": "Persisted readback evidence was incomplete or contradictory.",
+    }
+)
+REPORT_MESSAGES.update(
+    {
+        "matrix_case_unselected": "Outside the selected matrix coverage.",
+        "matrix_mode_unapproved": "The operator has not approved both the seed and requested write policy.",
+        "matrix_destination_unapproved": "No matching approved scratch destination is available.",
+        "matrix_source_unapproved": "No independent exact synthetic source fixture is approved.",
+        "matrix_source_fixture_mismatch": "The actual extracted synthetic fixture schema or typed values did not match; no destination load was started.",
+        "matrix_sibling_unapproved": "An exact committed sibling fixture must be approved for the destination.",
+        "matrix_staging_unapproved": "The configured staging namespace is not explicitly approved.",
+        "matrix_route_unsupported": "This directed route is not registered as supported.",
+        "matrix_seed_failed": "The suite-owned seed was not verified; the selected write was not attempted.",
+        "matrix_target_preflight_failed": "An approved target did not pass absence, namespace, or permission checks.",
+        "matrix_target_conflict": "The generated target or its dataset is held by another diagnostic.",
+        "matrix_case_preflight_failed": "A saved connection, fixture, approval, or provider preflight did not pass.",
+        "matrix_sibling_changed": "The approved sibling file could not be verified unchanged.",
+        "matrix_seed_verified": "The suite-owned seed identity, schema and typed baseline were verified.",
+        "matrix_transfer_verified": "The expected matrix fixture values and schema were independently verified.",
+        "matrix_cleanup_failed": "Readback finished, but scratch cleanup needs review.",
+        "matrix_folder_unapproved": "An explicit approved scratch parent folder is required.",
+        "matrix_provisioned": "The provider acknowledged creation of the scratch dataset; manual cleanup remains.",
+        "matrix_provisioning": "Creating the separately approved scratch dataset.",
+        "matrix_provision_failed": "The provider rejected scratch dataset creation.",
+        "matrix_provision_uncertain": "The dataset creation outcome requires manual reconciliation; further writes were stopped.",
+        "fixture_limits_exceeded": "The approved fixture row or byte budget is too small.",
     }
 )
 REPORT_CODES = REPORT_CODES | frozenset(REPORT_MESSAGES)
@@ -496,7 +525,7 @@ def verified_child_runs(db: Session, run: LiveDiagnosticRun) -> tuple[VerifiedCh
             PipelineDefinition.id == LiveDiagnosticChild.pipeline_definition_id,
             PipelineDefinition.diagnostic_suite_id == run.id,
             PipelineDefinition.diagnostic_check_key == LiveDiagnosticChild.check_key,
-            LiveDiagnosticChild.check_key.in_(REPORT_LABELS),
+            LiveDiagnosticChild.check_key.in_(set(REPORT_LABELS) - set(PROVISION_CASES)),
         )
         .order_by(LiveDiagnosticChild.created_at, LiveDiagnosticChild.id)
         .limit(MAX_CHECKS)
@@ -511,20 +540,104 @@ def verified_child_runs(db: Session, run: LiveDiagnosticRun) -> tuple[VerifiedCh
 def _approved_previews(db: Session, run: LiveDiagnosticRun) -> dict[str, LiveDiagnosticPreview]:
     if not run.approval_digest:
         return {}
-    return {
-        preview.id: preview
-        for preview in db.scalars(
-            select(LiveDiagnosticPreview)
-            .where(
-                LiveDiagnosticPreview.accepted_suite_id == run.id,
-                LiveDiagnosticPreview.user_id == run.user_id,
-                LiveDiagnosticPreview.approval_digest == run.approval_digest,
-                LiveDiagnosticPreview.status == "accepted",
-            )
-            .order_by(LiveDiagnosticPreview.created_at, LiveDiagnosticPreview.id)
-            .limit(MAX_CHECKS)
+    query = (
+        select(LiveDiagnosticPreview)
+        .where(
+            LiveDiagnosticPreview.accepted_suite_id == run.id,
+            LiveDiagnosticPreview.user_id == run.user_id,
+            LiveDiagnosticPreview.status == "accepted",
         )
+        .order_by(LiveDiagnosticPreview.created_at, LiveDiagnosticPreview.id)
+        .limit(MAX_CHECKS)
+    )
+    if run.suite_version != "route-matrix-v1":
+        return {
+            preview.id: preview
+            for preview in db.scalars(
+                query.where(LiveDiagnosticPreview.approval_digest == run.approval_digest)
+            )
+        }
+    from app.models import LiveDiagnosticMatrixPlan
+    from app.services.diagnostic_matrix import plan_manifest
+    from app.services.diagnostic_scratch import _canonical_digest
+
+    authority = _json_dict(run.credential_bindings_json)
+    plan_id = authority.get("plan_id")
+    if not isinstance(plan_id, str):
+        return {}
+    plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
+    if (
+        plan is None
+        or plan.user_id != run.user_id
+        or plan.status != "launched"
+        or plan.accepted_suite_id != run.id
+        or plan.plan_digest != run.approval_digest
+        or authority.get("plan_digest") != plan.plan_digest
+    ):
+        return {}
+    try:
+        manifest = plan_manifest(plan)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return {}
+    members = {
+        item["preview_id"]: (item["key"], item["preview_digest"])
+        for item in manifest["cases"]
+        if item.get("status") == "pending"
     }
+    found = {}
+    for preview in db.scalars(query):
+        binding = _json_dict(preview.bindings_json)
+        if members.get(preview.id) != (binding.get("case"), preview.preview_digest):
+            continue
+        if (
+            binding.get("plan_id") == plan.id
+            and binding.get("owner_id") == run.user_id
+            and binding.get("approval_digest") == preview.approval_digest
+            and preview.preview_digest
+            == _canonical_digest(
+                {
+                    "bindings": binding,
+                    "target": _json_dict(preview.target_locator_json),
+                    "preflight": _json_dict(preview.preflight_json),
+                }
+            )
+        ):
+            found[preview.id] = preview
+    return found
+
+
+def matrix_preflight_summary(details: object) -> str | None:
+    facts = _dict(details)
+    stage = _choice(
+        facts.get("matrix_preflight_stage"),
+        ("connection", "compute", "namespace", "target", "write_permission", "staging", "fixture"),
+    )
+    if stage == "unknown":
+        return None
+    reason = _choice(
+        facts.get("matrix_preflight_reason"),
+        REPORT_CODES
+        | {
+            "connection_incomplete",
+            "approved_compute_changed",
+            "target_preflight_unavailable",
+            "approved_namespace_not_visible",
+            "target_already_exists",
+            "scratch_schema_create_denied",
+            "staging_schema_not_configured",
+            "staging_schema_not_visible",
+        },
+    )
+    summary = f"Preflight stage: {stage}; reason: {reason}"
+    http = facts.get("matrix_preflight_http")
+    if isinstance(http, str) and len(http) == 3 and http.isascii() and http.isdigit():
+        http = safe_http_status(int(http))
+        if http is not None:
+            summary += f"; HTTP status: {http}"
+    sql = safe_sqlstate(facts.get("matrix_preflight_sqlstate"))
+    if sql:
+        summary += f"; SQLSTATE: {sql}"
+    return summary
 
 
 def _render_check(item: dict, key: str, reference: str, status: str, code: str) -> list[str]:
@@ -557,6 +670,14 @@ def _render_check(item: dict, key: str, reference: str, status: str, code: str) 
             f"last observed state: {_choice(details.get('last_compute_state'), _COMPUTE_STATES)}; "
             f"startup: {_choice(details.get('startup_outcome'), _START_OUTCOMES)}"
         )
+    if key in REPORT_CASE_LABELS and code == "matrix_target_preflight_failed":
+        summary = matrix_preflight_summary(details)
+        if summary:
+            lines.append(f"  {summary}")
+    if key in PROVISION_CASES:
+        lines.append(
+            f"  Parent receipt: {_choice(details.get('matrix_parent_receipt'), ('confirmed', 'unavailable'))}"
+        )
     if key == "deployment.database":
         gates = _dict(item.get("report_gates"))
         lines.append(
@@ -581,6 +702,13 @@ def _child_fixture(
         and binding.get("source_locator") == {"fixture_id": "ld3-synthetic-v1", "version": "1"}
     ):
         return "csv-smoke-v1", "ld3-synthetic-v1 (version 1)"
+    if (
+        child.check_key in REPORT_CASE_LABELS
+        and binding.get("matrix_version") == "route-matrix-v1"
+        and binding.get("fixture") == "ld3-synthetic-v1"
+        and binding.get("case") == child.check_key.removesuffix(".seed")
+    ):
+        return child.check_key, "ld3-synthetic-v1 (version 1)"
     return _choice(child.check_key, REPORT_LABELS), UNAVAILABLE
 
 
@@ -590,6 +718,14 @@ class ChildDisplayFacts:
     stage: str
     impact: str
     verification: str
+
+
+def _diagnostic_readback_state(child: VerifiedChild, facts: dict) -> str:
+    if child.check_key in REPORT_CASE_LABELS and child.check_key not in PROVISION_CASES:
+        from app.services.diagnostic_matrix_execution import matrix_readback_state
+
+        return matrix_readback_state(facts, child.check_key)
+    return readback_state(facts)
 
 
 def child_display_facts(child: VerifiedChild, check: dict) -> ChildDisplayFacts:
@@ -606,16 +742,18 @@ def child_display_facts(child: VerifiedChild, check: dict) -> ChildDisplayFacts:
         verification = "pending"
     elif verification == "verified":
         verified = (
-            readback_state(facts) == "verified"
+            _diagnostic_readback_state(child, facts) == "verified"
             if child.check_key == "diagnostic.transfer.csv_postgres_smoke"
+            or child.check_key in REPORT_CASE_LABELS
             else facts.get("diagnostic_readback_verified") is True
         )
         if not verified or pipeline.status != "succeeded":
             verification = "unverified"
     elif verification == "pending":
-        if child.check_key != "diagnostic.transfer.csv_postgres_smoke" or check.get(
-            "status"
-        ) not in {"running", "pending"}:
+        if (
+            child.check_key != "diagnostic.transfer.csv_postgres_smoke"
+            and child.check_key not in REPORT_CASE_LABELS
+        ) or check.get("status") not in {"running", "pending"}:
             verification = "unverified"
     return ChildDisplayFacts(
         _choice(pipeline.status, _PIPELINE_STATUSES),
@@ -628,7 +766,7 @@ def child_display_facts(child: VerifiedChild, check: dict) -> ChildDisplayFacts:
 def smoke_readback_summary(child: VerifiedChild, *, active: bool = False) -> str:
     """A safe, user-facing summary of recorded smoke comparison evidence."""
     facts = _json_dict(child.run.verification_json)
-    state = readback_state(facts)
+    state = _diagnostic_readback_state(child, facts)
     if state == "unknown" and active:
         state = "pending"
     return (
@@ -639,7 +777,10 @@ def smoke_readback_summary(child: VerifiedChild, *, active: bool = False) -> str
 
 
 def _render_child(
-    child: VerifiedChild, check: dict, previews: dict[str, LiveDiagnosticPreview]
+    child: VerifiedChild,
+    check: dict,
+    previews: dict[str, LiveDiagnosticPreview],
+    db: Session | None = None,
 ) -> list[str]:
     pipeline = child.run
     snapshot = _json_dict(pipeline.definition_snapshot_json)
@@ -650,10 +791,13 @@ def _render_child(
     scenario, fixture = _child_fixture(child, previews)
     expected = _number(facts.get("expected_rows"))
     observed = _number(facts.get("destination_rows_after"))
-    if child.check_key == "diagnostic.transfer.csv_postgres_smoke":
+    if (
+        child.check_key == "diagnostic.transfer.csv_postgres_smoke"
+        or child.check_key in REPORT_CASE_LABELS
+    ):
         expected = _number(facts.get("diagnostic_expected_rows"))
         observed = _number(facts.get("diagnostic_observed_rows"))
-    readback = readback_state(facts)
+    readback = _diagnostic_readback_state(child, facts)
     lines = [
         f"- Child run reference: {_reference(pipeline.id)} (status: {display.status}; destination impact: {display.impact}; verification: {display.verification})",
         f"  Scenario: {scenario}; fixture: {fixture}",
@@ -663,7 +807,10 @@ def _render_child(
         f"  Source bytes: {_number(facts.get('source_bytes'))}; loaded bytes: {_number(facts.get('loaded_bytes'))}",
         f"  Reconciliation required: {_bool_text(pipeline.reconciliation_required)}; reviewed: {_bool_text(pipeline.reconciliation_reviewed_at is not None)}",
     ]
-    if child.check_key == "diagnostic.transfer.csv_postgres_smoke":
+    if (
+        child.check_key == "diagnostic.transfer.csv_postgres_smoke"
+        or child.check_key in REPORT_CASE_LABELS
+    ):
         lines.append(
             f"  Diagnostic readback: {readback}; schema match: {_bool_text(facts.get('diagnostic_schema_match'))}; values match: {_bool_text(facts.get('diagnostic_values_match'))}"
         )
@@ -676,6 +823,24 @@ def _render_child(
             lines.append("  Row overflow: true (exact total not measured)")
         if reason != "unknown":
             lines.append(f"  Readback reason: {reason}")
+        if child.check_key in REPORT_CASE_LABELS:
+            from app.services.diagnostic_matrix_catalog import scenario_for_check
+
+            case, _ = scenario_for_check(child.check_key)
+            if case.destination in {"mss", "mcscop"}:
+                lines.append(
+                    f"  Sibling unchanged: {_bool_text(facts.get('matrix_sibling_unchanged'))}"
+                )
+            if case.destination == "databricks":
+                publication = db.get(DatabricksPublication, pipeline.id) if db is not None else None
+                stage_cleanup = facts.get("matrix_stage_cleanup")
+                if publication is not None and publication.user_id == pipeline.user_id:
+                    stage_cleanup = (
+                        "confirmed" if publication.state in {"complete", "unchanged"} else "pending"
+                    )
+                lines.append(
+                    f"  Staging cleanup: {_choice(stage_cleanup, ('pending', 'confirmed'))}"
+                )
         protocol = _dict(facts.get("report_protocol"))
         http = safe_http_status(protocol.get("http_status"))
         sql = safe_sqlstate(protocol.get("sqlstate"))
@@ -739,6 +904,8 @@ def _cleanup_lines(
             if preview
             and preview.provider == resource.provider
             and preview.approval_digest == resource.approval_digest
+            else "manual"
+            if resource.resource_kind == "foundry_dataset" and resource.check_key in PROVISION_CASES
             else "unknown"
         )
         scenario = _choice(resource.check_key, REPORT_LABELS)
@@ -783,7 +950,12 @@ def build_support_report(
         if isinstance(check, dict)
         and isinstance(key := check.get("key"), str)
         and key in REPORT_LABELS
-        and (key == "diagnostic.transfer" or key.startswith("diagnostic.transfer."))
+        and key not in PROVISION_CASES
+        and (
+            key == "diagnostic.transfer"
+            or key.startswith("diagnostic.transfer.")
+            or key in REPORT_CASE_LABELS
+        )
         and (
             isinstance(_dict(check.get("details")).get("pipeline_run_id"), str)
             or _choice(check.get("code"), REPORT_CODES)
@@ -824,7 +996,7 @@ def build_support_report(
         f"Report format: {REPORT_VERSION}",
         f"Run reference: {reference}",
         f"Application version: {_build(run.app_version)}",
-        f"Suite version: {_choice(run.suite_version, ('readiness-v1', 'csv-postgres-smoke-v1'))}",
+        f"Suite version: {_choice(run.suite_version, ('readiness-v1', 'csv-postgres-smoke-v1', 'route-matrix-v1'))}",
         f"Fixture: {fixture}",
         f"Mode: {_choice(run.mode, ('live', 'demo'))}",
         f"Run status: {_choice(run_status, REPORT_STATUSES | {'unsupported', 'needs_reconciliation'})}",
@@ -832,6 +1004,26 @@ def build_support_report(
         f"Finished: {_render_time(run.finished_at)}",
         f"Duration: {_duration(run.started_at, run.finished_at)}",
     ]
+    if run.suite_version == "route-matrix-v1":
+        from app.services.diagnostic_matrix_catalog import SCENARIOS
+
+        selected = {
+            item["key"]: item
+            for item in checks[:MAX_CHECKS]
+            if isinstance(item, dict)
+            and isinstance(item.get("key"), str)
+            and item["key"] in SCENARIOS
+            and item.get("code") != "matrix_case_unselected"
+        }
+        verified = {
+            child.check_key
+            for child in children
+            if child.check_key in selected
+            and child_display_facts(child, selected[child.check_key]).verification == "verified"
+        }
+        lines.append(
+            f"Route cases: {len(selected)} selected; {len(verified)} verified; {len(SCENARIOS) - len(selected)} outside selection"
+        )
     counts: Counter[str] = Counter()
     records: dict[str, dict] = {}
     rendered = []
@@ -895,7 +1087,7 @@ def build_support_report(
     lines.extend(["", "Checks:", *rendered, "", "Diagnostic child outcomes:"])
     if children:
         for child in children:
-            lines.extend(_render_child(child, records.get(child.check_key, {}), previews))
+            lines.extend(_render_child(child, records.get(child.check_key, {}), previews, db))
     elif not missing_child_evidence:
         lines.append("No verified linked diagnostic transfers.")
     if missing_child_evidence:

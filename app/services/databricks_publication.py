@@ -294,6 +294,10 @@ def process_pending_publication_recovery(
             )
             db.commit()
             return True
+        pipeline_run = db.get(PipelineRun, record.run_id)
+        if pipeline_run is None or pipeline_run.is_diagnostic:
+            credentials["startup_policy"] = "manual"
+            credentials.pop("_startup_request", None)
         if credentials.get("startup_policy") == "allow_start":
             recovery_user_id = record.user_id
 
@@ -322,6 +326,7 @@ def process_pending_publication_recovery(
         operation = {
             "run_id": record.run_id,
             "state": record.state,
+            "staging_name": record.staging_name,
             "target_locator_json": record.target_locator_json,
             "submission_id": record.submission_id,
             "submitted_at_ms": (
@@ -382,6 +387,9 @@ def process_pending_publication_recovery(
         cleanup = getattr(connector, "cleanup_staging", None)
         if not callable(cleanup):
             raise RuntimeError("The Databricks connector cannot clean run staging.")
+        validate_staging = getattr(connector, "validate_staging_recovery", None)
+        if callable(validate_staging):
+            validate_staging(run_id=operation["run_id"], staging_name=operation["staging_name"])
         cleanup(credentials, run_id=operation["run_id"])
         with session_factory() as db:
             record = db.scalar(

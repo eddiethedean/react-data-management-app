@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- LD-6: approved route and write-mode diagnostics with immutable multi-case plans,
+  verified synthetic seeds and source fixtures, all 55 route/policy candidates, separate
+  Foundry provisioning consent, and bounded Databricks compute/SQL readiness.
+- Per-case typed readback and identity-fenced PostgreSQL cleanup, independent Foundry
+  sibling and Delta version/staging evidence, and sanitized matrix support reports.
+- Route matrix administrator/operator guidance, fixture downloads, and isolated
+  integration and desktop regression coverage. NIPR live acceptance remains pending.
+
 ## [021226.1] — 2026-12-02
 
 ### Added

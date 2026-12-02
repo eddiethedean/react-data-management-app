@@ -315,6 +315,145 @@ class PostgresConnector(DiagnosticScratchCleaner):
         finally:
             conn.close()
 
+    @staticmethod
+    def _matrix_read_cursor(cursor, locator, *, expected_identity, case, seed, limits):
+        from app.services.diagnostic_matrix_catalog import rows_match
+
+        relation = sql.Identifier(locator.schema_name, locator.table)
+        cursor.execute(
+            """SELECT c.oid::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+               WHERE n.nspname=%s AND c.relname=%s AND c.relkind='r'""",
+            (locator.schema_name, locator.table),
+        )
+        identity = cursor.fetchone()
+        if identity is None or f"postgres-oid:{identity[0]}" != expected_identity:
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT, "The diagnostic scratch identity changed."
+            )
+        cursor.execute(
+            """SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull
+               FROM pg_attribute a WHERE a.attrelid=%s::oid AND a.attnum>0 AND NOT a.attisdropped
+               ORDER BY a.attnum""",
+            (identity[0],),
+        )
+        observed_schema = cursor.fetchall()
+        columns = case.columns(seed=seed)
+        types = {
+            "integer": "bigint",
+            "text": "text",
+            "decimal": "numeric(5,2)",
+            "boolean": "boolean",
+        }
+        expected_schema = [
+            (name, types[kind], name == "id")
+            for name, kind in zip(columns, case.types(seed=seed), strict=True)
+        ]
+        cursor.execute(
+            "SELECT conkey FROM pg_constraint WHERE conrelid=%s::oid AND contype='p'",
+            (identity[0],),
+        )
+        schema_match = observed_schema == expected_schema and cursor.fetchall() == [([1],)]
+        if not schema_match:
+            return {
+                "diagnostic_readback_state": "mismatch",
+                "diagnostic_schema_match": False,
+                "diagnostic_readback_reason": "readback_schema_mismatch",
+            }
+        cols = sql.SQL(",").join(sql.Identifier(column) for column in columns)
+        expected = case.expected(seed=seed)
+        # Bound count and total bytes on the server before fetching any actual values.
+        text_columns = [
+            name
+            for name, kind in zip(columns, case.types(seed=seed), strict=True)
+            if kind == "text"
+        ]
+        row_bytes = sql.SQL(" + ").join(
+            [sql.SQL("64")]
+            + [
+                sql.SQL("coalesce(octet_length({}),0)").format(sql.Identifier(name))
+                for name in text_columns
+            ]
+        )
+        cursor.execute(
+            sql.SQL(
+                "SELECT count(*),coalesce(sum({}),0) FROM (SELECT {} FROM {} LIMIT %s) AS bounded"
+            ).format(row_bytes, cols, relation),
+            (min(limits["rows"], len(expected)) + 1,),
+        )
+        count, size = cursor.fetchone()
+        if count > len(expected):
+            return {
+                "diagnostic_readback_state": "mismatch",
+                "diagnostic_schema_match": True,
+                "diagnostic_row_overflow": True,
+                "diagnostic_readback_reason": "readback_extra_rows",
+            }
+        if size > limits["bytes"]:
+            return {
+                "diagnostic_readback_state": "incomplete",
+                "diagnostic_schema_match": True,
+                "diagnostic_readback_reason": "readback_byte_limit_exceeded",
+            }
+        cursor.execute(
+            sql.SQL("SELECT {} FROM {} LIMIT %s").format(cols, relation), (len(expected),)
+        )
+        match = rows_match(cursor.fetchall(), expected)
+        return {
+            "diagnostic_readback_state": "verified" if match else "mismatch",
+            "diagnostic_schema_match": True,
+            "diagnostic_values_match": match,
+            "diagnostic_observed_rows": int(count),
+            **({} if match else {"diagnostic_readback_reason": "readback_value_mismatch"}),
+        }
+
+    def read_matrix_fixture(self, credentials, locator, *, expected_identity, case, seed, limits):
+        if not isinstance(locator, PostgresTableLocator):
+            raise ConnectorError(TransferErrorCode.DESTINATION_NOT_FOUND, "Invalid matrix target.")
+        conn = connect(credentials, self.settings)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                cursor.execute("SET LOCAL statement_timeout = '10s'")
+                cursor.execute("SET LOCAL lock_timeout = '5s'")
+                cursor.execute(
+                    sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(
+                        sql.Identifier(locator.schema_name, locator.table)
+                    )
+                )
+                return self._matrix_read_cursor(
+                    cursor,
+                    locator,
+                    expected_identity=expected_identity,
+                    case=case,
+                    seed=seed,
+                    limits=limits,
+                )
+        except psycopg.Error as exc:
+            raise _postgres_connector_error(exc, operation="diagnostic matrix readback") from None
+        finally:
+            conn.close()
+
+    def prepare_matrix_destination(
+        self, credentials, locator, schema, write_policy, *, run_id, fence
+    ):
+        if fence.creates:
+            return self.prepare_destination(
+                credentials,
+                locator,
+                schema,
+                write_policy,
+                run_id=run_id,
+                diagnostic_create_only=True,
+                matrix_fence=fence,
+            )
+        if not fence.expected_identity:
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT, "The matrix seed identity is unavailable."
+            )
+        return self.prepare_destination(
+            credentials, locator, schema, write_policy, run_id=run_id, matrix_fence=fence
+        )
+
     def preflight_diagnostic_target(self, credentials, locator: Locator) -> dict[str, bool]:
         """Check exact schema usage, name availability, and CREATE privilege in one query."""
         if not isinstance(locator, PostgresTableLocator):
@@ -987,7 +1126,9 @@ class PostgresConnector(DiagnosticScratchCleaner):
         *,
         run_id: str,
         diagnostic_create_only: bool = False,
+        matrix_fence=None,
     ) -> LoadSession:
+        self._matrix_fence = matrix_fence
         if not isinstance(locator, PostgresTableLocator):
             raise ConnectorError(
                 TransferErrorCode.DESTINATION_NOT_FOUND, "PostgreSQL locator is invalid."
@@ -1054,6 +1195,32 @@ class PostgresConnector(DiagnosticScratchCleaner):
         try:
             generated_columns: set[str] = set()
             with conn.cursor() as cursor:
+                if matrix_fence is not None and not matrix_fence.creates:
+                    from app.services.diagnostic_matrix_verification import (
+                        require_verified_baseline,
+                    )
+
+                    # Keep the exclusive relation lock through staging and publication.
+                    # No concurrent DDL or DML can replace the verified baseline.
+                    cursor.execute("SET LOCAL lock_timeout = '5s'")
+                    cursor.execute("SET LOCAL statement_timeout = '10s'")
+                    cursor.execute(
+                        sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(
+                            sql.Identifier(locator.schema_name, locator.table)
+                        )
+                    )
+                    require_verified_baseline(
+                        self._matrix_read_cursor(
+                            cursor,
+                            locator,
+                            expected_identity=matrix_fence.expected_identity,
+                            case=matrix_fence.case,
+                            seed=True,
+                            limits=matrix_fence.limits,
+                        )
+                    )
+                if matrix_fence is not None:
+                    matrix_fence.authorize()
                 recreates_schema = (
                     isinstance(write_policy, PostgresReplacePolicy)
                     and write_policy.schema_policy == "recreate"
@@ -1317,6 +1484,9 @@ class PostgresConnector(DiagnosticScratchCleaner):
         upsert_expected_rows: int | None = None
         try:
             with conn.cursor() as cursor:
+                fence = getattr(self, "_matrix_fence", None)
+                if fence is not None:
+                    fence.authorize()
                 if supplied_sequence_columns:
                     _advance_owned_sequences(
                         cursor, locator, load_session.staging_name, supplied_sequence_columns

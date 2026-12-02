@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import re
@@ -736,7 +737,9 @@ class FoundryClient:
                         raise error
                     self._dataset_files_api_version = version
                     written = 0
-                    byte_limit = max_bytes or self.settings.pipeline_max_source_bytes
+                    byte_limit = (
+                        self.settings.pipeline_max_source_bytes if max_bytes is None else max_bytes
+                    )
                     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                     descriptor = os.open(dest, flags, 0o600)
                     complete = False
@@ -772,7 +775,13 @@ class FoundryClient:
             raise ConnectorError(code, "The Foundry endpoint could not be reached.") from exc
 
     def upload_file(
-        self, dataset_rid: str, file_name: str, path: Path, *, branch: str = "master"
+        self,
+        dataset_rid: str,
+        file_name: str,
+        path: Path,
+        *,
+        branch: str = "master",
+        committed_only: bool = False,
     ) -> dict:
         v2_url = (
             f"{self.base_url}/api/v2/datasets/{dataset_rid}/files/"
@@ -791,6 +800,12 @@ class FoundryClient:
                 )
         except ConnectorError as exc:
             if exc.code == TransferErrorCode.INTERNAL_ERROR and exc.http_status == 400:
+                if committed_only:
+                    raise ConnectorError(
+                        TransferErrorCode.PERMISSION_DENIED,
+                        "Committed scratch upload is unavailable; preview upload is not permitted.",
+                        retryable=False,
+                    ) from exc
                 # Older Foundry deployments used by the original NIPR scripts can
                 # reject the current committed-upload query unless preview=true is
                 # present. A 400 response is safe to retry because no transaction
@@ -1099,6 +1114,20 @@ class FoundryConnector:
         finally:
             client.close()
 
+    def create_matrix_dataset(self, credentials, *, parent_folder_rid: str, name: str):
+        client = self._client(credentials)
+        try:
+            payload = client.create_dataset(parent_folder_rid, name)
+            parent = payload.get("parentFolderRid")
+            returned_name = payload.get("name")
+            return {
+                "rid": payload.get("rid"),
+                "parent_match": parent == parent_folder_rid if parent is not None else None,
+                "name_match": returned_name == name if returned_name is not None else None,
+            }
+        finally:
+            client.close()
+
     def test_connection(self, credentials) -> ConnectionHealth:
         client = self._client(credentials)
         try:
@@ -1110,9 +1139,15 @@ class FoundryConnector:
                     latency_ms=0,
                 )
             try:
-                branch, files = client.resolve_branch(rid)
+                if credentials.get("_diagnostic_exact_branch"):
+                    branch, files = client.resolve_branch(rid, client.default_branch)
+                else:
+                    branch, files = client.resolve_branch(rid)
             except ConnectorError as exc:
-                if exc.code != TransferErrorCode.SOURCE_NOT_FOUND:
+                if (
+                    credentials.get("_diagnostic_exact_branch")
+                    or exc.code != TransferErrorCode.SOURCE_NOT_FOUND
+                ):
                     raise
                 return ConnectionHealth(
                     status="connected",
@@ -1210,6 +1245,11 @@ class FoundryConnector:
         spool_root.mkdir(parents=True, exist_ok=True)
         try:
             branch, listed = client.resolve_branch(locator.dataset_rid, locator.branch)
+            if credentials.get("_diagnostic_exact_branch") and branch != locator.branch:
+                raise ConnectorError(
+                    TransferErrorCode.SOURCE_NOT_FOUND,
+                    "The approved diagnostic branch is unavailable.",
+                )
             table_markers, column_markers = client.sensitivity_metadata(
                 locator.dataset_rid, branch, configured
             )
@@ -1257,7 +1297,14 @@ class FoundryConnector:
                         branch,
                         file_path,
                         local_file,
-                        max_bytes=MAX_FOUNDRY_SCHEMA_PREVIEW_BYTES,
+                        max_bytes=min(
+                            MAX_FOUNDRY_SCHEMA_PREVIEW_BYTES,
+                            int(
+                                credentials.get(
+                                    "_diagnostic_max_bytes", MAX_FOUNDRY_SCHEMA_PREVIEW_BYTES
+                                )
+                            ),
+                        ),
                     )
                 except ConnectorError as exc:
                     if exc.code == TransferErrorCode.SOURCE_LIMIT_EXCEEDED:
@@ -1336,6 +1383,11 @@ class FoundryConnector:
         spool_root.mkdir(parents=True, exist_ok=True)
         try:
             branch, listed = client.resolve_branch(locator.dataset_rid, locator.branch)
+            if credentials.get("_diagnostic_exact_branch") and branch != locator.branch:
+                raise ConnectorError(
+                    TransferErrorCode.SOURCE_NOT_FOUND,
+                    "The approved diagnostic branch is unavailable.",
+                )
             available = {str(item.get("path") or ""): item for item in supported_files(listed)}
             if locator.file_paths == "all_supported":
                 paths = list(available)
@@ -1352,6 +1404,11 @@ class FoundryConnector:
                     TransferErrorCode.SOURCE_NOT_FOUND, "The dataset has no CSV or Parquet files."
                 )
             sequence = 1
+            remaining = (
+                int(credentials["_diagnostic_max_bytes"])
+                if credentials.get("_diagnostic_max_bytes")
+                else None
+            )
             with tempfile.TemporaryDirectory(prefix="foundry-extract-", dir=spool_root) as temp_dir:
                 extract_root = Path(temp_dir)
                 for path in paths:
@@ -1359,7 +1416,15 @@ class FoundryConnector:
                         prefix="source-", dir=extract_root
                     ) as source_dir:
                         dest = Path(source_dir) / "source"
-                        client.download_file(locator.dataset_rid, branch, path, dest)
+                        client.download_file(
+                            locator.dataset_rid,
+                            branch,
+                            path,
+                            dest,
+                            max_bytes=remaining,
+                        )
+                        if remaining is not None:
+                            remaining -= dest.stat().st_size
                         scan = _source_file_scan(dest, path)
                         for frame in scan.collect_batches(
                             chunk_size=max(1, batch_rows), maintain_order=True
@@ -1379,6 +1444,67 @@ class FoundryConnector:
         finally:
             client.close()
 
+    def matrix_file_identity(self, credentials, locator, *, max_bytes):
+        """Hash only one approved committed file, subject to the approval byte limit."""
+        if isinstance(locator, FoundryUploadLocator):
+            dataset, branch, filename = locator.dataset_rid, locator.branch, locator.file_name
+        elif (
+            isinstance(locator, FoundryDatasetFilesLocator)
+            and isinstance(locator.file_paths, list)
+            and len(locator.file_paths) == 1
+        ):
+            dataset, branch, filename = locator.dataset_rid, locator.branch, locator.file_paths[0]
+        else:
+            raise ConnectorError(
+                TransferErrorCode.PERMISSION_DENIED, "The diagnostic file selector is not exact."
+            )
+        client = self._client(credentials)
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="dm-diag-file-", dir=self.settings.pipeline_spool_root or None
+            ) as directory:
+                dest = Path(directory) / "fixture"
+                try:
+                    client.download_file(dataset, branch, filename, dest, max_bytes=max_bytes)
+                except ConnectorError as exc:
+                    if exc.code == TransferErrorCode.SOURCE_NOT_FOUND:
+                        return None
+                    raise
+                with dest.open("rb") as handle:
+                    return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
+        finally:
+            client.close()
+
+    def _require_matrix_file(self, credentials, locator, fence):
+        current = self.matrix_file_identity(credentials, locator, max_bytes=fence.limits["bytes"])
+        if current != fence.expected_identity:
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT,
+                "The approved scratch file identity changed.",
+            )
+        if fence.sibling is None or not fence.sibling_identity:
+            raise ConnectorError(
+                TransferErrorCode.PERMISSION_DENIED, "The approved sibling evidence is unavailable."
+            )
+        sibling = FoundryDatasetFilesLocator.model_validate(fence.sibling)
+        if (
+            self.matrix_file_identity(credentials, sibling, max_bytes=fence.limits["bytes"])
+            != fence.sibling_identity
+        ):
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT, "The approved sibling file changed."
+            )
+
+    def prepare_matrix_destination(
+        self, credentials, locator, schema, write_policy, *, run_id, fence
+    ):
+        self._require_matrix_file(credentials, locator, fence)
+        session = self.prepare_destination(
+            credentials, locator, schema, write_policy, run_id=run_id
+        )
+        self._matrix_fence = fence
+        return session
+
     def prepare_destination(
         self,
         credentials,
@@ -1394,6 +1520,7 @@ class FoundryConnector:
                 "Foundry destination locator is invalid.",
                 retryable=False,
             )
+        self._matrix_fence = None
         self._load_credentials = dict(credentials)
         spool_root = Path(self.settings.pipeline_spool_root or "/tmp")
         spool_root.mkdir(parents=True, exist_ok=True)
@@ -1555,12 +1682,30 @@ class FoundryConnector:
             local_size = path.stat().st_size
             rows = int(load_session.metadata.get("rows", "0")) or int(pl.read_parquet(path).height)
             client = FoundryClient(getattr(self, "_load_credentials", {}), self.settings)
-            payload = client.upload_file(
-                locator.dataset_rid,
-                locator.file_name,
-                path,
-                branch=locator.branch,
-            )
+            fence = getattr(self, "_matrix_fence", None)
+            matrix_identity = ""
+            if fence is not None:
+                if local_size > fence.limits["bytes"]:
+                    raise ConnectorError(
+                        TransferErrorCode.SOURCE_LIMIT_EXCEEDED,
+                        "The diagnostic Parquet file exceeds its approved byte limit.",
+                    )
+                # Recheck exact target and sibling at the committed upload boundary.
+                self._require_matrix_file(getattr(self, "_load_credentials", {}), locator, fence)
+                fence.authorize()
+                with path.open("rb") as handle:
+                    matrix_identity = "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
+                payload = client.upload_file(
+                    locator.dataset_rid,
+                    locator.file_name,
+                    path,
+                    branch=locator.branch,
+                    committed_only=True,
+                )
+            else:
+                payload = client.upload_file(
+                    locator.dataset_rid, locator.file_name, path, branch=locator.branch
+                )
             try:
                 size = int(payload.get("sizeBytes") or local_size)
             except (TypeError, ValueError):
@@ -1570,7 +1715,10 @@ class FoundryConnector:
                 rows=rows,
                 bytes=size,
                 remote_id=str(payload.get("path") or payload.get("filePath") or locator.file_name),
-                details={"publication": str(payload.get("_publication") or locator.publication)},
+                details={
+                    "publication": str(payload.get("_publication") or locator.publication),
+                    **({"matrix_target_identity": matrix_identity} if matrix_identity else {}),
+                },
             )
         except ConnectorError as exc:
             if exc.code in {

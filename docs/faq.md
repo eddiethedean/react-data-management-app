@@ -80,6 +80,8 @@ passing connection check does not prove live transfer acceptance. See the
 [diagnostics epic](stories/live-deployment-diagnostics-epic.md) and
 [smoke transfer guide](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md).
 
+For broader diagnostic transfer coverage, see the [LD-6 route matrix guide](stories/live-deployment-diagnostics-route-and-write-mode-coverage.md).
+
 **Is there a public REST or OpenAPI API?**  
 No. The product surface is an HTMX UI over FastAPI cookie sessions. Do not expect bearer-token
 resource APIs from this repository.

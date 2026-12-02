@@ -36,6 +36,9 @@ will become historical; choose dates relative to your capture day to reproduce t
 | Administrator live diagnostics, ready to run | [View](live-diagnostics.jpg) | [View](live-diagnostics-light.jpg) |
 | CDO-5047 completed support report preview (December 2, 2026) | [View](diagnostic-support-report-dark.png) | [View](diagnostic-support-report-light.png) |
 | CDO-5054 completed CSV-to-PostgreSQL smoke result (December 2, 2026) | [View](diagnostic-smoke-result-dark.png) | [View](diagnostic-smoke-result-light.png) |
+| LD-6 route matrix accepted plan | [View](diagnostic-matrix-preview-dark.png) | [View](diagnostic-matrix-preview-light.png) |
+| LD-6 route matrix verified seed and append | [View](diagnostic-matrix-checks-dark.png) | [View](diagnostic-matrix-checks-light.png) |
+| LD-6 route matrix completed report | [View](diagnostic-matrix-result-dark.png) | [View](diagnostic-matrix-result-light.png) |
 | Account | [View](account.jpg) | [View](account-light.jpg) |
 | Team | [View](team.jpg) | [View](team-light.jpg) |
 | Successful-transfer audit events | [View](audit-activity.jpg) | [View](audit-activity-light.jpg) |
@@ -185,3 +188,8 @@ node --test scripts/capture_docs_screenshots.test.cjs
 node --check scripts/capture_guardrail_screenshots.cjs
 git diff --check
 ```
+
+The [LD-6 matrix captures](diagnostic-matrix-capture.json) use the current working-tree
+implementation on December 2, 2026, app build `021226.1` and schema `0033_diag_matrix_plan`.
+The selected append case independently verifies a two-row seed and eight-row destination;
+MSS is visibly blocked without a scratch approval. These synthetic captures are not NIPR evidence.

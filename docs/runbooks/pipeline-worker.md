@@ -164,6 +164,12 @@ authorization and application-database exclusion are still revalidated.
   keep the suite and associated evidence beyond that window. The normal pipeline run/event
   retention is separate, and retained diagnostic children remain administrator-only after
   suite expiration.
+- LD-6 binds one accepted matrix plan to per-case scratch previews and a single active suite.
+  Each seed and write uses a deterministic ordinary pipeline child; the seed hold persists until
+  the dependent operation and cleanup settle. Resume the original suite, never requeue a
+  published phase. If a dataset-creation receipt is missing, the durable provisioning intent
+  requires manual reconciliation and further writes stop. Review source/target approval and
+  credential generations if a phase is blocked. Follow the [LD-6 route matrix guide](../stories/live-deployment-diagnostics-route-and-write-mode-coverage.md).
 
 ## Reconciliation review
 

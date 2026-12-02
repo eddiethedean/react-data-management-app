@@ -299,6 +299,7 @@ class LiveDiagnosticResource(Base):
     approval_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
     preview_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     remote_identity: Mapped[str | None] = mapped_column(Text, nullable=True)
+    matrix_evidence_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
     cleanup_status: Mapped[str] = mapped_column(String(32), default="not_started")
     state: Mapped[str] = mapped_column(String(24), default="planned", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -341,6 +342,31 @@ class LiveDiagnosticPreview(Base):
         String(36), ForeignKey("live_diagnostic_runs.id", ondelete="SET NULL"), nullable=True
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class LiveDiagnosticMatrixPlan(Base):
+    """Immutable, administrator-reviewed case selection and preview membership."""
+
+    __tablename__ = "live_diagnostic_matrix_plans"
+    __table_args__ = (
+        UniqueConstraint("user_id", "submission_key", name="uq_diag_matrix_submission"),
+        Index("ix_diag_matrix_expiry", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    submission_key: Mapped[str] = mapped_column(String(36))
+    plan_json: Mapped[str] = mapped_column(Text)
+    plan_digest: Mapped[str] = mapped_column(String(64))
+    request_digest: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16), default="previewed")
+    accepted_suite_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("live_diagnostic_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

@@ -33,7 +33,7 @@ from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.connectors.registry import connection_tester_for
 from app.database import current_session_factory
 from app.db_compat import execute_dml
-from app.domain.locators import DatabricksTableLocator, PostgresTableLocator
+from app.domain.locators import DatabricksTableLocator, FoundryUploadLocator, PostgresTableLocator
 from app.logging_config import log_event, safe_exception_traceback
 from app.models import (
     LiveDiagnosticChild,
@@ -335,7 +335,11 @@ def create_diagnostic_run(
 
     preview = None
     approval = None
-    if smoke_preview_id is None and submission_key and submission_key.startswith("smoke:"):
+    if (
+        smoke_preview_id is None
+        and submission_key
+        and submission_key.startswith(("smoke:", "matrix:"))
+    ):
         raise ValueError("The submission key is reserved for diagnostic smoke transfers.")
     if smoke_preview_id is not None:
         preview = db.scalar(
@@ -657,7 +661,24 @@ def prepare_diagnostic_child(
             or child.preview_id != preview_id
         ):
             raise ValueError("The diagnostic child does not match its persisted dispatch intent.")
-        if child.preview_id is not None:
+        if run.suite_version == "route-matrix-v1":
+            from app.config import get_settings
+            from app.services.diagnostic_matrix import preview_for_phase, validate_phase
+
+            authority = settings or get_settings()
+            preview = preview_for_phase(db, run, check_key, authority)
+            definition = db.get(PipelineDefinition, pipeline_definition_id)
+            if preview.id != child.preview_id or definition is None:
+                raise ValueError("The matrix child binding changed.")
+            validate_phase(
+                db,
+                run=run,
+                check=check_key,
+                preview=preview,
+                definition=definition,
+                settings=authority,
+            )
+        elif child.preview_id is not None:
             from app.config import get_settings
             from app.services.diagnostic_scratch import (
                 require_current_preview,
@@ -723,7 +744,18 @@ def prepare_diagnostic_child(
     if definition.diagnostic_suite_id not in {None, run.id}:
         raise ValueError("The diagnostic pipeline belongs to another suite.")
     preview = None
-    if preview_id is not None:
+    if run.suite_version == "route-matrix-v1":
+        from app.config import get_settings
+        from app.services.diagnostic_matrix import preview_for_phase, validate_phase
+
+        authority = settings or get_settings()
+        preview = preview_for_phase(db, run, check_key, authority)
+        if preview.id != preview_id:
+            raise ValueError("The matrix phase preview changed.")
+        validate_phase(
+            db, run=run, check=check_key, preview=preview, definition=definition, settings=authority
+        )
+    elif preview_id is not None:
         from app.config import get_settings
         from app.services.diagnostic_scratch import (
             require_current_preview,
@@ -737,7 +769,8 @@ def prepare_diagnostic_child(
             preview_id=preview_id,
             user_id=run.user_id,
             settings=authority,
-            allow_expired_linked_run=run.suite_version == "csv-postgres-smoke-v1",
+            allow_expired_linked_run=run.suite_version
+            in {"csv-postgres-smoke-v1", "route-matrix-v1"},
         )
         if preview.status != "accepted" or preview.accepted_suite_id not in {None, run.id}:
             raise ValueError("Accept an unexpired preview before dispatching its transfer.")
@@ -826,6 +859,7 @@ def dispatch_diagnostic_child(
         legacy_resource_identity=diagnostic_target_identity(pipeline),
         exclude_run_id=run.id,
         exclude_preview_id=preview_id,
+        destination_locator=json.loads(pipeline.destination_locator_json or "{}"),
     )
     child = prepare_diagnostic_child(
         db,
@@ -921,22 +955,31 @@ def dispatch_diagnostic_child(
             preview_id=child.preview_id,
             user_id=run.user_id,
             settings=authority,
-            allow_expired_linked_run=run.suite_version == "csv-postgres-smoke-v1",
+            allow_expired_linked_run=run.suite_version
+            in {"csv-postgres-smoke-v1", "route-matrix-v1"},
         )
         if preview.status != "accepted" or preview.accepted_suite_id not in {None, run.id}:
             raise ValueError("The accepted diagnostic preview is already linked elsewhere.")
         preview.accepted_suite_id = run.id
         destination = json.loads(preview.target_locator_json)
+        intent_key = check_key
+        intent_write = pipeline.write_mode
+        if run.suite_version == "route-matrix-v1":
+            from app.services.diagnostic_matrix_catalog import scenario_for_check
+
+            scenario, _ = scenario_for_check(check_key)
+            intent_key = scenario.key
+            intent_write = scenario.write_mode
         create_resource_intent(
             db,
             run_id=run.id,
-            check_key=check_key,
+            check_key=intent_key,
             provider=pipeline.destination_provider.casefold(),
             kind="pipeline_destination",
             intent={
                 "preview_id": preview.id,
                 "target_locator": destination,
-                "write_mode": pipeline.write_mode,
+                "write_mode": intent_write,
             },
             binding_digest=preview.approval_digest,
             resource_identity=preview.resource_identity,
@@ -1185,7 +1228,10 @@ def _finish_waiting_diagnostic_child(
         db.rollback()
         return False
     if (
-        child.check_key == "diagnostic.transfer.csv_postgres_smoke"
+        (
+            child.check_key == "diagnostic.transfer.csv_postgres_smoke"
+            or child.check_key.startswith("matrix.")
+        )
         and child_state in {"failed", "cancelled"}
         and child.pipeline_run_id is None
         and db.scalar(
@@ -1204,7 +1250,7 @@ def _finish_waiting_diagnostic_child(
             update(LiveDiagnosticResource)
             .where(
                 LiveDiagnosticResource.run_id == child.run_id,
-                LiveDiagnosticResource.check_key == child.check_key,
+                LiveDiagnosticResource.check_key == child.check_key.removesuffix(".seed"),
                 LiveDiagnosticResource.preview_id == child.preview_id,
                 LiveDiagnosticResource.state == "planned",
             )
@@ -1342,7 +1388,7 @@ def _record_uncertain_diagnostic_target(
     existing = db.scalar(
         select(LiveDiagnosticResource).where(
             LiveDiagnosticResource.run_id == child.run_id,
-            LiveDiagnosticResource.check_key == child.check_key,
+            LiveDiagnosticResource.check_key == child.check_key.removesuffix(".seed"),
             LiveDiagnosticResource.state.in_(ACTIVE_RESOURCE_STATES),
         )
     )
@@ -1350,7 +1396,7 @@ def _record_uncertain_diagnostic_target(
         db.add(
             LiveDiagnosticResource(
                 run_id=child.run_id,
-                check_key=child.check_key,
+                check_key=child.check_key.removesuffix(".seed"),
                 provider=pipeline.destination_provider.casefold(),
                 resource_kind="pipeline_destination",
                 resource_intent="diagnostic destination write",
@@ -1667,9 +1713,12 @@ def reconcile_diagnostic_children(db: Session, settings: Settings | None = None)
         if terminal_result is not None:
             from app.services.diagnostic_smoke_fixture import CHECK
 
-            if child.check_key == CHECK:
+            if child.check_key == CHECK or run.suite_version == "route-matrix-v1":
                 from app.config import get_settings
+                from app.services.diagnostic_matrix_execution import settle_matrix
                 from app.services.diagnostic_smoke import settle_smoke
+
+                settle = settle_matrix if run.suite_version == "route-matrix-v1" else settle_smoke
 
                 if (
                     run.status == "waiting_child"
@@ -1709,7 +1758,7 @@ def reconcile_diagnostic_children(db: Session, settings: Settings | None = None)
                 try:
                     with _diagnostic_heartbeat(run.id, settlement_token, status="waiting_child"):
                         try:
-                            terminal_result = settle_smoke(
+                            terminal_result = settle(
                                 db,
                                 run,
                                 child,
@@ -1795,6 +1844,7 @@ def require_diagnostic_target_available(
     legacy_resource_identity: str | None = None,
     exclude_run_id: str | None = None,
     exclude_preview_id: str | None = None,
+    destination_locator: object | None = None,
 ) -> None:
     from app.services.diagnostic_scratch import ACTIVE_RESOURCE_STATES
 
@@ -1820,11 +1870,33 @@ def require_diagnostic_target_available(
         )
     else:
         identity_clause = LiveDiagnosticResource.resource_identity == resource_identity
+    providers = (provider,)
+    preview_identities = {resource_identity}
+    if provider in {"mss", "mcscop"} and destination_locator is not None:
+        # MSS and MCS-COP may be two labels for the same Foundry endpoint.
+        # Conservatively reserve the exact RID/branch/path globally across both
+        # slots and publication modes; old locator-scoped holds remain valid.
+        foundry = FoundryUploadLocator.model_validate(destination_locator)
+        providers = ("mss", "mcscop")
+        for label in providers:
+            for publication in ("committed_upload", "preview_upload"):
+                preview_identities.add(
+                    diagnostic_target_identity_for(
+                        label, foundry.model_copy(update={"publication": publication})
+                    )
+                )
+        identity_clause = or_(
+            LiveDiagnosticResource.resource_identity.in_(preview_identities),
+            and_(
+                LiveDiagnosticResource.resource_kind == "foundry_dataset",
+                LiveDiagnosticResource.remote_identity == foundry.dataset_rid,
+            ),
+        )
     resource_query = (
         select(LiveDiagnosticResource.id)
         .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
         .where(
-            LiveDiagnosticResource.provider == provider,
+            LiveDiagnosticResource.provider.in_(providers),
             # Existing holds used a locator-only identity before connection
             # fingerprints were persisted. Keep them fail-closed for the same
             # credential owner while new holds are endpoint-scoped.
@@ -1839,13 +1911,14 @@ def require_diagnostic_target_available(
 
     from app.services.diagnostic_scratch import reserved_preview_query
 
-    preview_query = reserved_preview_query(resource_identity).where(
-        LiveDiagnosticPreview.provider == provider
-    )
-    if exclude_preview_id:
-        preview_query = preview_query.where(LiveDiagnosticPreview.id != exclude_preview_id)
-    if db.scalar(preview_query.limit(1)) is not None:
-        raise ValueError("The diagnostic target is reserved by an active preview.")
+    for identity in preview_identities:
+        preview_query = reserved_preview_query(identity).where(
+            LiveDiagnosticPreview.provider.in_(providers)
+        )
+        if exclude_preview_id:
+            preview_query = preview_query.where(LiveDiagnosticPreview.id != exclude_preview_id)
+        if db.scalar(preview_query.limit(1)) is not None:
+            raise ValueError("The diagnostic target is reserved by an active preview.")
 
 
 def list_diagnostic_resources(
@@ -1877,7 +1950,10 @@ def resolve_diagnostic_resource(
     )
     if resource is None:
         raise LookupError("Diagnostic resource not found.")
-    if resource.check_key == "diagnostic.transfer.csv_postgres_smoke":
+    if (
+        resource.check_key == "diagnostic.transfer.csv_postgres_smoke"
+        or resource.check_key.startswith("matrix.")
+    ):
         suite = db.get(LiveDiagnosticRun, resource.run_id)
         if suite is not None and suite.status in ACTIVE_DIAGNOSTIC_STATUSES:
             raise ValueError(
@@ -1899,7 +1975,9 @@ def resolve_diagnostic_resource(
         child = db.scalar(
             select(LiveDiagnosticChild).where(
                 LiveDiagnosticChild.run_id == resource.run_id,
-                LiveDiagnosticChild.check_key == resource.check_key,
+                LiveDiagnosticChild.check_key.in_(
+                    (resource.check_key, resource.check_key + ".seed")
+                ),
                 LiveDiagnosticChild.dispatch_state == "uncertain",
             )
         )
@@ -1989,8 +2067,15 @@ def prune_diagnostic_history(
     for preview in stale_previews:
         db.delete(preview)
     db.flush()
-    from app.models import PipelineUpload
+    from app.models import LiveDiagnosticMatrixPlan, PipelineUpload
 
+    for plan in db.scalars(
+        select(LiveDiagnosticMatrixPlan).where(
+            LiveDiagnosticMatrixPlan.expires_at < cutoff,
+            LiveDiagnosticMatrixPlan.accepted_suite_id.is_(None),
+        )
+    ):
+        db.delete(plan)
     for upload in db.scalars(
         select(PipelineUpload).where(
             PipelineUpload.storage_key.like("diagnostic-smoke:%"),
@@ -2050,10 +2135,32 @@ def reconcile_stale_diagnostic_runs(db: Session, *, user_id: str | None = None) 
                 )
             ).all()
         )
+        provision_resources = list(
+            db.scalars(
+                select(LiveDiagnosticResource).where(
+                    LiveDiagnosticResource.run_id == run.id,
+                    LiveDiagnosticResource.resource_kind == "foundry_dataset",
+                    LiveDiagnosticResource.state.in_(
+                        ("creating", "uncertain", "reconciliation_required")
+                    ),
+                )
+            )
+        )
+        provision_keys = {resource.check_key for resource in provision_resources}
         has_pending_child = bool(child_keys)
         checks = json.loads(run.checks_json)
         expired = run.deadline_at is not None and run.deadline_at <= now
         for item in checks:
+            if item.get("key") in provision_keys:
+                item.update(
+                    status="failed", code="matrix_provision_uncertain", completed_at=now.isoformat()
+                )
+                continue
+            if provision_keys and item.get("status") in {"pending", "running"}:
+                item.update(
+                    status="blocked", code="diagnostic_not_run", completed_at=now.isoformat()
+                )
+                continue
             if item.get("key") in child_keys:
                 continue
             if item.get("status") not in {"pending", "running"}:
@@ -2094,7 +2201,9 @@ def reconcile_stale_diagnostic_runs(db: Session, *, user_id: str | None = None) 
             .where(*condition)
             .values(
                 checks_json=json.dumps(checks, separators=(",", ":")),
-                status="queued"
+                status="completed_with_failures"
+                if provision_keys and not has_pending_child
+                else "queued"
                 if has_pending_child
                 else "cancelled"
                 if run.cancel_requested_at is not None
@@ -2102,16 +2211,21 @@ def reconcile_stale_diagnostic_runs(db: Session, *, user_id: str | None = None) 
                 if expired
                 else "queued",
                 active_slot=None
-                if (expired or run.cancel_requested_at is not None) and not has_pending_child
+                if (expired or run.cancel_requested_at is not None or provision_keys)
+                and not has_pending_child
                 else "deployment",
                 worker_token=None,
                 lease_expires_at=None,
                 finished_at=now
-                if (expired or run.cancel_requested_at is not None) and not has_pending_child
+                if (expired or run.cancel_requested_at is not None or provision_keys)
+                and not has_pending_child
                 else None,
             ),
         )
         if result.rowcount:
+            for resource in provision_resources:
+                resource.state = "reconciliation_required"
+                resource.cleanup_status = "needs_reconciliation"
             db.commit()
         else:
             db.rollback()
@@ -2257,6 +2371,15 @@ def diagnostic_run_status(run: LiveDiagnosticRun) -> str:
 
 
 def _diagnostic_run_status(checks: list[dict[str, object]]) -> str:
+    matrix = any(str(item.get("key", "")).startswith("matrix.") for item in checks)
+    if matrix:
+        checks = [item for item in checks if item.get("code") != "matrix_case_unselected"]
+        if any(item.get("status") == "disabled" for item in checks):
+            return (
+                "completed_with_failures"
+                if any(item.get("status") == "failed" for item in checks)
+                else "completed_with_gaps"
+            )
     if any(item.get("status") == "failed" for item in checks):
         return "completed_with_failures"
     if checks and all(item.get("status") in {"passed", "succeeded", "disabled"} for item in checks):
@@ -2463,6 +2586,11 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                 _record_check(db, run, "deployment.database", "passed", "database_accessible")
         _check_spool(db, run, settings)
         _check_schema(db, run)
+        if run.suite_version == "route-matrix-v1":
+            from app.services.diagnostic_matrix_execution import dispatch_matrix
+
+            dispatch_matrix(db, run, settings)
+            return
 
         # Spool/schema checks can be recovered independently; the helper reads the refreshed
         # persisted state before deciding whether more work is needed.
@@ -3401,6 +3529,35 @@ def _record_unexpected_failure(run_id: str, worker_token: str, error: Exception)
                 or run.lease_expires_at <= utcnow()
             ):
                 return
+            if run.suite_version == "route-matrix-v1":
+                provision = db.scalar(
+                    select(LiveDiagnosticResource).where(
+                        LiveDiagnosticResource.run_id == run.id,
+                        LiveDiagnosticResource.resource_kind == "foundry_dataset",
+                        LiveDiagnosticResource.state.in_(
+                            ("creating", "uncertain", "reconciliation_required")
+                        ),
+                    )
+                )
+                if provision is not None:
+                    from app.services.diagnostic_matrix_execution import _stop_uncertain_provision
+
+                    _stop_uncertain_provision(db, run, provision)
+                    log_event(
+                        log,
+                        "diagnostic.check.failed",
+                        outcome="failed",
+                        reference_id=run_id,
+                        run_id=run_id,
+                        user_id=run.user_id,
+                        operation="diagnostic_dataset_create",
+                        error_code="matrix_provision_uncertain",
+                        exception_type=type(error).__name__,
+                        traceback=safe_exception_traceback(
+                            (type(error), error, error.__traceback__)
+                        ),
+                    )
+                    return
             pending_child = _pending_diagnostic_child(db, run_id, run.checks_json)
             if pending_child is not None:
                 # Keep the deployment slot and durable child intent recoverable.
@@ -3655,6 +3812,7 @@ def _request_diagnostic_compute_start(
     prior_details: Mapping[str, object] | None = None,
     progress: Callable[[dict[str, str]], None] | None = None,
     on_error: Callable[[Exception], None] | None = None,
+    additional_authorization: Callable[[], None] | None = None,
 ) -> str:
     """Submit an authorized start once, then observe it until ready or terminal."""
     if not settings.pipeline_databricks_startup_contract_verified:
@@ -3728,6 +3886,17 @@ def _request_diagnostic_compute_start(
         else:
             from app.services.databricks_compute import request_compute_start
 
+            def authorize_start() -> None:
+                _require_diagnostic_compute_start_authorized(
+                    db,
+                    run_id=run.id,
+                    worker_token=run.worker_token or "",
+                    user_id=user.id,
+                    expected_identity=expected_identity,
+                )
+                if additional_authorization is not None:
+                    additional_authorization()
+
             try:
                 with _diagnostic_databricks_io(deadline_at):
                     result = request_compute_start(
@@ -3739,13 +3908,7 @@ def _request_diagnostic_compute_start(
                         observed_state=state,
                         require_opt_in=True,
                         on_uncertain=on_error,
-                        before_start=lambda: _require_diagnostic_compute_start_authorized(
-                            db,
-                            run_id=run.id,
-                            worker_token=run.worker_token or "",
-                            user_id=user.id,
-                            expected_identity=expected_identity,
-                        ),
+                        before_start=authorize_start,
                     )
             except ConnectorError as exc:
                 _require_diagnostic_wait_authorized(db, run, user, expected_identity)

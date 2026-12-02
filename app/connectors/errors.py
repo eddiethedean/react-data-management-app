@@ -32,6 +32,7 @@ class TransferErrorCode(StrEnum):
     PARTIAL_WRITE = "partial_write"
     PUBLISH_UNCERTAIN = "publish_uncertain"
     VERIFICATION_FAILED = "verification_failed"
+    DIAGNOSTIC_FIXTURE_MISMATCH = "diagnostic_fixture_mismatch"
     CANCELLED_BY_USER = "cancelled_by_user"
     WORKER_LOST = "worker_lost"
     INTERNAL_ERROR = "internal_error"

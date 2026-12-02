@@ -326,9 +326,12 @@ Complete the mandatory database upgrade in the initialization or redeployment pr
    PostgreSQL credentials in **Connections**. Run **Admin → Diagnostics → Run connection checks**
    first; absence of an approved scratch mapping does not block that readiness workflow.
 
-Only the fixed CSV-to-new-PostgreSQL-table scenario is executable through LD-5. Approval of
-other provider previews does not enable diagnostic writes. Do not configure production schemas
-or bypass disabled writer, metadata or compute gates.
+For LD-6, follow the [route matrix configuration](configuration.md#configure-route-and-write-mode-diagnostics)
+and prepare the exact synthetic source fixtures before launch. Use dedicated test-only destination
+and staging namespaces, separate source and destination grants, explicit write modes, and optional
+Foundry sibling/parent-folder grants. Do not configure production schemas or bypass disabled
+writer, metadata or compute gates. Start with CSV fan-out or a smaller selected subset; record
+which cases actually run and whether readback and cleanup are confirmed.
 
 ### 6. Start and verify
 

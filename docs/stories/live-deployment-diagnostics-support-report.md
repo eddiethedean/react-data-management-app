@@ -178,3 +178,15 @@ acceptance of report sharing on NIPR Posit Connect remains separate.
 - [Run and verify the CSV to PostgreSQL smoke transfer (LD-5)](live-deployment-diagnostics-postgresql-smoke-transfer.md)
 - [LD-4 implementation plan](../plans/live-deployment-diagnostics.md#data-mover-copy-a-sanitized-support-report-ld-4)
 - [Troubleshooting](../troubleshooting.md)
+
+
+## Route matrix evidence (LD-6)
+
+A route matrix report identifies the fixed suite version, every selected and unselected
+case, seed and operation child references, independent readback and expected/observed rows.
+It also distinguishes Foundry sibling preservation and dataset parent receipt evidence,
+Databricks staging settlement, and diagnostic target cleanup. Use the
+[LD-6 route matrix guide](live-deployment-diagnostics-route-and-write-mode-coverage.md)
+to interpret these outcomes. Provider locations, fixture contents, credentials, raw
+responses and resource receipts remain internal; the copied report includes only
+allowlisted outcome facts.

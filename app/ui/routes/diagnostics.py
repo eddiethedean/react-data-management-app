@@ -18,10 +18,20 @@ from starlette.responses import Response
 
 from app.dependencies import AdminAuth, DbSession, RequireCsrf, SettingsDep
 from app.models import LiveDiagnosticPreview, LiveDiagnosticRun, utcnow
+from app.services.diagnostic_matrix import (
+    accept_matrix_plan,
+    create_matrix_plan,
+    is_matrix_preview,
+    launch_matrix_plan,
+    owned_plan,
+    plan_manifest,
+)
+from app.services.diagnostic_matrix_catalog import DESTINATIONS, LABELS, SCENARIOS
 from app.services.diagnostic_reports import (
     REPORT_LABELS,
     REPORT_MESSAGES,
     child_display_facts,
+    matrix_preflight_summary,
     report_schema_revision,
     smoke_readback_summary,
     verified_child_runs,
@@ -86,7 +96,11 @@ _STATUS_TONES: dict[str, Literal["neutral", "info", "success", "warning", "dange
 
 
 def _scratch_setup(request: Request, settings, preview, *, csrf_token: str):
-    approvals = scratch_approvals(settings)
+    approvals = [
+        item
+        for item in scratch_approvals(settings)
+        if not (item.matrix and item.matrix.source_only)
+    ]
     if not approvals:
         return surface_card(
             Stack(
@@ -110,7 +124,7 @@ def _scratch_setup(request: Request, settings, preview, *, csrf_token: str):
         Text(
             "This preview uses the built-in synthetic CSV fixture and allocates a unique target "
             "inside an operator-approved namespace. Previewing does not write data or start compute. "
-            "Only the approved PostgreSQL smoke scenario can currently be launched."
+            "Use this card for the original one-case PostgreSQL smoke test; use the matrix below for broader coverage."
         ),
         Form(
             csrf_hidden(csrf_token),
@@ -304,6 +318,241 @@ def _scratch_setup(request: Request, settings, preview, *, csrf_token: str):
     return surface_card(Stack(*children, gap="md"))
 
 
+def _matrix_setup(request: Request, db: DbSession, plan, *, csrf_token: str):
+    choices = [
+        html.option("CSV fan-out (one representative policy per writer)", value="fanout"),
+        html.option("Remote source verification (one reference sink)", value="remote"),
+        html.option("Full route and write mode coverage", value="full"),
+    ]
+    subset = html.details(
+        html.summary("Optional: choose a smaller full-coverage case subset"),
+        Text("Leave all cases unchecked to use the whole selected coverage option."),
+        *[
+            html.fieldset(
+                html.legend(LABELS[provider]),
+                *[
+                    html.label(
+                        html.input(type="checkbox", name="case_ids", value=case.key),
+                        " " + case.label,
+                        class_="data-mover-matrix-choice",
+                    )
+                    for case in SCENARIOS.values()
+                    if case.destination == provider
+                ],
+            )
+            for provider in DESTINATIONS
+        ],
+    )
+    children: list[NodeLike] = [
+        html.h2("Route and write mode diagnostics"),
+        Text(
+            "Test approved synthetic data through the normal pipeline. Preview and acceptance do not write or start compute. Each selected route has its own generated scratch destination; seeded policies run in sequence. The suite has a 30-minute deadline."
+        ),
+        Form(
+            csrf_hidden(csrf_token),
+            html.input(type="hidden", name="submission_key", value=str(uuid.uuid4())),
+            html.label("Coverage", for_="diagnostic-matrix-selection"),
+            html.select(*choices, name="selection", id="diagnostic-matrix-selection"),
+            html.label(
+                "Reference destination (remote source verification only)",
+                for_="diagnostic-matrix-reference",
+            ),
+            html.select(
+                *[html.option(LABELS[p], value=p) for p in DESTINATIONS],
+                name="reference",
+                id="diagnostic-matrix-reference",
+            ),
+            html.label(
+                html.input(type="checkbox", name="startup", value="true"),
+                " Allow starting approved stopped Databricks compute for this plan (may incur charges). Saved startup policy and deployment gates still apply.",
+            ),
+            subset,
+            html.fieldset(
+                html.legend("Optional, separately approved dataset creation"),
+                html.label(
+                    html.input(type="checkbox", name="provision", value="mss"),
+                    " Create a scratch MSS dataset (manual cleanup).",
+                ),
+                html.label(
+                    html.input(type="checkbox", name="provision", value="mcscop"),
+                    " Create a scratch MCS-COP dataset (manual cleanup).",
+                ),
+            ),
+            Button("Preview route matrix", type="submit", variant="secondary"),
+            action=form_action(request, "/admin/diagnostics/matrix/preview"),
+            method="post",
+        ),
+    ]
+    if plan is not None:
+        children[2] = html.details(html.summary("Preview a new route plan"), children[2])
+        manifest = plan_manifest(plan)
+        selected = [
+            item for item in manifest["cases"] if item.get("code") != "matrix_case_unselected"
+        ]
+        eligible = sum(item["status"] == "pending" for item in selected)
+        children.extend(
+            [
+                html.h3("Review route plan"),
+                Text(
+                    "Coverage: "
+                    + {
+                        "fanout": "CSV fan-out",
+                        "remote": "Remote source verification",
+                        "full": "Full route and write mode coverage",
+                    }.get(manifest["selection"], "Unknown")
+                    + (
+                        f" → {LABELS.get(manifest['reference'], 'Unknown')}"
+                        if manifest["selection"] == "remote"
+                        else ""
+                    )
+                ),
+                Inline(
+                    Badge(plan.status, tone="info"),
+                    Text(
+                        f"{eligible} bound · {len(selected) - eligible} unavailable · {len(SCENARIOS) - len(selected)} not selected"
+                    ),
+                    gap="sm",
+                ),
+                Text(
+                    "Connection, exact fixture and target preflight checks are deferred until launch. No permission or write success is implied by a bound case."
+                ),
+                Text(
+                    f"Preview expires: {plan.expires_at.replace(tzinfo=UTC).isoformat(timespec='minutes')} (UTC)"
+                ),
+                Text(
+                    "Databricks start consent: "
+                    + ("granted for this plan" if manifest["startup"] else "not granted")
+                ),
+            ]
+        )
+        case_cards = []
+        for item in selected:
+            case = SCENARIOS[item["key"]]
+            desc: list[NodeLike] = [
+                Inline(
+                    Text(case.label),
+                    Badge(
+                        "bound" if item["status"] == "pending" else item["status"],
+                        tone="info" if item["status"] == "pending" else "warning",
+                    ),
+                    gap="sm",
+                ),
+            ]
+            preview = (
+                db.get(LiveDiagnosticPreview, item["preview_id"])
+                if item.get("preview_id")
+                else None
+            )
+            if preview is not None and preview.user_id == plan.user_id:
+                bindings = json.loads(preview.bindings_json)
+                target = json.loads(preview.target_locator_json)
+                if case.destination == "postgres":
+                    target_text = f"{target['schema']}.{target['table']}"
+                elif case.destination in {"mss", "mcscop"}:
+                    target_text = (
+                        f"{target['dataset_rid']} · {target['branch']} · {target['file_name']}"
+                    )
+                else:
+                    target_text = f"{target['catalog']}.{target['schema']}.{target['table']}"
+                source = bindings.get("source_locator")
+                source_text = "Built-in CSV fixture (ld3-synthetic-v1)"
+                if isinstance(source, dict):
+                    if case.source == "postgres":
+                        source_text = f"{source['schema']}.{source['table']}"
+                    elif case.source == "databricks":
+                        source_text = f"{source['catalog']}.{source['schema']}.{source['table']}"
+                    else:
+                        source_text = f"{source['dataset_rid']} · {source['branch']} · {', '.join(source['file_paths'])}"
+                desc.extend(
+                    [
+                        Text(f"Source fixture: {source_text}"),
+                        Text(f"Destination approval: {preview.approval_id}"),
+                        Text(f"Generated target: {target_text}"),
+                        Text(
+                            f"{'Seed, verify, then write' if case.seed else 'Create from confirmed absence'} · expected {len(case.expected())} rows · limit {bindings['limits']['rows']} rows / {bindings['limits']['bytes']} bytes · {bindings['cleanup']} target cleanup"
+                        ),
+                    ]
+                )
+            else:
+                desc.append(
+                    Text(
+                        REPORT_MESSAGES.get(
+                            item.get("code", ""), "The selected case is unavailable."
+                        )
+                    )
+                )
+            case_cards.append(
+                html.div(Stack(*desc, gap="xs"), class_="data-mover-diagnostic-check")
+            )
+        children.extend(case_cards)
+        not_selected = [
+            SCENARIOS[item["key"]].label
+            for item in manifest["cases"]
+            if item.get("code") == "matrix_case_unselected"
+        ]
+        if not_selected:
+            children.append(
+                html.details(
+                    html.summary(f"{len(not_selected)} cases outside this selection"),
+                    html.ul(*[html.li(label) for label in not_selected]),
+                )
+            )
+        for item in manifest["provision"]:
+            if item.get("code") == "matrix_case_unselected":
+                continue
+            binding = item.get("binding")
+            children.append(
+                html.div(
+                    Stack(
+                        Inline(
+                            Text(REPORT_LABELS[item["key"]]),
+                            Badge(
+                                "bound" if binding else item["status"],
+                                tone="info" if binding else "warning",
+                            ),
+                            gap="sm",
+                        ),
+                        Text(
+                            f"Generated dataset: {binding['name']} · approved parent: {binding['parent_folder']} · manual cleanup"
+                            if binding
+                            else REPORT_MESSAGES.get(item["code"], "Unavailable")
+                        ),
+                        gap="xs",
+                    ),
+                    class_="data-mover-diagnostic-check",
+                )
+            )
+        base = f"/admin/diagnostics/matrix/plans/{plan.id}"
+        if plan.status == "previewed" and plan.expires_at > utcnow():
+            children.append(
+                Form(
+                    csrf_hidden(csrf_token),
+                    Button("Accept route plan", type="submit", variant="secondary"),
+                    action=form_action(request, base + "/accept"),
+                    method="post",
+                )
+            )
+        elif plan.status == "accepted" and plan.expires_at > utcnow():
+            children.append(
+                Form(
+                    csrf_hidden(csrf_token),
+                    Button("Run accepted route matrix", type="submit"),
+                    action=form_action(request, base + "/run"),
+                    method="post",
+                )
+            )
+        elif plan.status == "launched" and plan.accepted_suite_id:
+            children.append(
+                html.a(
+                    "Open matrix run",
+                    href=page_href(request, f"/admin/diagnostics?run_id={plan.accepted_suite_id}"),
+                )
+            )
+        else:
+            children.append(Text("This plan has expired. Create a fresh preview."))
+    return html.div(surface_card(Stack(*children, gap="md")), id="diagnostic-matrix-setup")
+
+
 def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> None:
     @app.page(
         "/admin/diagnostics",
@@ -327,6 +576,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
         settings: SettingsDep,
         run_id: str = "",
         preview_id: str = "",
+        matrix_plan_id: str = "",
         notice: str = "",
     ) -> Response:
         request.state.hedron_authenticated = True
@@ -347,6 +597,16 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                     LiveDiagnosticPreview.user_id == auth.user.id,
                 )
             )
+        if preview is not None and is_matrix_preview(preview):
+            preview = None
+        matrix_plan = None
+        if matrix_plan_id:
+            try:
+                matrix_plan = owned_plan(db, user_id=auth.user.id, plan_id=matrix_plan_id)
+            except (LookupError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=404, detail="Diagnostic matrix plan not found"
+                ) from exc
         selected = None
         if run_id:
             try:
@@ -389,6 +649,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                 )
             ),
             _scratch_setup(request, settings, preview, csrf_token=auth.session.csrf_token),
+            _matrix_setup(request, db, matrix_plan, csrf_token=auth.session.csrf_token),
             _run_overview(request, selected, db=db, csrf_token=auth.session.csrf_token),
             *(
                 [
@@ -536,6 +797,11 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             raise HTTPException(status_code=404, detail="Diagnostic preview not found") from exc
         except (PermissionError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        # Matrix previews are accepted only as one immutable complete plan.
+        if is_matrix_preview(preview):
+            raise HTTPException(
+                status_code=409, detail="Accept this preview through its matrix plan."
+            )
         # Accepting an operator-approved preview is deliberately non-mutating at the provider.
         if preview.status == "previewed":
             preview.status = "accepted"
@@ -580,6 +846,102 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
 
             return await interaction_response(request, htmx_redirect(destination))
         return RedirectResponse(destination, status_code=status.HTTP_303_SEE_OTHER)
+
+    @app.action(
+        "/admin/diagnostics/matrix/preview",
+        fragment_regions=(MAIN_PANEL, TOAST_HOST, REQUEST_FEEDBACK),
+        include_in_schema=False,
+    )
+    async def diagnostics_matrix_preview(
+        request: Request,
+        auth: AdminAuth,
+        db: DbSession,
+        settings: SettingsDep,
+        _csrf: RequireCsrf,
+        submission_key: Annotated[str, FormField(max_length=36)],
+        selection: Annotated[str, FormField(max_length=16)],
+        reference: Annotated[str, FormField(max_length=16)] = "",
+        case_ids: Annotated[list[str] | None, FormField(max_length=55)] = None,
+        startup: Annotated[bool, FormField()] = False,
+        provision: Annotated[list[str] | None, FormField(max_length=2)] = None,
+    ) -> Response:
+        try:
+            plan = create_matrix_plan(
+                db,
+                user=auth.user,
+                settings=settings,
+                submission_key=submission_key,
+                selection=selection,
+                reference=reference,
+                subset=tuple(case_ids or ()),
+                startup=startup,
+                provision=tuple(provision or ()),
+            )
+        except (ValueError, PermissionError) as exc:
+            raise HTTPException(
+                status_code=409, detail="The matrix selection or scratch approval is unavailable."
+            ) from exc
+        return RedirectResponse(
+            redirect_path(request, f"/admin/diagnostics?matrix_plan_id={plan.id}"), status_code=303
+        )
+
+    @app.action(
+        "/admin/diagnostics/matrix/plans/{plan_id}/accept",
+        fragment_regions=(MAIN_PANEL, TOAST_HOST, REQUEST_FEEDBACK),
+        include_in_schema=False,
+    )
+    async def diagnostics_matrix_accept(
+        request: Request,
+        plan_id: str,
+        auth: AdminAuth,
+        db: DbSession,
+        settings: SettingsDep,
+        _csrf: RequireCsrf,
+    ) -> Response:
+        try:
+            plan = accept_matrix_plan(db, user_id=auth.user.id, settings=settings, plan_id=plan_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="Diagnostic matrix plan not found") from exc
+        except (ValueError, PermissionError) as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="The approved matrix changed or expired. Create a new preview.",
+            ) from exc
+        return RedirectResponse(
+            redirect_path(request, f"/admin/diagnostics?matrix_plan_id={plan.id}"), status_code=303
+        )
+
+    @app.action(
+        "/admin/diagnostics/matrix/plans/{plan_id}/run",
+        fragment_regions=(MAIN_PANEL, DIAGNOSTIC_RUN, TOAST_HOST, REQUEST_FEEDBACK),
+        include_in_schema=False,
+    )
+    async def diagnostics_matrix_run(
+        request: Request,
+        plan_id: str,
+        auth: AdminAuth,
+        db: DbSession,
+        settings: SettingsDep,
+        _csrf: RequireCsrf,
+    ) -> Response:
+        runtime = getattr(request.state, "execution", None)
+        if runtime is None or not runtime.is_accepting():
+            raise HTTPException(status_code=503, detail="The application runtime is unavailable")
+        try:
+            run = launch_matrix_plan(db, user=auth.user, settings=settings, plan_id=plan_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="Diagnostic matrix plan not found") from exc
+        except (ValueError, PermissionError, DiagnosticRunBusy) as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="The accepted plan is unavailable or another diagnostic is active.",
+            ) from exc
+        destination = redirect_path(request, f"/admin/diagnostics?run_id={run.id}")
+        if is_htmx_request(request):
+            from app.ui.interactions import htmx_redirect, interaction_response
+
+            return await interaction_response(request, htmx_redirect(destination))
+        return RedirectResponse(destination, status_code=303)
 
     @app.action(
         "/admin/diagnostics/run",
@@ -1020,6 +1382,25 @@ def _run_overview(request: Request, run: LiveDiagnosticRun | None, *, db, csrf_t
         Text(f"Application build: {run.app_version or 'unknown'}"),
         Text(announcement),
     ]
+    if run.suite_version == "route-matrix-v1":
+        selected = {
+            row["key"]: row
+            for row in diagnostic_checks_for_display(run)
+            if isinstance(row, dict)
+            and isinstance(row.get("key"), str)
+            and row["key"] in SCENARIOS
+            and row.get("code") != "matrix_case_unselected"
+        }
+        verified = sum(
+            child.check_key in selected
+            and child_display_facts(child, selected[child.check_key]).verification == "verified"
+            for child in verified_child_runs(db, run)
+        )
+        children.append(
+            Text(
+                f"Route coverage: {verified} verified / {len(selected)} selected · {len(SCENARIOS) - len(selected)} outside selection"
+            )
+        )
     if run.suite_version == "csv-postgres-smoke-v1":
         for child in verified_child_runs(db, run):
             if child.check_key == "diagnostic.transfer.csv_postgres_smoke":
@@ -1194,14 +1575,20 @@ def _run_announcement(run: LiveDiagnosticRun | None) -> str:
         subject = (
             "Smoke transfer"
             if run.suite_version == "csv-postgres-smoke-v1"
+            else "Route matrix"
+            if run.suite_version == "route-matrix-v1"
             else "Connection checks"
         )
-        verb = "is" if subject == "Smoke transfer" else "are"
+        verb = "is" if subject != "Connection checks" else "are"
         return f"{subject} {verb} {phase}. {progress} {summary}."
     result_status = diagnostic_run_status(run)
     summary = ", ".join(f"{count} {name}" for name, count in counts.items() if count)
     subject = (
-        "Smoke transfer" if run.suite_version == "csv-postgres-smoke-v1" else "Connection checks"
+        "Smoke transfer"
+        if run.suite_version == "csv-postgres-smoke-v1"
+        else "Route matrix"
+        if run.suite_version == "route-matrix-v1"
+        else "Connection checks"
     )
     return f"{subject} {result_status.replace('_', ' ')}. {summary}."
 
@@ -1214,6 +1601,7 @@ def _run_checks(run: LiveDiagnosticRun | None, *, db: DbSession, include_region:
         ("postgres", "PostgreSQL"),
         ("databricks", "Databricks"),
         ("diagnostic.transfer", "Diagnostic transfers"),
+        ("matrix", "Route and write mode coverage"),
     )
     if run is None:
         return html.div(
@@ -1233,6 +1621,14 @@ def _run_checks(run: LiveDiagnosticRun | None, *, db: DbSession, include_region:
         ]
         if not group_checks:
             continue
+        outside_selection = []
+        if prefix == "matrix":
+            outside_selection = [
+                check for check in group_checks if check.get("code") == "matrix_case_unselected"
+            ]
+            group_checks = [
+                check for check in group_checks if check.get("code") != "matrix_case_unselected"
+            ]
         results = []
         for check in group_checks:
             status_value = check.get("status", "pending")
@@ -1278,6 +1674,10 @@ def _run_checks(run: LiveDiagnosticRun | None, *, db: DbSession, include_region:
                         Text(f"Database revision: {current} · expected: {expected}")
                     )
             details = check.get("details")
+            if code == "matrix_target_preflight_failed":
+                summary = matrix_preflight_summary(details)
+                if summary:
+                    check_children.append(Text(summary))
             if check.get("key") == "databricks.compute" and isinstance(details, dict):
                 state = details.get("last_compute_state")
                 if isinstance(state, str) and state in {
@@ -1306,10 +1706,35 @@ def _run_checks(run: LiveDiagnosticRun | None, *, db: DbSession, include_region:
                         f"destination impact: {facts.impact} · verification: {facts.verification}"
                     )
                 )
+                if child.check_key.startswith("matrix."):
+                    check_children.append(
+                        Text(
+                            smoke_readback_summary(
+                                child, active=run.status in {"queued", "running", "waiting_child"}
+                            )
+                        )
+                    )
             results.append(
                 html.div(
                     Stack(*check_children, gap="xs"),
                     class_="data-mover-diagnostic-check",
+                )
+            )
+        if outside_selection:
+            results.append(
+                html.details(
+                    html.summary(
+                        f"{sum(check['key'] in SCENARIOS for check in outside_selection)} route cases outside the selection; {sum(check['key'] not in SCENARIOS for check in outside_selection)} optional cases not selected"
+                    ),
+                    html.ul(
+                        *[
+                            html.li(
+                                REPORT_LABELS.get(check["key"], "Diagnostic case")
+                                + " — not selected"
+                            )
+                            for check in outside_selection
+                        ]
+                    ),
                 )
             )
         groups.append(html.section(Stack(html.h2(heading), *results, gap="md")))
@@ -1373,7 +1798,15 @@ def _diagnostic_resources(
                         )
             except (TypeError, ValueError, RecursionError):
                 cleanup_is_automatic = False
-        intent_label = "Diagnostic scratch destination"
+        if resource.resource_kind == "foundry_dataset":
+            try:
+                intent = json.loads(resource.resource_intent)
+                target_label = f"Dataset: {intent['name']} · parent: {intent['parent_folder']} · RID: {resource.remote_identity or 'not confirmed'}"
+            except (KeyError, TypeError, ValueError):
+                target_label = (
+                    "Dataset receipt unavailable; reconcile in the approved scratch folder."
+                )
+        intent_label = REPORT_LABELS.get(resource.check_key, "Diagnostic scratch destination")
         children = [
             Inline(
                 Text(intent_label),
@@ -1388,7 +1821,10 @@ def _diagnostic_resources(
             Text(f"Cleanup status: {resource.cleanup_status.replace('_', ' ')}"),
         ]
         operator_action_allowed = not (
-            resource.check_key == "diagnostic.transfer.csv_postgres_smoke"
+            (
+                resource.check_key == "diagnostic.transfer.csv_postgres_smoke"
+                or resource.check_key.startswith("matrix.")
+            )
             and run.status in {"queued", "running", "waiting_child"}
         )
         if operator_action_allowed and resource.state in {

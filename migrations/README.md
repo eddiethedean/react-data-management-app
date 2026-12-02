@@ -59,8 +59,9 @@ The diagnostic revisions are:
 | `0030_dest_conn_identity` | Destination connection identity for stable target protection and worker revalidation. |
 | `0031_diag_scratch` | Operator-approved scratch preview, resource bindings and authorization. |
 | `0032_diag_run_origin` | Durable diagnostic pipeline origin, backfilled for existing linked children. Retained child history remains administrator-only after suite expiry. |
+| `0033_diag_matrix_plan` | Immutable LD-6 route-matrix plan, owner-scoped submission and suite binding, plus durable per-target phase evidence. |
 
-The current Alembic head in the working tree is **`0032_diag_run_origin`**. Upgrade before
+The current Alembic head in the working tree is **`0033_diag_matrix_plan`**. Upgrade before
 starting this build; `python -m app schema-status` must report matching Current and Head.
 Back up the application database before upgrade, do not prune unresolved diagnostic holds, and
 rehearse rollback from backup rather than downgrading a live deployment. The diagnostic

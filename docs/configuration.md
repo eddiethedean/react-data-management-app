@@ -246,9 +246,10 @@ Preview checks are read-only. PostgreSQL checks schema visibility, target-name a
 and the schema USAGE and CREATE grants. Foundry checks the approved dataset and branch can be listed and
 that the generated path is unused. Databricks checks management API compute state and, only if
 compute is already SQL-ready, target and configured staging-schema visibility and target-name
-availability. The preview does not start compute or test Foundry and Databricks write grants;
-those grants will be exercised by later executable diagnostic scenarios. An occupied target,
-failed required check, or unready Databricks compute cannot be accepted.
+availability. The original single-target scratch preview does not start compute or test Foundry and Databricks
+write grants. An occupied target, failed required check, or unready Databricks compute cannot be
+accepted in that preview. LD-6 uses an independent matrix plan with deferred provider preflight
+and explicit optional startup consent.
 
 Generate the fingerprint from endpoint fields with
 `uv run python scripts/diagnostic_endpoint_fingerprint.py --provider postgres --host db.example.gov --port 5432 --database analytics`.
@@ -311,6 +312,67 @@ require an existing private staging schema (default: `main.data_mover_staging`, 
 `PIPELINE_DATABRICKS_STAGING_SCHEMA`). See the
 [Databricks operator guide](providers/databricks.md#operator-gates) for the gate
 relationships and staging requirements. Never infer live readiness from a successful demo run.
+
+### Configure route and write mode diagnostics
+
+LD-6 extends the existing strict `DIAGNOSTIC_SCRATCH_APPROVALS` JSON manifest. See the
+[route matrix administrator guide](stories/live-deployment-diagnostics-route-and-write-mode-coverage.md)
+for fixture downloads, policy selection and result interpretation. Existing smoke approvals
+remain valid for their original create-only scenario. A route matrix uses separately approved
+synthetic source and destination mappings; it does not promote a legacy source selector to
+cross-provider execution.
+
+Use the same non-secret endpoint fingerprints and exact namespaces described above. Add the
+optional `matrix` object to a grant only when that capability is authorized:
+
+| Field | Required for |
+| --- | --- |
+| `matrix.source_fixture` | Exact typed source locator, also listed in `source_selectors`; required for each selected remote source. Use the six-row LD-6 synthetic fixture. |
+| `matrix.source_only` | A read-only grant with `write_modes: []`, a source fixture and the provider namespace fields. Use when this saved endpoint is not approved as a writer. |
+| `matrix.allow_recreate` | Explicit PostgreSQL incompatible-schema recreation consent; requires `create` and `replace` modes. Defaults to false. |
+| `matrix.sibling` | One exact Foundry dataset files locator in the approved destination dataset and branch, distinct from the generated target and source fixture. Required for committed replace. |
+| `matrix.parent_folder` | Optional exact Foundry parent folder RID for independently selected dataset creation. No folder grant is inferred from a dataset approval. |
+| `matrix.staging_schema` | Exact approved Databricks staging namespace matching `PIPELINE_DATABRICKS_STAGING_SCHEMA`. Required for Delta destination writes. |
+
+The namespace's existing provider contract is unchanged. The operator should grant minimum
+permission in a dedicated scratch namespace, including create for every selected case; append,
+upsert and replace must be explicitly listed when requested. Set row/byte caps that cover
+the final expected rows (up to eight) and the actual bounded source and destination observations,
+including Parquet overhead. The stricter source, destination and deployment budgets apply.
+Use `cleanup: "manual"` for MSS, MCS-COP and Databricks. Only PostgreSQL supports automatic
+identity-conditional target cleanup.
+
+For example, add these fields to a PostgreSQL approval (replace the selector with the exact
+operator-provisioned synthetic source, not an operational table):
+
+```json
+{
+  "source_selectors": [
+    {"kind": "postgres_table", "schema": "diag_fixture", "table": "ld6_synthetic"}
+  ],
+  "write_modes": ["create", "append", "upsert", "replace"],
+  "matrix": {
+    "source_fixture": {"kind": "postgres_table", "schema": "diag_fixture", "table": "ld6_synthetic"},
+    "allow_recreate": true
+  }
+}
+```
+
+For MSS and MCS-COP, authorize each slot independently. The exact `source_fixture` and
+`sibling` have `kind: "foundry_dataset_files"`, a dataset RID, branch and explicit
+`file_paths` list (use one file for the sibling). Never use `all_supported`.
+For Databricks the source selector has `kind: "databricks_table"`, the approved
+`workspace_id`, catalog, schema and table; the destination namespace retains the exact
+compute kind and ID. Existing writer, metadata visibility, publication acceptance, startup
+contract, endpoint authorization and saved startup policy still apply. The administrator
+must also grant startup consent for the specific route plan. Reserve the approved destination
+and staging namespaces exclusively for diagnostics; do not run unrelated writers on them.
+
+Preview and acceptance do not access or modify provider data. After explicit launch, the
+suite checks the current saved generations, exact approved fixture and target, and normal
+pipeline policy before staging. Changes to either saved connection or approval require a new
+plan; during execution they block affected cases. Never include passwords, tokens, raw
+customer data or arbitrary SQL in the manifest.
 
 ## Naming and precedence notes
 

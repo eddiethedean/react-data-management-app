@@ -961,9 +961,14 @@ def test_complete_browser_surface_is_registered_with_hedron(access_app) -> None:
     ]
     assert Counter(route.kind for route in routes) == {
         "page": 14,
-        "action": 38,
+        "action": 41,
         "view": 6,
     }
+    assert {
+        "/admin/diagnostics/matrix/preview",
+        "/admin/diagnostics/matrix/plans/{plan_id}/accept",
+        "/admin/diagnostics/matrix/plans/{plan_id}/run",
+    } <= {route.path for route in routes if route.kind == "action"}
     assert all(route.operation_id.startswith(f"hedron_{route.kind}_") for route in routes)
     assert all("csrf" in route.htmx_inference for route in routes if route.kind == "action")
     promotion = next(route for route in routes if route.path == "/admin/users/{user_id}/promote")

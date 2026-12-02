@@ -21,6 +21,7 @@ from pydantic import (
     Field,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 from sqlalchemy.orm import Session
@@ -43,6 +44,18 @@ def _now():
     return utcnow()
 
 
+class MatrixApproval(BaseModel):
+    """Explicit LD-6 extensions; absent on existing smoke/source grants."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    source_only: bool = False
+    source_fixture: dict[str, object] | None = None
+    sibling: dict[str, object] | None = None
+    staging_schema: str = Field(default="", max_length=520)
+    allow_recreate: bool = False
+    parent_folder: str = Field(default="", max_length=256)
+
+
 class ScratchApproval(BaseModel):
     """One exact operator-approved provider endpoint and scratch namespace."""
 
@@ -57,12 +70,21 @@ class ScratchApproval(BaseModel):
     max_rows: int = Field(default=100, ge=1, le=10_000)
     max_bytes: int = Field(default=1_048_576, ge=1, le=20_971_520)
     cleanup: Literal["automatic", "manual"] = "automatic"
+    matrix: MatrixApproval | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_approval(self, handler):
+        result = handler(self)
+        # Existing LD-5 grants keep their exact historical digest.
+        if self.matrix is None:
+            result.pop("matrix", None)
+        return result
 
     @field_validator("write_modes")
     @classmethod
     def unique_modes(cls, value: list[str]) -> list[str]:
         allowed = {"create", "append", "upsert", "replace"}
-        if not value or len(set(value)) != len(value) or not set(value) <= allowed:
+        if len(set(value)) != len(value) or not set(value) <= allowed:
             raise ValueError("Scratch approvals contain an unsupported or duplicate write mode.")
         return value
 
@@ -147,6 +169,43 @@ class ScratchApproval(BaseModel):
                 raise ValueError("Each source approval must identify one exact provider fixture.")
             if _source_identity(parsed, self.provider) != selector:
                 raise ValueError("A source approval contains non-canonical locator fields.")
+        options = self.matrix
+        if not self.write_modes and not (options and options.source_only):
+            raise ValueError("Scratch approvals contain an unsupported or duplicate write mode.")
+        if options is not None:
+            if options.source_only and (not options.source_fixture or self.write_modes):
+                raise ValueError("Source-only grants require a fixture and no destination modes.")
+            if (
+                options.source_fixture is not None
+                and options.source_fixture not in self.source_selectors
+            ):
+                raise ValueError("The matrix fixture must be an exact approved source selector.")
+            if options.allow_recreate and self.provider != "postgres":
+                raise ValueError("Schema recreation is PostgreSQL-only.")
+            if options.staging_schema and self.provider != "databricks":
+                raise ValueError("The staging namespace is Databricks-only.")
+            if options.sibling is not None:
+                if self.provider not in {"mss", "mcscop"}:
+                    raise ValueError("A sibling fixture is Foundry-only.")
+                sibling = FoundryDatasetFilesLocator.model_validate(options.sibling)
+                if (
+                    _source_identity(sibling, self.provider) != options.sibling
+                    or sibling.dataset_rid != self.namespace["dataset_rid"]
+                    or sibling.branch != self.namespace["branch"]
+                    or not isinstance(sibling.file_paths, list)
+                    or len(sibling.file_paths) != 1
+                ):
+                    raise ValueError(
+                        "The sibling must be one exact file in the approved dataset and branch."
+                    )
+            if options.parent_folder:
+                from app.services.foundry_datasets import validate_parent_folder_rid
+
+                if (
+                    self.provider not in {"mss", "mcscop"}
+                    or validate_parent_folder_rid(options.parent_folder) != options.parent_folder
+                ):
+                    raise ValueError("The provisioning grant requires an exact Foundry folder RID.")
         return self
 
 
@@ -236,6 +295,8 @@ def validate_approved_locator(
     """Validate a typed locator against the approved exact fixture or namespace."""
     namespace = approval.namespace
     if role == "destination":
+        if approval.matrix is not None and approval.matrix.source_only:
+            raise ValueError("A source-only grant cannot authorize destination writes.")
         if approval.provider == "postgres":
             parsed = PostgresTableLocator.model_validate(locator)
             if parsed.schema_name != namespace.get("schema"):
@@ -338,6 +399,17 @@ def _read_only_target_preflight(
         destination_writer_for,
         object_schema_inspector_for,
     )
+    from app.services.diagnostic_reports import safe_http_status, safe_sqlstate
+
+    def failed(exc: ConnectorError) -> dict:
+        evidence: dict[str, object] = {"status": "failed", "code": str(exc.code)}
+        http = safe_http_status(exc.http_status)
+        sql = safe_sqlstate(exc.sqlstate)
+        if http is not None:
+            evidence["http_status"] = http
+        if sql:
+            evidence["sqlstate"] = sql
+        return evidence
 
     result: dict[str, object] = {
         "connection": {"status": "not_checked"},
@@ -353,7 +425,7 @@ def _read_only_target_preflight(
     try:
         health = connection_tester_for(approval.provider).test_connection(credentials)
     except ConnectorError as exc:
-        result["connection"] = {"status": "failed", "code": str(exc.code)}
+        result["connection"] = failed(exc)
         return result
     except Exception:
         result["connection"] = {"status": "failed", "code": "provider_unavailable"}
@@ -396,7 +468,7 @@ def _read_only_target_preflight(
                 return result
             preflight = cast(dict[str, bool], target_preflight(scoped_credentials, target_locator))
         except ConnectorError as exc:
-            result["namespace"] = {"status": "failed", "code": str(exc.code)}
+            result["namespace"] = failed(exc)
             return result
         except Exception:
             result["namespace"] = {"status": "failed", "code": "provider_unavailable"}
@@ -447,7 +519,7 @@ def _read_only_target_preflight(
             result["target"] = {"status": "available"}
             return result
     except ConnectorError as exc:
-        result["namespace"] = {"status": "failed", "code": str(exc.code)}
+        result["namespace"] = failed(exc)
         return result
     except Exception:
         result["namespace"] = {"status": "failed", "code": "provider_unavailable"}
@@ -497,7 +569,7 @@ def _read_only_target_preflight(
         if exc.code == TransferErrorCode.SOURCE_NOT_FOUND:
             result["target"] = {"status": "available"}
         else:
-            result["target"] = {"status": "failed", "code": str(exc.code)}
+            result["target"] = failed(exc)
     except Exception:
         result["target"] = {"status": "failed", "code": "provider_unavailable"}
     else:
@@ -773,7 +845,10 @@ def cleanup_tracked_resource(
     )
     if resource is None:
         raise LookupError("Diagnostic scratch resource not found.")
-    if resource.check_key == "diagnostic.transfer.csv_postgres_smoke" and settlement_guard is None:
+    if (
+        resource.check_key == "diagnostic.transfer.csv_postgres_smoke"
+        or resource.check_key.startswith("matrix.")
+    ) and settlement_guard is None:
         suite = db.get(LiveDiagnosticRun, resource.run_id)
         if suite is not None and suite.status in {"queued", "running", "waiting_child"}:
             raise ValueError("Wait until the smoke diagnostic finishes before requesting cleanup.")
@@ -1197,6 +1272,16 @@ def require_current_preview(
     )
     if preview is None:
         raise LookupError("The approved diagnostic preview was not found.")
+    from app.services.diagnostic_matrix import is_matrix_preview, require_matrix_preview
+
+    if is_matrix_preview(preview):
+        return require_matrix_preview(
+            db,
+            preview=preview,
+            user_id=user_id,
+            settings=settings,
+            allow_expired_linked_run=allow_expired_linked_run,
+        )
     if preview.status not in {"previewed", "accepted"}:
         raise ValueError("The diagnostic preview expired or was already accepted.")
     if preview.expires_at <= _now() and not (
@@ -1354,6 +1439,13 @@ def validate_preview_credentials(
     ):
         raise ValueError("The Databricks compute changed after the preview was accepted.")
     source_provider = str(bindings.get("source_provider", ""))
+    if bindings.get("matrix_version") == "route-matrix-v1":
+        if source_credentials is not None and (
+            endpoint_fingerprint(source_provider, source_credentials)
+            != bindings.get("source_endpoint_fingerprint")
+        ):
+            raise ValueError("The source connection no longer matches its matrix approval.")
+        return
     if source_provider == "csv":
         return
     if not source_credentials or endpoint_fingerprint(source_provider, source_credentials) != (

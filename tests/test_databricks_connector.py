@@ -1653,3 +1653,105 @@ def test_diagnostic_databricks_uses_bounded_clients_and_cancels_pending_query() 
     # the adapter's normal factory contract.
     connector.compute_status(_credentials())
     assert "config" not in sdk_options[-1]
+
+
+@pytest.mark.parametrize("policy_name", ["create", "append", "replace"])
+def test_matrix_delta_version_fence_and_guarded_publication(policy_name, monkeypatch):
+    from app.services.diagnostic_matrix_catalog import SCENARIOS
+    from app.services.diagnostic_matrix_verification import MatrixFence, read_fixture
+    from app.services.diagnostic_smoke_fixture import COLUMNS, EXPECTED
+
+    case = SCENARIOS[f"matrix.csv.databricks.{policy_name}"]
+    exists = policy_name != "create"
+    columns = [
+        (name, data_type, data_type, "YES")
+        for name, data_type in zip(
+            COLUMNS,
+            ("BIGINT", "STRING", "BIGINT", "DECIMAL(5,2)", "BOOLEAN", "STRING"),
+            strict=True,
+        )
+    ]
+    harness = _SQLHarness(
+        exists=exists,
+        columns=columns,
+        extract_rows=list(case.expected(seed=True)) if exists else [],
+    )
+    connector, credentials = _sql_connector(harness)
+    events = []
+    credentials["_publication_event"] = lambda event, **_: events.append(event)
+    target = _table_locator()
+    if exists:
+        selected = connector.inspect_object(credentials, target).locator
+        assert isinstance(selected, DatabricksTableLocator)
+        target = selected
+    frame = pl.DataFrame(
+        EXPECTED,
+        schema=dict(
+            zip(
+                COLUMNS,
+                [pl.Int64, pl.String, pl.Int64, pl.Decimal(5, 2), pl.Boolean, pl.String],
+                strict=True,
+            )
+        ),
+        orient="row",
+    )
+    schema = ObjectSchema(
+        locator=target,
+        columns=tuple(ColumnSchema(name, str(dtype)) for name, dtype in frame.schema.items()),
+    )
+    limits = {"rows": 100, "bytes": 1_048_576}
+    baseline = connector.matrix_table_identity(credentials, target) if exists else None
+    fence = MatrixFence(case, False, baseline, limits)
+    operation = "11111111-1111-4111-8111-111111111111"
+    session = connector.prepare_matrix_destination(
+        credentials, target, schema, case.policy(), run_id=operation, fence=fence
+    )
+    connector.write_batch(
+        session, TransferBatch(frame, frame.height, int(frame.estimated_size()), 1)
+    )
+    original_execute = _SQLCursor.execute
+
+    if exists:
+        # The ordinary final publication boundary verifies the owned seed again.
+        original_rows = harness.extract_rows
+        harness.extract_rows = [(91, "changed", 0, Decimal("0.00"), True, None)]
+        with pytest.raises(ConnectorError) as changed:
+            connector.finalize(session)
+        assert changed.value.code is TransferErrorCode.DESTINATION_CONFLICT
+        assert "publish_submitted" not in events
+        harness.extract_rows = original_rows
+
+    def publish(cursor, statement, parameters=None):
+        original_execute(cursor, statement, parameters)
+        if "SELECT" in statement and any(
+            statement.startswith(prefix)
+            for prefix in (
+                "CREATE TABLE `main`.`analytics`.`orders`",
+                "INSERT INTO `main`.`analytics`.`orders`",
+                "CREATE OR REPLACE TABLE `main`.`analytics`.`orders`",
+            )
+        ):
+            harness.exists = True
+            harness.history_marker = operation
+            harness.extract_rows = list(case.expected())
+
+    monkeypatch.setattr(_SQLCursor, "execute", publish)
+    manifest = connector.finalize(session)
+    assert manifest.details["matrix_target_identity"] == "delta:stable-table-id:1"
+    assert "publish_submitted" in events and "committed" in events
+    assert manifest.details["staging_cleanup_pending"] == "false"
+    assert (
+        read_fixture(connector, credentials, target, case=case, seed=False, limits=limits)[
+            "diagnostic_readback_state"
+        ]
+        == "verified"
+    )
+
+
+def test_staging_recovery_refuses_changed_namespace():
+    connector = DatabricksConnector(_settings(pipeline_databricks_staging_schema="private.current"))
+    run_id = "12345678-1234-1234-1234-123456789abc"
+    table = "data_mover_" + run_id.replace("-", "")
+    connector.validate_staging_recovery(run_id=run_id, staging_name=f"private.current.{table}")
+    with pytest.raises(ConnectorError, match="recorded staging namespace"):
+        connector.validate_staging_recovery(run_id=run_id, staging_name=f"private.original.{table}")

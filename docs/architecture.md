@@ -190,8 +190,12 @@ history retention must not expose diagnostic children after their suite expires:
 See the [diagnostics implementation plan](plans/live-deployment-diagnostics.md),
 [diagnostic runtime runbook](runbooks/pipeline-worker.md#diagnostic-suite-recovery-and-retention),
 and [LD-5 administrator workflow](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md).
-The fixed CSV-to-PostgreSQL smoke route is the only executable diagnostic transfer through LD-5;
-other diagnostic routes are planned, and NIPR acceptance remains pending.
+LD-6 adds a versioned 55-case route/write-policy catalog, immutable accepted matrix plan
+(`0033_diag_matrix_plan`), independently approved case previews and deterministic seed/write
+children. The worker checks the actual bounded staged source against the fixed typed fixture
+before loading. Settlement verifies each published baseline or final state and keeps the same
+resource hold across sequential phases; a new phase cannot be admitted after an uncertain
+publication. See the [LD-6 administrator workflow](stories/live-deployment-diagnostics-route-and-write-mode-coverage.md). NIPR acceptance remains pending.
 
 ## CSV pipeline sources
 

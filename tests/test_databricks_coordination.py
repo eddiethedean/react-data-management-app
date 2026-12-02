@@ -1415,3 +1415,36 @@ def test_reclaimed_poll_lease_rejects_results_from_a_cached_old_worker(
         db.refresh(saved)
         assert saved.status == "ready"
         assert saved.poll_count == 1
+
+
+def test_diagnostic_publication_recovery_never_requests_compute_start(access_app, make_user):
+    settings = _enabled_databricks_settings(startup_contract=True)
+    owner = make_user("dbx.diagnostic-recovery@example.gov")
+    with SessionLocal() as db:
+        credentials = _saved_databricks_credentials(
+            db, settings, owner, startup_policy="allow_start"
+        )
+        run_id = _create_recovery_candidate(
+            db,
+            owner=owner,
+            generation=credentials["connection_generation"],
+            state="cleanup_pending",
+        )
+        run = db.get(PipelineRun, run_id)
+        assert run is not None
+        run.is_diagnostic = True
+        db.commit()
+
+    class RecoveryConnector:
+        def cleanup_staging(self, saved_credentials, *, run_id):
+            assert saved_credentials["startup_policy"] == "manual"
+            assert "_startup_request" not in saved_credentials
+
+    assert process_pending_publication_recovery(
+        settings=settings,
+        session_factory=lambda: SessionLocal(),
+        connector_resolver=lambda _provider: RecoveryConnector(),
+    )
+    with SessionLocal() as db:
+        record = db.get(DatabricksPublication, run_id)
+        assert record is not None and record.state == "unchanged"

@@ -164,6 +164,11 @@ def process_one(
     destination_credentials: dict[str, str] = {}
     try:
         snapshot = parse_snapshot(run.definition_snapshot_json)
+        from app.services.diagnostic_matrix_catalog import PREFIX
+        from app.services.diagnostic_matrix_execution import (
+            prepare_matrix_worker,
+            revalidate_matrix_worker,
+        )
         from app.services.diagnostic_smoke_fixture import CHECK
 
         generated_definition = (
@@ -171,11 +176,14 @@ def process_one(
             if run.pipeline_definition_id
             else None
         )
-        if generated_definition is not None and generated_definition.diagnostic_check_key == CHECK:
+        if generated_definition is not None and (
+            generated_definition.diagnostic_check_key == CHECK
+            or (generated_definition.diagnostic_check_key or "").startswith(PREFIX)
+        ):
             owner_child = _diagnostic_child_for_pipeline(db, run)
             if (
                 owner_child is None
-                or owner_child.check_key != CHECK
+                or owner_child.check_key != generated_definition.diagnostic_check_key
                 or owner_child.preview_id is None
             ):
                 raise ConnectorError(
@@ -190,7 +198,10 @@ def process_one(
                 owner_child = _diagnostic_child_for_pipeline(db, run)
                 if (
                     owner_child is None
-                    or owner_child.check_key != CHECK
+                    or (
+                        owner_child.check_key != CHECK
+                        and not owner_child.check_key.startswith(PREFIX)
+                    )
                     or upload.storage_key != f"diagnostic-smoke:{owner_child.run_id}"
                 ):
                     raise ConnectorError(
@@ -208,19 +219,69 @@ def process_one(
             provider=snapshot.destination_provider,
             snapshot=snapshot,
         )
-        diagnostic_limits = _prepare_diagnostic_scratch(
-            db,
-            settings,
-            run=run,
-            user=user,
-            snapshot=snapshot,
-            source_credentials=source_credentials,
-            destination_credentials=destination_credentials,
-        )
-        diagnostic_authorization_check = None
         scratch_child = _diagnostic_child_for_pipeline(db, run)
+        matrix = scratch_child is not None and scratch_child.check_key.startswith(PREFIX)
+        diagnostic_matrix_fence = None
+        diagnostic_authorization_check = None
         smoke = scratch_child is not None and scratch_child.check_key == CHECK
-        if scratch_child is not None and scratch_child.preview_id is not None:
+        if matrix and scratch_child is not None:
+            suite = db.get(LiveDiagnosticRun, scratch_child.run_id)
+            try:
+                if suite is None:
+                    raise ValueError("The matrix suite is unavailable.")
+                diagnostic_matrix_fence = prepare_matrix_worker(
+                    db,
+                    suite=suite,
+                    child=scratch_child,
+                    run=run,
+                    user=user,
+                    settings=settings,
+                    snapshot=snapshot,
+                    source_credentials=source_credentials,
+                    destination_credentials=destination_credentials,
+                )
+                diagnostic_limits = diagnostic_matrix_fence.limits
+            except (ValueError, LookupError, PermissionError) as exc:
+                raise ConnectorError(
+                    TransferErrorCode.CREDENTIALS_STALE,
+                    "The accepted matrix case or scratch hold changed.",
+                    retryable=False,
+                ) from exc
+
+            def require_matrix_authorization(child=scratch_child):
+                try:
+                    pipeline_runs._refresh_and_require_lease(db, run, lease_token)
+                    revalidate_matrix_worker(
+                        db,
+                        suite=suite,
+                        child=child,
+                        run=run,
+                        user=user,
+                        settings=settings,
+                        snapshot=snapshot,
+                        source_credentials=source_credentials,
+                        destination_credentials=destination_credentials,
+                        fence=diagnostic_matrix_fence,
+                    )
+                except (ValueError, LookupError, PermissionError) as exc:
+                    raise ConnectorError(
+                        TransferErrorCode.CREDENTIALS_STALE,
+                        "The accepted matrix case changed during transfer.",
+                        retryable=False,
+                    ) from exc
+
+            diagnostic_authorization_check = require_matrix_authorization
+        else:
+            diagnostic_limits = _prepare_diagnostic_scratch(
+                db,
+                settings,
+                run=run,
+                user=user,
+                snapshot=snapshot,
+                source_credentials=source_credentials,
+                destination_credentials=destination_credentials,
+            )
+        if not matrix and scratch_child is not None and scratch_child.preview_id is not None:
             from app.services.diagnostic_scratch import (
                 require_current_preview,
                 validate_preview_credentials,
@@ -319,6 +380,7 @@ def process_one(
                     exclude_preview_id=(
                         scratch_child.preview_id if scratch_child is not None else None
                     ),
+                    destination_locator=destination_locator,
                 )
             except ValueError as exc:
                 raise ConnectorError(
@@ -483,6 +545,7 @@ def process_one(
             diagnostic_limits=diagnostic_limits,
             diagnostic_authorization_check=diagnostic_authorization_check,
             diagnostic_create_only=smoke,
+            diagnostic_matrix_fence=diagnostic_matrix_fence,
         )
     except ConnectorError as exc:
         db.rollback()
@@ -761,7 +824,7 @@ def _finish_diagnostic_scratch_resource(
         return
     from app.services.diagnostic_smoke_fixture import CHECK
 
-    if child.check_key == CHECK:
+    if child.check_key == CHECK or child.check_key.startswith("matrix."):
         # The supervisor settles readback and cleanup in order after terminal publication.
         return
     resource = db.scalar(

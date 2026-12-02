@@ -126,7 +126,7 @@ and [readback reason guide](../troubleshooting.md#diagnostic-smoke-readback-or-c
 ## Acceptance and boundaries
 
 CDO-5054 implements only the fixed CSV-to-new-PostgreSQL-table smoke case. Other route
-directions, existing-table write policies and the full data integrity matrix are planned
+directions and existing-table write policies are available through the [LD-6 route matrix](live-deployment-diagnostics-route-and-write-mode-coverage.md); the full data integrity matrix remains planned
 in later stories. Local demo and disposable real PostgreSQL test results are development
 evidence, not proof of NIPR reachability. An authorized NIPR Posit Connect operator must
 run this approved scenario, reopen its results, confirm cleanup and share the sanitized

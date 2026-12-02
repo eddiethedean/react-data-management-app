@@ -1509,3 +1509,17 @@ These are the primary or recognized industry sources actually consulted for this
 49. [Posit Workbench, Running with a Proxy](https://docs.posit.co/ide/server-pro/admin/access_and_security/running_with_a_proxy.html)
 50. [Posit Connect, `InheritSystemEnvVars`](https://docs.posit.co/connect/admin/appendix/configuration/#inherit-system-env-vars)
 51. [Posit Connect, Content Environment Variables](https://docs.posit.co/connect/user/content-settings/#environment-variables)
+
+
+### LD-6 route matrix authorization
+
+Migration `0033_diag_matrix_plan` persists the immutable accepted route plan and case preview
+membership. Each executable case independently binds its exact synthetic source, destination,
+credential revisions, operator approvals and limits. The normal pipeline verifies bounded typed
+source extraction before staging; seeded policies require a confirmed suite-owned target with a
+verified baseline. Matrix publication and cleanup retain the existing lease, active-slot and
+reconciliation protections. Foundry file replacement requires committed evidence and an
+approved unchanged sibling, while optional dataset creation uses a separate exact parent-folder
+grant and durable intent. Databricks starts only on explicitly accepted plan consent and saved
+policy under existing gates. Reserve dedicated scratch namespaces exclusively for diagnostic
+use; external writers must not target them. See the [LD-6 administrator guide](docs/stories/live-deployment-diagnostics-route-and-write-mode-coverage.md).

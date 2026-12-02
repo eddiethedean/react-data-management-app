@@ -134,9 +134,11 @@ Administrators can run deployment-scoped connection checks using their own saved
 reopen durable history, and share sanitized reports. Databricks startup is consented and gated;
 the suite waits for SQL readiness. With an approved PostgreSQL scratch mapping, administrators
 can separately create, accept and launch the fixed synthetic smoke transfer, verify destination
-values, and review cleanup. This screenshot shows the isolated demo before launch; it is not
+values, and review cleanup. LD-6 also offers CSV fan-out, remote source verification, and a
+selected route/write-policy matrix with independently verified seeded writes. This screenshot
+shows the isolated demo before launch; it is not
 evidence of live NIPR testing. See the [diagnostics epic](docs/stories/live-deployment-diagnostics-epic.md)
-and [LD-5 smoke guide](docs/stories/live-deployment-diagnostics-postgresql-smoke-transfer.md).
+and the [LD-6 route matrix guide](docs/stories/live-deployment-diagnostics-route-and-write-mode-coverage.md).
 [Light-mode view](docs/screenshots/live-diagnostics-light.jpg).
 
 ### Audit activity

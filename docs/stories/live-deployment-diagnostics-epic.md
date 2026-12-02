@@ -33,8 +33,8 @@ routes and write modes. Results show transfer, verification, and cleanup outcome
 - Cancel an active run and see which checks or transfers completed, stopped, or need review.
 - Keep a destination protected from another diagnostic or pipeline run when a transfer may have
   changed data but its outcome is not yet known.
-- Once the later transfer stories are delivered, test approved synthetic data in approved scratch
-  locations and confirm that the expected data arrived and was cleaned up.
+- Test approved synthetic data in approved scratch locations across supported routes and write
+  modes, verifying what arrived and reviewing cleanup separately.
 
 ## Story pages
 
@@ -45,7 +45,7 @@ routes and write modes. Results show transfer, verification, and cleanup outcome
 | [CDO-5042](https://idstjira.socom.mil/jira/browse/CDO-5042) (LD-3) | Keep diagnostic writes within operator-approved fixtures and scratch locations. | [Approve and isolate scratch resources](live-deployment-diagnostics-scratch-resources.md) |
 | [CDO-5047](https://idstjira.socom.mil/jira/browse/CDO-5047) (LD-4) | Copy or download a safe report that developers can use to troubleshoot. | [Copy a sanitized support report](live-deployment-diagnostics-support-report.md) |
 | [CDO-5054](https://idstjira.socom.mil/jira/browse/CDO-5054) (LD-5) | Run one approved synthetic CSV-to-PostgreSQL transfer, verify the exact destination values, and review cleanup separately. | [Run and verify the CSV to PostgreSQL smoke transfer](live-deployment-diagnostics-postgresql-smoke-transfer.md) |
-| LD-6 | Check supported provider directions and write modes. | Expanded coverage is planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-expand-route-and-write-mode-coverage-ld-6). |
+| [CDO-5058](https://idstjira.socom.mil/jira/browse/CDO-5058) (LD-6) | Check supported provider directions and write modes. | [Expand route and write mode coverage](live-deployment-diagnostics-route-and-write-mode-coverage.md). |
 | LD-7 | Catch data mismatches and confirm sensitive-data guardrails behave as expected. | Integrity and guardrail checks are planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-verify-data-integrity-and-guardrail-behavior-ld-7). |
 | LD-8 | Follow a clear operator guide and see which live checks have been completed. | Release and operating guidance is planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-verify-release-behavior-and-document-operations-ld-8). |
 
@@ -59,11 +59,14 @@ normal pipeline queue. It can request cancellation of an active child and retain
 destination hold for review. With LD-5, an administrator can explicitly launch an accepted
 PostgreSQL preview, transfer six synthetic rows to a new scratch table, read them back exactly,
 and review or settle cleanup. It does not test against production tables or customer data.
-Actual NIPR Connect operator acceptance is still pending.
+LD-6 adds the route matrix with explicit coverage selection, exact synthetic source fixtures,
+independent seed and policy verification, and approved cleanup or reconciliation. Actual NIPR
+Connect operator acceptance is still pending.
 
 Connection readiness checks do not write to provider data. Databricks compute starts only when
 the saved connection permits automatic startup and the deployment has verified its startup
-contract. The CSV-to-PostgreSQL smoke transfer is available with operator approval; the broader route matrix is a later part of this epic.
+contract. The CSV-to-PostgreSQL smoke transfer and the route matrix are available with operator approval.
+The matrix additionally requires explicit per-plan Databricks start consent.
 
 ## Safety and expectations
 

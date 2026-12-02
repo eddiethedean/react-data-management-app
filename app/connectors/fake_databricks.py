@@ -7,6 +7,7 @@ import json
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import polars as pl
@@ -50,6 +51,7 @@ class DemoDeltaTable:
     frame: pl.DataFrame
     object_id: str = field(default_factory=lambda: str(uuid4()))
     columns: tuple[ColumnSchema, ...] = ()
+    version: int = 0
 
 
 class DemoDatabricksBackend:
@@ -94,6 +96,7 @@ class _PendingDeltaLoad:
     frames: list[pl.DataFrame] = field(default_factory=list)
     sequence: int = 0
     bytes: int = 0
+    matrix_fence: Any = None
 
 
 class FakeDatabricksConnector:
@@ -229,7 +232,9 @@ class FakeDatabricksConnector:
                     "The Delta table identity changed. Select it again.",
                     retryable=False,
                 )
-            return selected, DemoDeltaTable(table.frame.clone(), table.object_id, table.columns)
+            return selected, DemoDeltaTable(
+                table.frame.clone(), table.object_id, table.columns, table.version
+            )
 
     def inspect_object(self, credentials: Mapping[str, str], locator: Locator) -> ObjectSchema:
         selected, table = self._table(credentials, locator)
@@ -260,6 +265,19 @@ class FakeDatabricksConnector:
             batch_rows=batch_rows,
             batch_bytes=batch_bytes,
         )
+
+    def matrix_table_identity(self, credentials, locator, *, expected_run_id: str = ""):
+        _, table = self._table(credentials, locator)
+        return f"delta:{table.object_id}:{table.version}"
+
+    def prepare_matrix_destination(
+        self, credentials, locator, schema, write_policy, *, run_id, fence
+    ):
+        session = self.prepare_destination(
+            credentials, locator, schema, write_policy, run_id=run_id
+        )
+        self._load(session).matrix_fence = fence
+        return session
 
     def prepare_destination(
         self,
@@ -346,6 +364,8 @@ class FakeDatabricksConnector:
             else _empty_frame(pending.schema)
         )
         key = (pending.locator.catalog, pending.locator.schema_name, pending.locator.table)
+        if pending.matrix_fence is not None:
+            pending.matrix_fence.authorize()
         with self._backend.lock:
             tables = self._backend.tables(pending.workspace)
             current = tables.get(key)
@@ -355,6 +375,21 @@ class FakeDatabricksConnector:
                     "The Delta destination changed during this transfer.",
                     retryable=False,
                 )
+            fence = pending.matrix_fence
+            if fence is not None and not fence.creates:
+                from app.services.diagnostic_matrix_catalog import rows_match
+
+                if (
+                    current is None
+                    or f"delta:{current.object_id}:{current.version}" != fence.expected_identity
+                    or tuple(current.frame.columns) != fence.case.columns(seed=True)
+                    or current.frame.estimated_size() > fence.limits["bytes"]
+                    or not rows_match(current.frame.rows(), fence.case.expected(seed=True))
+                ):
+                    raise ConnectorError(
+                        TransferErrorCode.DESTINATION_CONFLICT,
+                        "The approved Delta seed changed before publication.",
+                    )
             frame = incoming
             if isinstance(pending.policy, DatabricksAppendPolicy) and current is not None:
                 if current.frame.schema != incoming.schema:
@@ -370,10 +405,24 @@ class FakeDatabricksConnector:
                 else pending.schema.columns
             )
             tables[key] = DemoDeltaTable(
-                frame, current.object_id if current else str(uuid4()), columns
+                frame,
+                current.object_id if current else str(uuid4()),
+                columns,
+                (current.version + 1) if current else 0,
             )
+            matrix_identity = f"delta:{tables[key].object_id}:{tables[key].version}"
         self._pending.pop(load_session.staging_name)
-        return DestinationManifest(load_session.locator, incoming.height, pending.bytes)
+        return DestinationManifest(
+            load_session.locator,
+            incoming.height,
+            pending.bytes,
+            details={
+                "matrix_target_identity": matrix_identity,
+                "staging_cleanup_pending": "false",
+            }
+            if pending.matrix_fence is not None
+            else {},
+        )
 
     def abort(self, load_session: LoadSession) -> AbortResult:
         self._pending.pop(load_session.staging_name, None)

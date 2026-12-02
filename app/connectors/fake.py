@@ -8,11 +8,12 @@ It deliberately does not claim to validate reachability or authentication.
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from io import BytesIO
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 import polars as pl
@@ -166,6 +167,18 @@ def _empty_frame(schema: ObjectSchema) -> pl.DataFrame:
     )
 
 
+def _matrix_frame_identity(frame: pl.DataFrame, max_bytes: int) -> str:
+    output = BytesIO()
+    frame.write_parquet(output)
+    value = output.getvalue()
+    if len(value) > max_bytes:
+        raise ConnectorError(
+            TransferErrorCode.SOURCE_LIMIT_EXCEEDED,
+            "The diagnostic file exceeded its approved byte limit.",
+        )
+    return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
 def _parquet_size(frame: pl.DataFrame) -> int:
     buffer = BytesIO()
     frame.write_parquet(buffer, compression="snappy")
@@ -223,6 +236,7 @@ class _PendingLoad:
     bytes: int = 0
     last_sequence: int = 0
     diagnostic_create_only: bool = False
+    matrix_fence: Any = None
 
 
 class _DemoBackend:
@@ -308,6 +322,22 @@ class _DemoBackend:
                     TransferErrorCode.DESTINATION_CONFLICT,
                     "The demo scratch target is no longer available.",
                 )
+            if pending.matrix_fence is not None and not pending.matrix_fence.creates:
+                from app.services.diagnostic_matrix_catalog import rows_match
+
+                fence = pending.matrix_fence
+                if (
+                    current is None
+                    or current.remote_id != fence.expected_identity
+                    or tuple(current.frame.columns) != fence.case.columns(seed=True)
+                    or current.frame.estimated_size() > fence.limits["bytes"]
+                    or not rows_match(current.frame.rows(), fence.case.expected(seed=True))
+                    or current.primary_key != ("id",)
+                ):
+                    raise ConnectorError(
+                        TransferErrorCode.DESTINATION_CONFLICT,
+                        "The matrix seed changed before publication.",
+                    )
             target = current.copy() if current is not None else None
             policy = pending.write_policy
             recreates_schema = (
@@ -380,6 +410,8 @@ class _DemoBackend:
                     "The PostgreSQL write policy is unsupported.",
                     retryable=False,
                 )
+            if current is not None and not recreates_schema:
+                result.remote_id = current.remote_id
             tables[key] = result
             return loaded, result.copy()
 
@@ -568,6 +600,8 @@ class _DemoBackend:
         connection_id: str,
         locator: FoundryUploadLocator,
         frame: pl.DataFrame,
+        *,
+        fence=None,
     ) -> None:
         with self._lock:
             files = self.foundry_files(provider, connection_id, locator.dataset_rid, locator.branch)
@@ -577,6 +611,25 @@ class _DemoBackend:
                     "The emulated Foundry dataset does not exist.",
                     retryable=False,
                 )
+            if fence is not None:
+                current = files.get(locator.file_name)
+                identity = (
+                    _matrix_frame_identity(current, fence.limits["bytes"])
+                    if current is not None
+                    else None
+                )
+                sibling_path = fence.sibling["file_paths"][0] if fence.sibling else ""
+                sibling = files.get(sibling_path)
+                if (
+                    identity != fence.expected_identity
+                    or sibling is None
+                    or _matrix_frame_identity(sibling, fence.limits["bytes"])
+                    != fence.sibling_identity
+                ):
+                    raise ConnectorError(
+                        TransferErrorCode.DESTINATION_CONFLICT,
+                        "The approved scratch file or sibling changed.",
+                    )
             datasets = self._foundry_for(provider, connection_id)
             datasets[(locator.dataset_rid, locator.branch)][locator.file_name] = _clone(frame)
 
@@ -722,6 +775,46 @@ class FakePostgresConnector:
         self._pending[session.staging_name].diagnostic_create_only = True
         return session
 
+    def prepare_matrix_destination(
+        self, credentials, locator, schema, write_policy, *, run_id, fence
+    ):
+        if fence.creates:
+            session = self.prepare_diagnostic_destination(
+                credentials, locator, schema, write_policy, run_id=run_id
+            )
+        else:
+            session = self.prepare_destination(
+                credentials, locator, schema, write_policy, run_id=run_id
+            )
+        self._pending[session.staging_name].matrix_fence = fence
+        return session
+
+    def read_matrix_fixture(self, credentials, locator, *, expected_identity, case, seed, limits):
+        from app.services.diagnostic_matrix_catalog import rows_match
+        from app.services.diagnostic_matrix_verification import schema_matches
+
+        connection_id = self._validate(credentials)
+        table = self._backend.postgres_table(connection_id, locator)
+        if table is None or table.remote_id != expected_identity:
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT, "The matrix target identity changed."
+            )
+        schema = self.inspect_object(credentials, locator)
+        schema_match = schema_matches(schema, case, seed=seed) and table.primary_key == ("id",)
+        match = (
+            schema_match
+            and table.frame.height <= limits["rows"]
+            and table.frame.estimated_size() <= limits["bytes"]
+            and rows_match(table.frame.rows(), case.expected(seed=seed))
+        )
+        return {
+            "diagnostic_readback_state": "verified" if match else "mismatch",
+            "diagnostic_schema_match": schema_match,
+            "diagnostic_values_match": match,
+            "diagnostic_observed_rows": table.frame.height,
+            **({} if match else {"diagnostic_readback_reason": "readback_value_mismatch"}),
+        }
+
     def identify_diagnostic_target(self, credentials, locator: Locator) -> str | None:
         connection_id = self._validate(credentials)
         if not isinstance(locator, PostgresTableLocator):
@@ -852,12 +945,16 @@ class FakePostgresConnector:
             raise ConnectorError(
                 TransferErrorCode.INTERNAL_ERROR, "Destination session is not open."
             )
+        if pending.matrix_fence is not None:
+            pending.matrix_fence.authorize()
         loaded, table = self._backend.commit_postgres(pending)
         return DestinationManifest(
             locator=load_session.locator,
             rows=loaded,
             bytes=0,
-            remote_id=table.remote_id if pending.diagnostic_create_only else "",
+            remote_id=table.remote_id
+            if pending.diagnostic_create_only or pending.matrix_fence is not None
+            else "",
         )
 
     def abort(self, load_session: LoadSession) -> AbortResult:
@@ -905,6 +1002,14 @@ class FakeFoundryConnector:
     def _validate(credentials: Mapping[str, str]) -> str:
         _require_credentials(credentials, ("endpoint", "token"), "Foundry")
         return _foundry_connection_id(credentials)
+
+    def create_matrix_dataset(self, credentials, *, parent_folder_rid, name):
+        created = self.create_dataset(credentials, parent_folder_rid=parent_folder_rid, name=name)
+        return {
+            "rid": created.dataset_rid,
+            "parent_match": created.parent_folder_rid == parent_folder_rid,
+            "name_match": created.name == name,
+        }
 
     def test_connection(self, credentials) -> ConnectionHealth:
         connection_id = self._validate(credentials)
@@ -1108,6 +1213,33 @@ class FakeFoundryConnector:
                 "The dataset has no CSV or Parquet files.",
             )
 
+    def matrix_file_identity(self, credentials, locator, *, max_bytes):
+        connection_id = self._validate(credentials)
+        files = self._backend.foundry_files(
+            self.capabilities.provider, connection_id, locator.dataset_rid, locator.branch
+        )
+        if files is None:
+            raise ConnectorError(
+                TransferErrorCode.SOURCE_NOT_FOUND,
+                "The approved diagnostic dataset is unavailable.",
+            )
+        filename = (
+            locator.file_name
+            if isinstance(locator, FoundryUploadLocator)
+            else locator.file_paths[0]
+        )
+        frame = files.get(filename)
+        return _matrix_frame_identity(frame, max_bytes) if frame is not None else None
+
+    def prepare_matrix_destination(
+        self, credentials, locator, schema, write_policy, *, run_id, fence
+    ):
+        session = self.prepare_destination(
+            credentials, locator, schema, write_policy, run_id=run_id
+        )
+        self._pending[session.staging_name].matrix_fence = fence
+        return session
+
     def prepare_destination(
         self,
         credentials,
@@ -1193,15 +1325,26 @@ class FakeFoundryConnector:
         assert isinstance(pending.locator, FoundryUploadLocator)
         frame = pl.concat(pending.frames, how="vertical_relaxed")
         size = _parquet_size(frame)
+        fence = pending.matrix_fence
+        if fence is not None:
+            fence.authorize()
+        identity = _matrix_frame_identity(frame, fence.limits["bytes"]) if fence is not None else ""
         self._backend.put_foundry(
-            self.capabilities.provider, pending.connection_id, pending.locator, frame
+            self.capabilities.provider,
+            pending.connection_id,
+            pending.locator,
+            frame,
+            fence=fence,
         )
         return DestinationManifest(
             locator=pending.locator,
             rows=frame.height,
             bytes=size,
             remote_id=pending.locator.file_name,
-            details={"publication": pending.locator.publication},
+            details={
+                "publication": pending.locator.publication,
+                **({"matrix_target_identity": identity} if identity else {}),
+            },
         )
 
     def abort(self, load_session: LoadSession) -> AbortResult:
