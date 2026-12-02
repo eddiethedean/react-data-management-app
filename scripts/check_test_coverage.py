@@ -14,6 +14,7 @@ MODULE_FLOORS = {
     "app/services/transfer_engine.py": 77,
     "app/services/live_diagnostics.py": 68,
     "app/services/diagnostic_scratch.py": 68,
+    "app/services/diagnostic_reports.py": 90,
     "app/ui/routes/diagnostics.py": 79,
     "app/ui/routes/security.py": 70,
     "app/services/pipeline_preflight.py": 76,

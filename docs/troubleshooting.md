@@ -197,3 +197,14 @@ searches.
   cancelled, or failed run is intentionally still; its persisted status and impact are authoritative.
 - A cancelled or failed transfer has no completion meter. Read **Destination unchanged**,
   **Destination updated**, or the uncertain-impact message before deciding whether to run again.
+
+
+## Share a diagnostic support report
+
+In **Admin → Diagnostics**, reopen your finished run and review its **Support report**.
+The visible preview, clipboard copy, and plain-text download match for unchanged results.
+If copying is unavailable, select the report text manually or download it. If a check is
+blocked or unsupported, use its fixed reason code rather than copying a provider error.
+Give an authorized operator the app-generated suite or child-run reference for log
+correlation; keep the detailed provider information inside the deployment.
+See [CDO-5047 / LD-4](stories/live-deployment-diagnostics-support-report.md).

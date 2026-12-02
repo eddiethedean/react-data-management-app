@@ -64,7 +64,8 @@ scratch setup and provider cleanup, and LD-5 owns the first verified live transf
 ### Data Mover: Approve and isolate scratch resources (LD-3)
 
 [CDO-5042](https://idstjira.socom.mil/jira/browse/CDO-5042) · Depends on CDO-5037 (LD-2) ·
-**13h 45m** of the existing 100-hour epic. LD-3 is the next implementation increment.
+**13h 45m** of the existing 100-hour epic. LD-3 is development-complete;
+operator acceptance on NIPR Posit Connect remains pending.
 
 **User outcome:** A deployment operator can approve the precise resources that diagnostic
 transfers may read or change. An administrator can see a validated preview of those resources
@@ -251,6 +252,212 @@ and execution are unaffected. Run the repository's local quality checks and CI m
 part of implementation acceptance. Record actual Connect observations separately from local
 and CI evidence; no NIPR connection credentials or customer data are needed in development.
 
+### Data Mover: Copy a sanitized support report (LD-4)
+
+[CDO-5047](https://idstjira.socom.mil/jira/browse/CDO-5047) · Depends on CDO-5031, CDO-5037 (LD-2),
+and CDO-5042 (LD-3). **7h** of the existing 100-hour epic. The implementation is available;
+operator acceptance on NIPR Posit Connect remains pending.
+See the [administrator story guide](../stories/live-deployment-diagnostics-support-report.md).
+
+**User outcome:** An administrator can reopen a diagnostic run, preview the exact plain-text
+report that will leave the deployment, and copy or download it for support. A developer
+without NIPR access receives actionable, correlatable evidence of what ran, what was blocked,
+and what still requires reconciliation, without receiving credentials or identifying provider
+or customer data.
+
+#### Implementation baseline and story boundary
+
+- The current readiness formatter, `format_readiness_report` in
+  [live_diagnostics.py](../../app/services/live_diagnostics.py), already exports a fixed subset
+  of persisted check outcomes, suite IDs, application build/mode, timestamps, compute states,
+  schema revision, and basic child status. The owner-scoped
+  [Diagnostics page and download route](../../app/ui/routes/diagnostics.py) already offer
+  **Copy report**, a clipboard-failure text area, and **Download report**. Preserve these
+  working capabilities rather than designing a second diagnostic engine.
+- LD-2 supplies durable suite/child outcomes, and LD-3 supplies approved preview and resource
+  lifecycle records. Use these existing records as the source of report evidence. Before this increment, the
+  export did not provide a complete versioned report contract, fixture/scenario and
+  per-check timing evidence, current cleanup/reconciliation facts, or always-visible manual
+  preview with owner-authorized child navigation.
+- The existing [diagnostic event dictionary](../diagnostics-event-dictionary.md) and structured
+  application logs remain the in-deployment troubleshooting source. Export only the small
+  approved projection; never include a raw log dump or a credential or provider payload.
+- LD-4 adds reporting and correlation only. It must not enable live writes, start compute,
+  contact providers, create new pipelines, or decrypt saved credentials to build a report.
+  LD-5 and LD-6 populate the transfer-specific evidence when their scenarios are delivered.
+  Tests in LD-4 may use isolated synthetic child/resource records; a readiness-only report
+  must not imply that a transfer or readback took place.
+
+| Task | Original estimate | Implementation focus |
+| --- | ---: | --- |
+| LD-4-T01 · Define the versioned support report and result vocabulary | 2h 15m | Typed export projection, stable statuses, evidence provenance and support references |
+| LD-4-T02 · Render the report preview and copy action | 2h 15m | One canonical text artifact, owner-scoped UI, clipboard/manual selection and download |
+| LD-4-T03 · Verify export allowlisting and support correlation | 2h 30m | Synthetic regression fixtures, authorization, report parity, log correlation and documentation |
+| **Total** | **7h** | Existing estimates and task scope preserved |
+
+#### LD-4-T01 · Define the versioned support report and result vocabulary
+
+1. Introduce a reporting service (for example `app/services/diagnostic_reports.py`) with a
+   versioned report contract (`report-v1`) independent of the application version and suite
+   version. Extract the readiness formatter into or delegate to this service. Build a typed,
+   allowlisted projection from the owned `LiveDiagnosticRun`, its persisted checks, verified
+   `LiveDiagnosticChild`/pipeline-run links, and tracked `LiveDiagnosticResource` states.
+   Include an associated accepted preview only if it is bound to that same suite. Do not
+   serialize ORM objects, approval manifests, credential bindings, or arbitrary JSON details
+   into the export. Keep the current persistence schema wherever the required safe facts
+   already exist; add narrowly typed result fields at record time where needed.
+
+2. Define and document the export contract. Values must come from the named internal source
+   and have the prescribed type, vocabulary and bounds. Omit unavailable facts or label them
+   explicitly as unavailable; do not infer success, zero rows, or cleanup from absent fields.
+   Use one stable order (header, summary, checks in suite order, linked child outcomes, cleanup
+   summary), UTC ISO timestamps, measured nonnegative durations, and a trailing newline.
+
+   | Report section | Allowed fields and provenance |
+   | --- | --- |
+   | Header | Report format, stored application build, suite version, known fixture ID/version if executed, demo/live mode, generated suite support reference, stored start/end time and measured elapsed time. Never substitute the current build or config for historical evidence. |
+   | Summary | Known run outcome, consistent counts by result status, blocked/skipped/unsupported/cancelled reason counts, unresolved reconciliation/cleanup count. |
+   | Checks | Registered check/scenario ID and fixed label, canonical provider/direction and write mode where applicable, stage, stable outcome and reason codes, fixed explanatory message, UTC check timestamps/duration, permitted named gate booleans when observed, and app-issued support reference. |
+   | Diagnostic child | Verified owner-and-suite-linked generated pipeline-run reference, typed status/stage, measured expected/observed synthetic-fixture row or byte counts, verification outcome, destination impact, and reconciliation state separately. Include a bounded numeric HTTP status or recognized SQLSTATE only when recorded as a structured error fact. |
+   | Resource lifecycle | Aggregated or per-scenario cleanup state, automatic/manual policy, confirmed removal or remaining hold; no resource locator, remote identity, approval digest, or provider-generated identifier. If no resources were produced, distinguish not applicable from unknown. |
+
+3. Use the existing persisted readiness and pipeline vocabulary as the input contract. Map
+   successful/passed results, failed, blocked, missing credentials, disabled provider,
+   skipped, unsupported, cancelled, and interrupted to distinct user-readable states with
+   a fixed reason for checks that did not run. Keep `completed_with_gaps` separate from
+   `completed_with_failures`. Treat pending/running and incomplete evidence honestly; a
+   child success must not imply verification, removal, or resolved reconciliation. Represent
+   an unknown outcome with a fixed unavailable/unknown state rather than printing its
+   underlying value. Where new report-only categories are needed, map prior persisted
+   codes explicitly; do not rewrite legacy results merely to match the presentation.
+
+4. Validate each field according to its semantic provenance: registered scenario and reason
+   codes, known application release/suite/fixture version contracts, known schema revisions,
+   bounded numbers and booleans, valid persisted UTC times, and actual app-issued references
+   linked to the selected suite. A text-shaped value alone is not sufficient to establish
+   provenance. Do not export arbitrary labels, upstream reference strings, usernames, database
+   IDs other than allowed app-generated support references, or unrecognized field values.
+   Unknown, malformed, or old result records degrade to fixed unavailable evidence without
+   crashing or disclosing their raw contents. Avoid using arbitrary exception text even
+   if it has already passed general log redaction.
+
+5. Preserve support correlation: reuse the suite run ID and the app-issued check/support
+   reference recorded by diagnostic logging (and linked child run IDs when verified).
+   Ensure the in-deployment `run_id`/`reference_id` searches described in the event
+   dictionary locate the corresponding evidence. If a check lacks a support reference or
+   typed HTTP/SQL status today, record the safe correlation facts when that check completes
+   rather than recovering them from raw logs at export time. Report gate states as recorded
+   named booleans, not environment variables or runtime configuration dumps.
+
+**Acceptance:** One deterministic, versioned plain-text representation of persisted evidence
+distinguishes all required outcomes, labels demo runs, includes build and safe correlation
+references, and separates verification, destination impact, and cleanup/reconciliation.
+Unknown/legacy/corrupt values remain safe and readable. Read-only reports do not claim that
+future transfer cases executed. Generating or reopening a report has no provider side effects.
+
+#### LD-4-T02 · Render the report preview and copy action
+
+1. Reuse the owner-scoped `/admin/diagnostics` and
+   `/admin/diagnostics/runs/{run_id}/report` route. Keep reporting inside the existing
+   mounted page, with administrator role and owner checks on all requests. In-progress
+   runs retain their progress UI. Match the current terminal-only report controls by
+   offering preview/copy/download once the run reaches a terminal state. Apply the same
+   rule to direct download requests (return an owner-authorized fixed conflict response
+   while work is active). Update existing export tests to complete the suite before
+   requesting its report. Preserve completed, cancelled, interrupted and gap/failure
+   results in history.
+2. Render a clearly labeled **Support report** section for the selected terminal run.
+   Display the exact canonical plain text in a readonly/selectable area, with a short
+   explanation that it is sanitized and manually shared through the approved support
+   channel. Do not require JavaScript or clipboard access to preview, select or download
+   the report. Keep the report separate from in-deployment details and exact provider
+   resource locations. When an older run has missing evidence, show its unavailable
+   values rather than filling them from the current run.
+3. Derive copy, manual selection and UTF-8 plain-text download from the same canonical
+   formatter. The browser should copy the displayed text (including line breaks and
+   trailing newline), not HTML or another reconstructed string. Reuse the clipboard
+   handler in [app.js](../../app/static/app.js); announce success or failure accessibly,
+   and when clipboard permission is denied, focus/select the existing readonly text for
+   manual copying. Keep a constant safe attachment filename, `Cache-Control: no-store`,
+   plain-text response content type, and correct mounted route links. Copy itself must
+   not make a provider request or submit an application mutation.
+4. Add diagnostic child-run navigation to the in-deployment page using existing mounted
+   pipeline run review routes and a verified owned/linked child. Do not expose actual
+   resource locators, internal URLs, or navigational parameters in the exported text,
+   and do not permit generated diagnostic definitions to reappear in ordinary pipeline
+   authoring or launch controls. If linked evidence is absent, show unavailable rather
+   than an unverified link. Reopening a run after cleanup/reconciliation changes may
+   reflect the newly persisted state; for an unchanged evidence snapshot, preview, copy,
+   manual selection and download must be byte-for-byte equivalent after UTF-8 encoding.
+5. Review readability and keyboard access at the existing desktop widths (1280 and 1440)
+   in both light and dark themes. Ensure report text wraps/scrolls without expanding the
+   workspace, copy/download are correctly named, selection works after HTMX navigation,
+   and status announcements do not steal focus on success.
+
+**Acceptance:** An administrator can open an owned completed run and review, copy, select,
+or download one identical sanitized report. Clipboard denial preserves the manual path.
+Internal links locate only the authorized child run. Cross-owner, non-admin, unauthenticated,
+and unavailable-run requests cannot disclose report content. Connect-mounted pages and
+desktop modes work; existing readiness/polling and history behavior remain intact.
+
+#### LD-4-T03 · Verify export allowlisting and support correlation
+
+1. Add focused formatter tests (for example `tests/test_diagnostic_reports.py`), preserving
+   the existing [live diagnostic tests](../../tests/test_live_diagnostics.py). Cover a
+   readiness-only report, a demo report, all failure/gap/cancellation/reconciliation states,
+   and isolated child/cleanup evidence from LD-2/LD-3. Assert correct versions, order, UTC
+   times, counts, reason mappings, unavailable values and independent outcome dimensions.
+   Exercise legacy, partially missing, malformed, and unknown evidence and confirm the
+   formatter returns a bounded readable report without arbitrary values.
+2. Use only synthetic canary values in report tests. Populate non-exportable data (credentials,
+   raw exception messages, request/response headers, URLs/hostnames, object identifiers,
+   raw rows/SQL, user IDs, resource identities, approval/credential bindings and unrecognized
+   details) in isolated fixtures. Assert canaries are absent from the entire rendered export,
+   copied text and downloaded bytes, including when data is recorded under an otherwise
+   recognized check. Assert only semantically validated support references and safe facts
+   remain. Never place live credentials or NIPR data into development tests or logs.
+3. Test page and download with different administrators, ordinary users, unauthenticated
+   requests, expired or unavailable history, authorized historical child references, and a
+   simulated Connect mount. Verify preserved ownership and security headers. Assert report
+   rendering does not decrypt credentials or call connector, compute, queue or write
+   operations. Use structured audit/log fixtures to locate the exact check and child using
+   the exported safe references; distinguish the export from the separate redacted
+   administrative logs.
+4. Extend the existing [desktop Chromium suite](../../tests/e2e/test_desktop_browser.py):
+   verify visible preview, successful clipboard copy, clipboard denial and manual selection,
+   download parity and reopened history, plus correct mounted link behavior in HTTP tests.
+   Assert no duplicate/stale report appears after navigation and no browser errors. Use
+   simulated fixture/child records where the future transfer scenarios do not yet exist.
+5. Update the event dictionary, configuration/troubleshooting and user guide as needed; add
+   a dedicated LD-4 story page and link it from the epic after implementation, including the
+   sanctioned manual sharing workflow and a synthetic example. Run the locked local
+   `uv run --locked --extra dev make check` gate and GitHub CI on Python 3.11–3.13.
+   Keep operator acceptance on NIPR Posit Connect separate from local/demo evidence.
+
+**Acceptance:** The synthetic regression suite proves allowlisting, byte equivalence and
+correlation across every output surface; all tests and CI coverage gates are green. Developer
+support can use the exported reference to identify the corresponding in-deployment run or
+ask the operator to retrieve the relevant structured log facts, without receiving restricted
+provider data. An actual Connect administrator must separately confirm the preview, copy,
+download and approved sharing workflow for deployment acceptance.
+
+#### Delivery and acceptance evidence
+
+| Evidence | Environment |
+| --- | --- |
+| Versioned projection, outcome mapping, unknown/legacy handling, deterministic report, synthetic canaries | Unit tests and persisted run/child/resource fixtures |
+| Owner scope, mounted routing, no-store download, linked-run availability, correlation to structured events | HTTP/application integration tests |
+| Exact preview/copy/manual/download parity, clipboard permission denial, desktop light/dark and keyboard review | Chromium desktop tests and visual review |
+| No provider calls or credential use when opening or exporting reports; readiness and retention regressions | Unit/integration tests and existing local/CI gates |
+| Admin shares one sanitized report through the approved channel; support uses generated references to locate in-deployment evidence | NIPR Posit Connect; operator confirmation pending access |
+| Live synthetic transfer verification and its final cleanup evidence | LD-5 onward; report consumes persisted results when delivered |
+
+Order: T01 defines the allowlist and canonical formatter; T02 reuses that exact formatter for
+every surface and links to authorized internal evidence; T03 proves the contract against
+synthetic fixtures and documents the operator workflow. Keep the full suite and existing
+coverage thresholds passing. No additional live transfer launch or operator configuration
+is needed to complete LD-4 development.
+
 ## Administrator workflow
 
 1. Save and test your own provider credentials in **Connections**. Diagnostics lists all enabled
@@ -366,7 +573,8 @@ and keep outstanding reconciliation records until resolved.
 
 ## Copyable support report
 
-Build the export from a versioned allowlist of fields. Include the app build, suite and fixture
+The [LD-4 task plan](#data-mover-copy-a-sanitized-support-report-ld-4) specifies the initial
+versioned report implementation. Build the export from a versioned allowlist of fields. Include the app build, suite and fixture
 versions, a support reference, UTC timestamps and durations, provider names, scenario IDs, write
 modes, status, stage, stable error code, expected and observed counts, verification outcome,
 destination impact, and cleanup status. Where applicable include an HTTP status or SQLSTATE and
@@ -398,7 +606,7 @@ real connectors.
 | Increment | Jira stories | Release evidence |
 | --- | --- | --- |
 | Live connection diagnostics | CDO-5031 and CDO-5037 (LD-2) | Meet the current sprint acceptance checks. Connect proves read-only use. The isolated integration suite proves the child execution contract. |
-| Copyable support report | LD-4 | Use the persisted outcomes and allowlisted report fields. Verify that copy and manual selection return the same text and that sensitive input never reaches the export. |
+| Copyable support report | CDO-5047 (LD-4) | Use the persisted outcomes and allowlisted report fields. Verify that copy and manual selection return the same text and that sensitive input never reaches the export. |
 | Verified scratch transfer | CDO-5042 (LD-3) and LD-5 | Enable one CSV-to-PostgreSQL scenario after validating the operator's scratch mapping. Prove exact readback and cleanup on Connect. Exercise cancellation, restart, credential rotation and uncertain publication in the appropriate live or isolated environment. |
 | Provider and feature coverage | LD-6 and LD-7 | Add supported route and write mode cases, followed by the integrity and guardrail cases. Record outcome, verification and cleanup for each selected case. Record the reason for each unavailable case. |
 | CI, runbook and operator acceptance | LD-8 across increments | Maintain regression evidence as each increment lands. Document fixture setup, permissions, recovery and report sharing. Record the first operator-run Connect report for each supported route and scenario actually exercised. |

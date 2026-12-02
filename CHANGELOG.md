@@ -36,6 +36,10 @@
 
 ### Added
 
+- LD-4 (CDO-5047): versioned, owner-scoped diagnostic support reports with an exact visible
+  preview, clipboard/manual copy, plain-text download, safe check correlation, and linked
+  verification and cleanup evidence.
+
 - Owner-visible token expiry dates and sources for Foundry and Databricks connections, including
   optional UTC entry, advisory JWT claims, best-effort Databricks metadata, and seven-day/past-date
   warnings. Migration `0026_token_expiry` preserves existing credentials with unknown expiry.

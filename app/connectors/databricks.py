@@ -196,6 +196,7 @@ class DatabricksConnector:
             server_identity=databricks_workspace_id(str(credentials["workspace_url"])),
             runtime_status=state,
             token_expiry=expiry,
+            compute_kind=compute_kind,
         )
 
     @staticmethod

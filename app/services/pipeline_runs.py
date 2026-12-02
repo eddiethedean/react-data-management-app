@@ -25,6 +25,7 @@ from app.logging_config import log_event
 from app.models import (
     DatabricksComputeAttempt,
     DatabricksPublication,
+    LiveDiagnosticChild,
     PipelineDefinition,
     PipelineRun,
     PipelineRunEvent,
@@ -34,6 +35,7 @@ from app.models import (
     utcnow,
 )
 from app.services.audit import record_event
+from app.services.diagnostic_reports import safe_http_status, safe_sqlstate
 from app.services.pipeline_state import (
     ACTIVE_STATUSES,
     ALLOWED_TRANSITIONS,
@@ -615,6 +617,26 @@ def owned_run(db: Session, *, user: User, run_id: str) -> PipelineRun:
     run = db.get(PipelineRun, run_id)
     if run is None or run.user_id != user.id:
         raise LookupError("That pipeline run is no longer available.")
+    diagnostic_definition = (
+        run.pipeline is not None and run.pipeline.diagnostic_suite_id is not None
+    )
+    orphaned_diagnostic_child = (
+        run.pipeline is None
+        and db.scalar(
+            select(LiveDiagnosticChild.id)
+            .where(LiveDiagnosticChild.pipeline_run_id == run.id)
+            .limit(1)
+        )
+        is not None
+    )
+    if diagnostic_definition or orphaned_diagnostic_child:
+        current_owner = db.get(User, run.user_id)
+        if (
+            current_owner is None
+            or not current_owner.is_active
+            or "administrator" not in current_owner.role_names
+        ):
+            raise LookupError("That pipeline run is no longer available.")
     return run
 
 
@@ -1195,6 +1217,12 @@ def fail_run(
     )
     if verification_facts:
         failure_facts.update(redact_mapping(verification_facts))
+    # Record typed protocol facts at the failure boundary, not from arbitrary
+    # verification mappings or retrospective parsing of provider error messages.
+    failure_facts["report_protocol"] = {
+        "http_status": safe_http_status(http_status),
+        "sqlstate": safe_sqlstate(sqlstate),
+    }
     run.verification_json = json.dumps(failure_facts, separators=(",", ":"))
     append_event(
         db, run, run.error_summary or "The transfer failed.", stage=failure_stage, level="error"

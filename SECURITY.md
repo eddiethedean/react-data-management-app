@@ -781,6 +781,17 @@ opaque request reference in the browser. Run references are bound in worker thre
 can follow a queued request through execution. The [diagnostic event dictionary](docs/diagnostics-event-dictionary.md)
 defines the released event names, fields, and support searches.
 
+**Support report boundary (CDO-5047):** The Diagnostics export is a separate `report-v1`
+projection of the owning administrator's terminal suite, recognized check results and
+verified linked child/resource records. It includes only approved typed facts and generated
+run references; raw exception messages, provider locations or identifiers, credentials,
+headers, SQL, data rows, private bindings and user identifiers never enter the report.
+Preview and download use the same formatter; clipboard copy reads the same readonly text.
+The download has a constant plain-text attachment filename, no-store and nosniff headers.
+No provider is contacted or saved credential decrypted to render or export a report.
+Owner and current administrator authorization apply to report and diagnostic child review;
+manual sharing remains subject to the deployment's approved support channel.
+
 ### SD-16 — Apply restrictive browser headers and self-host frontend assets
 
 **Status:** Implemented; HSTS scope remains a deployment decision.

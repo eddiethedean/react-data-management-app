@@ -30,6 +30,7 @@ will become historical; choose dates relative to your capture day to reproduce t
 | Encrypted connection forms | [View](connection-credentials.jpg) | [View](connection-credentials-light.jpg) |
 | Four-provider connection status | [View](connections-status.jpg) | [View](connections-status-light.jpg) |
 | Administrator live diagnostics, ready to run | [View](live-diagnostics.jpg) | [View](live-diagnostics-light.jpg) |
+| CDO-5047 completed support report preview (December 2, 2026) | [View](diagnostic-support-report-dark.png) | [View](diagnostic-support-report-light.png) |
 | Account | [View](account.jpg) | [View](account-light.jpg) |
 | Team | [View](team.jpg) | [View](team-light.jpg) |
 | Successful-transfer audit events | [View](audit-activity.jpg) | [View](audit-activity-light.jpg) |
@@ -41,6 +42,10 @@ the synthetic documentation administrator. Audit filters show successful pipelin
 
 See the [guardrail gallery](stories/README.md) for all eleven focused story captures, findings,
 Hash/Remove choices, blocked and failed outcomes, transformed schemas, and audit evidence.
+
+The [CDO-5047 report captures](diagnostic-support-report-capture.json) have separate metadata:
+they show the completed synthetic report panel in version `011226.1` at 1440px dark and 1280px
+light desktop widths. No provider systems were contacted.
 
 ## Transfer animation
 

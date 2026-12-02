@@ -471,7 +471,9 @@ document.addEventListener("htmx:afterSettle", (event) => {
 document.addEventListener("click", async (event) => {
   const button = event.target.closest?.('[data-diagnostic-copy="true"]');
   if (!button) return;
-  const report = button.dataset.report || "";
+  const textarea = document.getElementById("diagnostic-report-fallback");
+  if (!textarea) return;
+  const report = textarea.value;
   const announcement = document.getElementById("diagnostic-announcement");
   try {
     if (!navigator.clipboard?.writeText) throw new Error("Clipboard access unavailable");
@@ -479,11 +481,6 @@ document.addEventListener("click", async (event) => {
     button.textContent = "Report copied";
     if (announcement) announcement.textContent = "Readiness report copied to the clipboard.";
   } catch {
-    const container = document.getElementById("diagnostic-report-fallback-container");
-    const textarea = document.getElementById("diagnostic-report-fallback");
-    if (!container || !textarea) return;
-    textarea.value = report;
-    container.hidden = false;
     textarea.focus();
     textarea.select();
     if (announcement) {

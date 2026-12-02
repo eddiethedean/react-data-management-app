@@ -448,6 +448,18 @@ Set `PIPELINE_ENABLE_DATABRICKS=false` before `make demo` to omit this connectio
 - Administrators can use **Audit log** to review application-wide events, including connection,
   CSV, pipeline, authentication, and account-management changes.
 
+### Share a live diagnostic support report
+
+Open **Admin → Diagnostics**, run connection checks, and reopen the owned run after it finishes.
+Under **Support report**, review the exact sanitized plain text. Select **Copy report**,
+select the text yourself if clipboard access is unavailable, or **Download report**.
+The report is versioned and includes the build, live/demo mode, check outcomes, timing,
+support references, and any linked transfer and cleanup evidence. It excludes credentials,
+provider locations, raw rows, and arbitrary errors. Share only the reviewed text through the
+approved support channel. Use the exported reference to find in-deployment evidence;
+[CDO-5047's story guide](stories/live-deployment-diagnostics-support-report.md) explains
+the workflow and the distinction between readiness and transfer verification.
+
 ### Review application errors
 
 Open **Admin → Audit log** and select **Errors only**. This shows new application and provider

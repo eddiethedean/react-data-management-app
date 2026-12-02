@@ -18,6 +18,13 @@ from starlette.responses import Response
 
 from app.dependencies import AdminAuth, DbSession, RequireCsrf, SettingsDep
 from app.models import LiveDiagnosticPreview, LiveDiagnosticRun, utcnow
+from app.services.diagnostic_reports import (
+    REPORT_LABELS,
+    REPORT_MESSAGES,
+    child_display_facts,
+    report_schema_revision,
+    verified_child_runs,
+)
 from app.services.diagnostic_scratch import (
     cleanup_tracked_resource,
     create_scratch_preview,
@@ -74,84 +81,6 @@ _STATUS_TONES: dict[str, Literal["neutral", "info", "success", "warning", "dange
     "interrupted": "warning",
     "cancelled": "warning",
     "skipped": "warning",
-}
-_RESULT_MESSAGES = {
-    "database_accessible": "The application database responded.",
-    "database_unavailable": "The application database could not be checked.",
-    "database_timeout": "The application database did not respond within the diagnostic time limit.",
-    "schema_revision_timeout": "The schema revision did not respond within the diagnostic time limit.",
-    "spool_available": "The private transfer storage passed a write and read check.",
-    "spool_unavailable": "The private transfer storage could not complete a write and read check.",
-    "spool_timeout": "The private transfer storage did not respond within the diagnostic time limit.",
-    "spool_cleanup_unconfirmed": "The diagnostic could not confirm that its temporary storage check file was removed.",
-    "spool_not_configured": "Private transfer storage is not configured in this environment.",
-    "schema_current": "The application database schema is current.",
-    "schema_not_current": "The application database schema needs operator attention.",
-    "schema_revision_unavailable": "The current application database schema revision could not be read.",
-    "credentials_not_configured": "No credentials are saved for this provider.",
-    "connection_check_required": "Catalog access was not attempted because the connection was not checked.",
-    "connection_check_failed": "Catalog access was not attempted because the connection check failed.",
-    "connection_available": "The provider connection test succeeded.",
-    "management_api_available": "Databricks management API authentication and compute visibility succeeded.",
-    "catalog_available": "The provider catalog responded.",
-    "databricks_sql_catalog_available": "The Databricks SQL endpoint and catalog responded.",
-    "compute_ready": "Databricks compute is ready for SQL access.",
-    "compute_ready_after_start": "Databricks compute became ready after waiting for startup.",
-    "compute_start_not_authorized": "Automatic startup is not enabled for your saved Databricks connection. Open Connections, enable Allow automatic startup, save the connection, and rerun diagnostics.",
-    "compute_sql_starting": "Databricks compute is running. Waiting for the SQL endpoint and catalog to respond.",
-    "administrator_unavailable": "The administrator account is no longer active for this run.",
-    "provider_unavailable": "The provider check failed. Use the support reference to find the safe application diagnostics.",
-    "authentication_failed": "The provider rejected authentication.",
-    "connection_authentication_failed": "The provider rejected authentication.",
-    "connection_permission_denied": "The connection authenticated, but the provider denied the requested access.",
-    "connection_endpoint_blocked": "The configured provider endpoint is not allowed by this deployment.",
-    "connection_tls_failed": "The secure connection to the provider could not be established.",
-    "connection_provider_unavailable": "The provider could not be reached for this check.",
-    "connection_invalid": "The saved connection could not be validated.",
-    "connection_unsupported": "This saved connection setup is not supported.",
-    "connection_test_incomplete": "The provider connection responded, but readiness is incomplete.",
-    "connection_test_succeeded": "The provider connection test succeeded.",
-    "permission_denied": "The connection authenticated, but the provider denied the requested access.",
-    "source_not_found": "The configured default dataset or branch could not be found.",
-    "default_dataset_not_configured": "Save a default Foundry dataset RID before running this check.",
-    "connection_timeout": "The provider did not respond before the connection timed out.",
-    "tls_failed": "The secure connection to the provider could not be established.",
-    "endpoint_blocked": "The configured provider endpoint is not allowed by this deployment.",
-    "compute_not_ready": "The provider connection is saved, but its compute is not ready.",
-    "compute_starting": "Databricks compute is starting. Diagnostics will continue when it becomes ready.",
-    "compute_start_failed": "Databricks could not start the selected compute. Review the saved connection and provider permissions.",
-    "compute_start_timeout": "Databricks did not become ready before the startup deadline. Check its status and rerun diagnostics.",
-    "compute_start_uncertain": "Databricks did not confirm whether the start request was accepted. Check compute status before rerunning diagnostics.",
-    "transfer_queued": "The diagnostic transfer is waiting in the pipeline queue.",
-    "transfer_running": "The diagnostic transfer is running through the pipeline worker.",
-    "transfer_completed_unverified": "The pipeline transfer completed. Destination verification is still pending.",
-    "transfer_reconciliation_required": "The transfer outcome needs reconciliation before this destination can be used again.",
-    "transfer_blocked": "Pipeline policy blocked the diagnostic transfer before it could complete.",
-    "transfer_failed": "The diagnostic transfer failed. Use the run reference when contacting support.",
-    "transfer_cancelled": "The diagnostic transfer was cancelled.",
-    "transfer_deadline_expired": "The diagnostic transfer did not start before the suite deadline.",
-    "transfer_dispatch_interrupted": "The application stopped before it could queue this diagnostic transfer. Rerun diagnostics to try again.",
-    "source_permission_denied": "The saved source connection cannot read the selected object.",
-    "sensitive_data_guardrail_blocked": "A source sensitivity marking blocked the diagnostic transfer.",
-    "source_unavailable": "The selected source could not be checked for this transfer.",
-    "destination_permission_denied": "The saved destination connection cannot write to the selected object.",
-    "destination_unavailable": "The selected destination could not be checked for this transfer.",
-    "destination_schema_incompatible": "The current source and destination schemas are not compatible.",
-    "destination_precision": "The destination cannot preserve the source decimal precision.",
-    "invalid_upsert_key": "The configured upsert key is not valid for the current destination.",
-    "unsupported_conversion": "The transfer requires a type conversion this route does not support.",
-    "source_limit_exceeded": "The source exceeded the configured limit for transfer preflight.",
-    "run_timeout": "Transfer preflight exceeded its time limit.",
-    "sql_operations_disabled": "Databricks SQL checks are disabled by this deployment's startup verification setting.",
-    "rate_limited": "The provider temporarily rate limited the connection check.",
-    "diagnostic_worker_failed": "The diagnostic worker stopped during this check. Use the run reference when contacting support.",
-    "diagnostic_interrupted": "This check did not finish because its diagnostic run was interrupted.",
-    "diagnostic_not_run": "This check was skipped because the diagnostic worker stopped earlier.",
-    "diagnostic_cancelled": "This check was not run because the administrator cancelled the suite.",
-    "diagnostic_deadline_expired": "This check was not run before the diagnostic suite deadline.",
-    "provider_disabled": "This provider is disabled by the deployment configuration.",
-    "credentials_stale": "The saved credentials changed during this check. Run diagnostics again.",
-    "check_superseded": "A newer connection check replaced this result. Run diagnostics again.",
 }
 
 
@@ -416,7 +345,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                 )
             ),
             _scratch_setup(request, settings, preview, csrf_token=auth.session.csrf_token),
-            _run_overview(request, selected, csrf_token=auth.session.csrf_token),
+            _run_overview(request, selected, db=db, csrf_token=auth.session.csrf_token),
             *(
                 [
                     html.div(
@@ -433,7 +362,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                 request, db, selected, user_id=auth.user.id, csrf_token=auth.session.csrf_token
             ),
             surface_card(_diagnostic_history(request, runs, selected.id if selected else None)),
-            _run_checks(selected),
+            _run_checks(selected, db=db),
             html.div(
                 _run_announcement(selected),
                 id="diagnostic-announcement",
@@ -467,10 +396,17 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             run = owned_diagnostic_run(db, run_id=run_id, user_id=auth.user.id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail="Diagnostic run not found") from exc
+        if run.status in {"queued", "running", "waiting_child"}:
+            return PlainTextResponse(
+                "The support report is available when connection checks finish.",
+                status_code=409,
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
         return PlainTextResponse(
-            format_readiness_report(run),
+            format_readiness_report(run, db=db),
             headers={
                 "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
                 "Content-Disposition": 'attachment; filename="data-mover-readiness-report.txt"',
             },
         )
@@ -828,7 +764,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
 
         oob = [
             OobUpdate(
-                _run_checks(run, include_region=False),
+                _run_checks(run, db=db, include_region=False),
                 element_id=DIAGNOSTIC_CHECKS.id,
                 swap="outerHTML",
             ),
@@ -851,7 +787,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             ),
         ]
         return ok_fragment(
-            _run_overview(request, run, csrf_token=auth.session.csrf_token), oob=tuple(oob)
+            _run_overview(request, run, db=db, csrf_token=auth.session.csrf_token), oob=tuple(oob)
         )
 
 
@@ -972,7 +908,7 @@ def _diagnostic_history(
     )
 
 
-def _run_overview(request: Request, run: LiveDiagnosticRun | None, *, csrf_token: str = ""):
+def _run_overview(request: Request, run: LiveDiagnosticRun | None, *, db, csrf_token: str = ""):
     if run is None:
         return html.div(
             surface_card(Text("Run the checks to see connection and deployment readiness.")),
@@ -1014,42 +950,69 @@ def _run_overview(request: Request, run: LiveDiagnosticRun | None, *, csrf_token
             )
         )
     if run.status not in {"queued", "running", "waiting_child"}:
-        report_text = format_readiness_report(run)
+        report_text = format_readiness_report(run, db=db)
+        child_links = [
+            html.a(
+                f"Review diagnostic child run {child.run.id}",
+                href=page_href(request, f"/pipeline?run_id={child.run.id}"),
+            )
+            for child in verified_child_runs(db, run)
+        ]
         children.extend(
             [
-                Inline(
-                    Button(
-                        "Copy report",
-                        type="button",
-                        variant="secondary",
-                        attrs={
-                            "data-diagnostic-copy": "true",
-                            "data-report": report_text,
-                        },
-                    ),
-                    html.a(
-                        "Download report",
-                        href=page_href(request, f"/admin/diagnostics/runs/{run.id}/report"),
-                    ),
-                    gap="md",
-                ),
-                html.div(
+                html.section(
                     Stack(
-                        html.label("Copy the report text below", for_="diagnostic-report-fallback"),
-                        html.textarea(
-                            report_text,
-                            id="diagnostic-report-fallback",
-                            readonly=True,
-                            rows=12,
-                            aria={"label": "Readiness report for manual copying"},
+                        html.h2("Support report"),
+                        Text(
+                            "Preview the sanitized report below. Share it manually through your approved support channel. "
+                            "Provider locations and detailed logs remain inside this deployment."
                         ),
-                        gap="sm",
+                        Inline(
+                            Button(
+                                "Copy report",
+                                type="button",
+                                variant="secondary",
+                                attrs={"data-diagnostic-copy": "true"},
+                            ),
+                            html.a(
+                                "Download report",
+                                href=page_href(request, f"/admin/diagnostics/runs/{run.id}/report"),
+                            ),
+                            gap="md",
+                        ),
+                        html.div(
+                            Stack(
+                                html.label(
+                                    "Support report preview", for_="diagnostic-report-fallback"
+                                ),
+                                html.textarea(
+                                    report_text,
+                                    id="diagnostic-report-fallback",
+                                    readonly=True,
+                                    rows=12,
+                                    class_="data-mover-report-preview",
+                                    aria={"label": "Support report preview"},
+                                ),
+                                gap="sm",
+                            ),
+                            id="diagnostic-report-fallback-container",
+                        ),
+                        Text(
+                            "Copy and download use this report. If clipboard access is unavailable, select the text manually."
+                        ),
+                        *(
+                            [Text("Linked diagnostic runs (in this deployment only)"), *child_links]
+                            if child_links
+                            else []
+                        ),
+                        gap="md",
                     ),
-                    id="diagnostic-report-fallback-container",
-                    hidden=True,
+                    aria={"label": "Support report"},
                 ),
             ]
         )
+    else:
+        children.append(Text("The support report is available when connection checks finish."))
     attrs = {
         "id": DIAGNOSTIC_RUN.id,
         "data-status": result_status,
@@ -1121,7 +1084,7 @@ def _run_announcement(run: LiveDiagnosticRun | None) -> str:
     return f"Connection checks {result_status.replace('_', ' ')}. {summary}."
 
 
-def _run_checks(run: LiveDiagnosticRun | None, *, include_region: bool = True):
+def _run_checks(run: LiveDiagnosticRun | None, *, db: DbSession, include_region: bool = True):
     group_keys = (
         ("deployment", "Deployment"),
         ("mss", "MSS"),
@@ -1136,20 +1099,30 @@ def _run_checks(run: LiveDiagnosticRun | None, *, include_region: bool = True):
             id=DIAGNOSTIC_CHECKS.id if include_region else None,
         )
     checks = diagnostic_checks_for_display(run)
+    linked_children = {child.check_key: child for child in verified_child_runs(db, run)}
     groups = []
     for prefix, heading in group_keys:
         group_checks = [
             check
             for check in checks
-            if isinstance(check, dict) and check.get("key", "").startswith(prefix + ".")
+            if isinstance(check, dict)
+            and isinstance(check.get("key"), str)
+            and (check["key"] == prefix or check["key"].startswith(prefix + "."))
         ]
         if not group_checks:
             continue
         results = []
         for check in group_checks:
             status_value = check.get("status", "pending")
+            status_value = (
+                status_value
+                if isinstance(status_value, str)
+                and status_value in (*_STATUS_TONES, "pending", "running")
+                else "unknown"
+            )
             code = check.get("code", "")
-            message = _RESULT_MESSAGES.get(code)
+            code = code if isinstance(code, str) else ""
+            message = REPORT_MESSAGES.get(code)
             if message is None:
                 message = (
                     "The check failed. Use the run reference when contacting support."
@@ -1165,7 +1138,7 @@ def _run_checks(run: LiveDiagnosticRun | None, *, include_region: bool = True):
                 badge_label = "waiting for SQL"
             check_children: list[NodeLike] = [
                 Inline(
-                    Text(check.get("label", "Diagnostic check")),
+                    Text(REPORT_LABELS.get(check["key"], "Diagnostic check")),
                     Badge(
                         badge_label,
                         tone=_STATUS_TONES.get(status_value, "neutral"),
@@ -1177,15 +1150,15 @@ def _run_checks(run: LiveDiagnosticRun | None, *, include_region: bool = True):
             if check.get("key") == "deployment.schema":
                 details = check.get("details")
                 if isinstance(details, dict):
-                    current = details.get("current_revision", "unavailable")
-                    expected = details.get("expected_revision", "unavailable")
+                    current = report_schema_revision(details.get("current_revision"))
+                    expected = report_schema_revision(details.get("expected_revision"))
                     check_children.append(
                         Text(f"Database revision: {current} · expected: {expected}")
                     )
             details = check.get("details")
             if check.get("key") == "databricks.compute" and isinstance(details, dict):
                 state = details.get("last_compute_state")
-                if state in {
+                if isinstance(state, str) and state in {
                     "RUNNING",
                     "RESIZING",
                     "PENDING",
@@ -1197,49 +1170,20 @@ def _run_checks(run: LiveDiagnosticRun | None, *, include_region: bool = True):
                     "ERROR",
                     "INTERNAL_ERROR",
                     "DELETED",
+                    "TERMINATING",
+                    "STOPPING",
                     "UNKNOWN",
                 }:
                     check_children.append(Text(f"Last observed compute state: {state}"))
-            if isinstance(details, dict) and isinstance(details.get("pipeline_run_id"), str):
-                pipeline_status = details.get("pipeline_status")
-                if pipeline_status in {
-                    "queued",
-                    "validating",
-                    "extracting",
-                    "loading",
-                    "verifying",
-                    "blocked",
-                    "succeeded",
-                    "failed",
-                    "cancelled",
-                    "failed_needs_reconciliation",
-                }:
-                    impact = details.get("destination_impact")
-                    verification = details.get("verification")
-                    impact = (
-                        impact
-                        if impact
-                        in {
-                            "not_applicable",
-                            "unchanged",
-                            "rolled_back",
-                            "changed",
-                            "uncertain",
-                            "verified",
-                        }
-                        else "unknown"
+            child = linked_children.get(check["key"])
+            if child is not None:
+                facts = child_display_facts(child, check)
+                check_children.append(
+                    Text(
+                        f"Pipeline run {child.run.id} · {facts.status} · stage: {facts.stage} · "
+                        f"destination impact: {facts.impact} · verification: {facts.verification}"
                     )
-                    verification = (
-                        verification
-                        if verification in {"pending", "unverified", "verified"}
-                        else "unknown"
-                    )
-                    check_children.append(
-                        Text(
-                            f"Pipeline run {details['pipeline_run_id']} · {pipeline_status} · "
-                            f"destination impact: {impact} · verification: {verification}"
-                        )
-                    )
+                )
             results.append(
                 html.div(
                     Stack(*check_children, gap="xs"),
@@ -1277,33 +1221,37 @@ def _diagnostic_resources(
         preview = (
             db.get(LiveDiagnosticPreview, resource.preview_id) if resource.preview_id else None
         )
-        try:
-            cleanup_is_automatic = bool(
-                preview and json.loads(preview.bindings_json).get("cleanup") == "automatic"
-            )
-            target = json.loads(preview.target_locator_json) if preview else {}
-            if resource.provider == "postgres":
-                target_label = f"Target: {target.get('schema', '')}.{target.get('table', '')}"
-            elif resource.provider in {"mss", "mcscop"}:
-                target_label = (
-                    f"Target: {target.get('dataset_rid', '')} · {target.get('branch', '')} · "
-                    f"{target.get('file_name', '')}"
-                )
-            elif resource.provider == "databricks":
-                target_label = (
-                    f"Target: {target.get('workspace_id', '')} · {target.get('catalog', '')}."
-                    f"{target.get('schema', '')}.{target.get('table', '')}"
-                )
-            else:
-                target_label = "Target: details unavailable"
-        except (TypeError, ValueError):
-            cleanup_is_automatic = False
-            target_label = "Target: details unavailable"
-        try:
-            json.loads(resource.resource_intent)
-            intent_label = "Diagnostic scratch destination"
-        except (TypeError, ValueError):
-            intent_label = resource.resource_intent
+        if preview is not None and (
+            preview.user_id != user_id
+            or preview.accepted_suite_id not in {None, run.id}
+            or preview.approval_digest != resource.approval_digest
+        ):
+            preview = None
+        cleanup_is_automatic = False
+        target_label = "Target: details unavailable"
+        if preview is not None:
+            try:
+                bindings = json.loads(preview.bindings_json)
+                target = json.loads(preview.target_locator_json)
+                if isinstance(bindings, dict) and isinstance(target, dict):
+                    cleanup_is_automatic = bindings.get("cleanup") == "automatic"
+                    if resource.provider == "postgres":
+                        target_label = (
+                            f"Target: {target.get('schema', '')}.{target.get('table', '')}"
+                        )
+                    elif resource.provider in {"mss", "mcscop"}:
+                        target_label = (
+                            f"Target: {target.get('dataset_rid', '')} · {target.get('branch', '')} · "
+                            f"{target.get('file_name', '')}"
+                        )
+                    elif resource.provider == "databricks":
+                        target_label = (
+                            f"Target: {target.get('workspace_id', '')} · {target.get('catalog', '')}."
+                            f"{target.get('schema', '')}.{target.get('table', '')}"
+                        )
+            except (TypeError, ValueError, RecursionError):
+                cleanup_is_automatic = False
+        intent_label = "Diagnostic scratch destination"
         children = [
             Inline(
                 Text(intent_label),

@@ -96,6 +96,17 @@ def desktop_default_styles() -> str:
     # decorative DOM stays stable while the server-authored parent state stops
     # motion and selects the terminal glyph, including across HTMX refreshes.
     transfer_presentation = """@layer components {
+  .data-mover-report-preview {
+    box-sizing: border-box;
+    display: block;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    resize: vertical;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: ui-monospace, monospace;
+  }
   .data-mover-transfer-status {
     align-self: center;
     text-align: center;

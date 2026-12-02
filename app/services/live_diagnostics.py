@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import subprocess
 import sys
 import threading
@@ -54,6 +53,13 @@ from app.services.databricks_publication import databricks_target_key
 from app.services.diagnostic_guards import (
     DiagnosticAdministratorUnavailable,
     DiagnosticCredentialsStale,
+)
+from app.services.diagnostic_reports import (
+    REPORT_CODES,
+    build_support_report,
+    report_gates,
+    safe_http_status,
+    safe_sqlstate,
 )
 from app.services.secrets import (
     ConnectionNotConfiguredError,
@@ -113,121 +119,6 @@ ACTIVE_DIAGNOSTIC_STATUSES = ("queued", "running", "waiting_child")
 TERMINAL_DIAGNOSTIC_CHECK_STATUSES = frozenset(
     {"passed", "succeeded", "failed", "missing", "disabled", "blocked", "skipped"}
 )
-_REPORT_LABELS = {
-    "deployment.database": "Application database",
-    "deployment.spool": "Private transfer storage",
-    "deployment.schema": "Database schema",
-    "mss.connection": "MSS connection",
-    "mss.catalog": "MSS catalog access",
-    "mcscop.connection": "MCS-COP connection",
-    "mcscop.catalog": "MCS-COP catalog access",
-    "postgres.connection": "PostgreSQL connection",
-    "postgres.catalog": "PostgreSQL catalog access",
-    "databricks.connection": "Databricks management API and compute visibility",
-    "databricks.compute": "Databricks compute readiness",
-    "databricks.catalog": "Databricks SQL endpoint and catalog access",
-    "diagnostic.transfer": "Diagnostic transfer",
-}
-_REPORT_STATUSES = frozenset(
-    {
-        "pending",
-        "running",
-        "passed",
-        "succeeded",
-        "queued",
-        "waiting_child",
-        "cancelled",
-        "missing",
-        "disabled",
-        "blocked",
-        "failed",
-        "completed_with_failures",
-        "completed_with_gaps",
-        "interrupted",
-        "skipped",
-    }
-)
-_REPORT_CODES = frozenset(
-    {
-        "administrator_unavailable",
-        "authentication_failed",
-        "catalog_available",
-        "check_failed",
-        "compute_not_ready",
-        "compute_starting",
-        "compute_start_failed",
-        "compute_start_timeout",
-        "compute_start_uncertain",
-        "compute_ready",
-        "compute_ready_after_start",
-        "compute_start_not_authorized",
-        "compute_sql_starting",
-        "connection_available",
-        "connection_check_failed",
-        "connection_check_required",
-        "connection_test_incomplete",
-        "credential_check_failed",
-        "credentials_not_configured",
-        "credentials_stale",
-        "database_accessible",
-        "database_timeout",
-        "database_unavailable",
-        "databricks_sql_catalog_available",
-        "default_dataset_not_configured",
-        "destination_permission_denied",
-        "destination_precision",
-        "destination_schema_incompatible",
-        "destination_unavailable",
-        "diagnostic_not_run",
-        "diagnostic_cancelled",
-        "diagnostic_deadline_expired",
-        "diagnostic_worker_failed",
-        "diagnostic_interrupted",
-        "endpoint_blocked",
-        "internal_error",
-        "invalid_upsert_key",
-        "management_api_available",
-        "permission_denied",
-        "provider_disabled",
-        "provider_unavailable",
-        "rate_limited",
-        "schema_current",
-        "schema_not_current",
-        "schema_revision_timeout",
-        "schema_revision_unavailable",
-        "source_not_found",
-        "source_permission_denied",
-        "source_unavailable",
-        "sensitive_data_guardrail_blocked",
-        "spool_available",
-        "spool_cleanup_unconfirmed",
-        "spool_not_configured",
-        "spool_timeout",
-        "spool_unavailable",
-        "sql_operations_disabled",
-        "tls_failed",
-        "transfer_blocked",
-        "transfer_cancelled",
-        "transfer_completed_unverified",
-        "transfer_deadline_expired",
-        "transfer_dispatch_interrupted",
-        "transfer_failed",
-        "transfer_queued",
-        "transfer_reconciliation_required",
-        "transfer_running",
-        "unsupported_conversion",
-        "connection_timeout",
-        "connection_authentication_failed",
-        "connection_permission_denied",
-        "connection_endpoint_blocked",
-        "connection_tls_failed",
-        "connection_provider_unavailable",
-        "connection_invalid",
-        "connection_unsupported",
-        "connection_test_succeeded",
-    }
-) | frozenset(code.value for code in TransferErrorCode)
-_REPORT_TOKEN = re.compile(r"^[A-Za-z0-9._+-]{1,80}$")
 _DIAGNOSTIC_DATABASE_TIMEOUT_SECONDS = 5
 _DIAGNOSTIC_DATABASE_TIMEOUT_MS = _DIAGNOSTIC_DATABASE_TIMEOUT_SECONDS * 1_000
 _DIAGNOSTIC_SPOOL_TIMEOUT_SECONDS = 5
@@ -465,7 +356,7 @@ def create_diagnostic_run(
         if existing is not None:
             return existing
         raise DiagnosticRunBusy()
-    planned_checks = [
+    planned_checks: list[dict[str, object]] = [
         {"key": "deployment.database", "label": "Application database", "status": "pending"},
         {"key": "deployment.spool", "label": "Private transfer storage", "status": "pending"},
         {"key": "deployment.schema", "label": "Database schema", "status": "pending"},
@@ -502,6 +393,7 @@ def create_diagnostic_run(
                 **({} if enabled else {"code": "provider_disabled"}),
             }
         )
+    planned_checks[0]["report_gates"] = report_gates(settings)
     run = LiveDiagnosticRun(
         user_id=user.id,
         app_version=APP_VERSION,
@@ -890,7 +782,7 @@ def dispatch_diagnostic_child(
             csv_source_schema,
         )
     except PipelineReadinessError as exc:
-        code = exc.reason_code if exc.reason_code in _REPORT_CODES else "transfer_blocked"
+        code = exc.reason_code if exc.reason_code in REPORT_CODES else "transfer_blocked"
         finalized = _finish_waiting_diagnostic_child(
             db,
             run=run,
@@ -2024,105 +1916,14 @@ def owned_diagnostic_run(db: Session, *, run_id: str, user_id: str) -> LiveDiagn
     return run
 
 
-def format_readiness_report(run: LiveDiagnosticRun) -> str:
-    """Build a copyable report from fixed diagnostic fields and safe result codes."""
-    run_reference = _safe_report_token(run.id)
-    app_version = _safe_report_token(run.app_version or "unknown")
-    mode = run.mode if run.mode in {"live", "demo"} else "unknown"
-    status = diagnostic_run_status(run)
-    status = status if status in _REPORT_STATUSES else "unknown"
-    lines = [
-        "Data Mover deployment readiness report",
-        f"Run reference: {run_reference}",
-        f"Application version: {app_version}",
-        f"Mode: {mode}",
-        f"Run status: {status}",
-        f"Started: {_report_timestamp(run.started_at)}",
-        f"Finished: {_report_timestamp(run.finished_at)}",
-        "",
-        "Checks:",
-    ]
-    checks = diagnostic_checks_for_display(run)
-    counts = _diagnostic_check_counts(checks)
-    result_counts = ", ".join(f"{count} {name}" for name, count in counts.items() if count)
-    lines.insert(7, f"Results: {result_counts or 'no checks recorded'}")
-    for item in checks:
-        if not isinstance(item, dict):
-            continue
-        key = item.get("key")
-        label = _REPORT_LABELS.get(key) if isinstance(key, str) else None
-        if label is None and isinstance(key, str) and key.startswith("diagnostic.transfer."):
-            label = _REPORT_LABELS["diagnostic.transfer"]
-        if label is None:
-            continue
-        check_status = item.get("status")
-        if not isinstance(check_status, str) or check_status not in _REPORT_STATUSES:
-            check_status = "unknown"
-        code = item.get("code")
-        safe_code = code if isinstance(code, str) and code in _REPORT_CODES else "check_failed"
-        lines.append(f"- {label}: {check_status} (code: {safe_code})")
-        details = item.get("details")
-        if isinstance(details, dict) and isinstance(details.get("pipeline_run_id"), str):
-            child_status = details.get("pipeline_status")
-            impact = details.get("destination_impact")
-            verification = details.get("verification")
-            child_status = (
-                child_status
-                if child_status in {value.value for value in PipelineRunStatus}
-                else "unknown"
-            )
-            impact = (
-                impact
-                if impact
-                in {
-                    "not_applicable",
-                    "unchanged",
-                    "rolled_back",
-                    "changed",
-                    "uncertain",
-                    "verified",
-                }
-                else "unknown"
-            )
-            verification = (
-                verification if verification in {"pending", "unverified", "verified"} else "unknown"
-            )
-            lines.append(
-                f"  Child run reference: {_safe_report_token(details['pipeline_run_id'])} "
-                f"(status: {child_status}; destination impact: {impact}; verification: {verification})"
-            )
-        if key == "databricks.compute" and isinstance(details, dict):
-            kind = details.get("compute_kind")
-            kind = kind if kind in {"classic_cluster", "warehouse"} else "unknown"
-            initial = _diagnostic_compute_state(details.get("initial_compute_state"))
-            observed = _diagnostic_compute_state(details.get("last_compute_state"))
-            outcome = details.get("startup_outcome")
-            outcome = (
-                outcome
-                if isinstance(outcome, str) and outcome in _DATABRICKS_START_OUTCOMES
-                else "unknown"
-            )
-            lines.append(
-                f"  Compute kind: {kind}; initial state: {initial}; last observed state: {observed}; startup: {outcome}"
-            )
-        if key == "deployment.schema":
-            details = item.get("details")
-            if isinstance(details, dict):
-                current = _safe_report_revision(details.get("current_revision"))
-                expected = _safe_report_revision(details.get("expected_revision"))
-                lines.append(f"  Database revision: {current}; expected: {expected}")
-    return "\n".join(lines) + "\n"
-
-
-def _safe_report_token(value: object) -> str:
-    token = str(value)
-    return token if _REPORT_TOKEN.fullmatch(token) else "unavailable"
-
-
-def _safe_report_revision(value: object) -> str:
-    if not isinstance(value, str) or not _REPORT_TOKEN.fullmatch(value):
-        return "unavailable"
-    return value
+def format_readiness_report(run: LiveDiagnosticRun, *, db: Session | None = None) -> str:
+    """Compatibility entry point for the canonical versioned support report."""
+    return build_support_report(
+        run,
+        db=db,
+        checks=diagnostic_checks_for_display(run),
+        run_status=diagnostic_run_status(run),
+    )
 
 
 def _diagnostic_check_counts(checks: list[object]) -> dict[str, int]:
@@ -2153,7 +1954,7 @@ def diagnostic_check_counts(
 ) -> dict[str, int]:
     try:
         checks = json.loads(checks_json)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         checks = []
     parsed = checks if isinstance(checks, list) else []
     return _diagnostic_check_counts(_normalize_legacy_checks(parsed, run_status))
@@ -2162,7 +1963,7 @@ def diagnostic_check_counts(
 def diagnostic_checks_for_display(run: LiveDiagnosticRun) -> list[object]:
     try:
         checks = json.loads(run.checks_json)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         checks = []
     parsed = checks if isinstance(checks, list) else []
     return _normalize_legacy_checks(parsed, run.status)
@@ -2216,11 +2017,11 @@ def diagnostic_run_status(run: LiveDiagnosticRun) -> str:
     if any(
         item.get("status") == "failed"
         or item.get("code")
-        in {"diagnostic_worker_failed", "diagnostic_not_run", "diagnostic_deadline_expired"}
+        in ("diagnostic_worker_failed", "diagnostic_not_run", "diagnostic_deadline_expired")
         for item in items
     ):
         return run.status
-    if any(item.get("status") in {"missing", "blocked", "skipped"} for item in items):
+    if any(item.get("status") in ("missing", "blocked", "skipped") for item in items):
         return "completed_with_gaps"
     return run.status
 
@@ -2231,13 +2032,6 @@ def _diagnostic_run_status(checks: list[dict[str, object]]) -> str:
     if checks and all(item.get("status") in {"passed", "disabled"} for item in checks):
         return "succeeded"
     return "completed_with_gaps"
-
-
-def _report_timestamp(value: datetime | None) -> str:
-    if value is None:
-        return "not available"
-    normalized = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    return normalized.isoformat(timespec="seconds")
 
 
 def _execute_diagnostic_checks(run_id: str, settings: Settings) -> bool:
@@ -2474,6 +2268,9 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                                     message="Previously completed diagnostic connection check.",
                                     latency_ms=0,
                                     runtime_status=(_saved_diagnostic_compute_state(details)),
+                                    compute_kind=_diagnostic_compute_kind(
+                                        details.get("compute_kind")
+                                    ),
                                 )
                     else:
                         checked = _test_diagnostic_connection(
@@ -2563,6 +2360,7 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                             else "false"
                         )
                         details["compute_state"] = _diagnostic_compute_state(checked.runtime_status)
+                        details["compute_kind"] = _diagnostic_compute_kind(checked.compute_kind)
                     _record_check(
                         db,
                         run,
@@ -2589,6 +2387,7 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                     message="Previously completed diagnostic connection check.",
                     latency_ms=0,
                     runtime_status=(_saved_diagnostic_compute_state(details)),
+                    compute_kind=_diagnostic_compute_kind(details.get("compute_kind")),
                 )
             else:
                 _record_check(db, run, f"{provider}.catalog", "blocked", "connection_check_failed")
@@ -2608,6 +2407,7 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                         message="Previously completed diagnostic connection check.",
                         latency_ms=0,
                         runtime_status=(_saved_diagnostic_compute_state(details)),
+                        compute_kind=_diagnostic_compute_kind(details.get("compute_kind")),
                     )
             if checked is None:
                 _record_check(db, run, f"{provider}.catalog", "blocked", "connection_check_failed")
@@ -2636,12 +2436,47 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                 compute_check = _diagnostic_check(run, "databricks.compute")
                 if compute_check.get("status") == "pending":
                     if _start_check(db, run, "databricks.compute"):
+                        previous = compute_check.get("details")
+                        prior_details = previous if isinstance(previous, dict) else {}
+                        management_details = connection_check.get("details")
+                        observed_state = (
+                            management_details.get("compute_state")
+                            if isinstance(management_details, dict)
+                            else None
+                        )
+                        # An older readiness flag may establish readiness, but not an
+                        # exact observed provider state. Never turn it into a report fact.
+                        state = _diagnostic_compute_state(observed_state)
+                        compute_facts = {
+                            **prior_details,
+                            "compute_kind": _diagnostic_compute_kind(
+                                prior_details.get("compute_kind", checked.compute_kind)
+                            ),
+                            "initial_compute_state": _diagnostic_compute_state(
+                                prior_details.get("initial_compute_state", state)
+                            ),
+                            "last_compute_state": _diagnostic_compute_state(
+                                prior_details.get("last_compute_state", state)
+                            ),
+                            "startup_outcome": prior_details.get(
+                                "startup_outcome",
+                                "already_running"
+                                if checked.runtime_status in _DATABRICKS_READY_STATES
+                                else "not_requested",
+                            ),
+                        }
                         if checked.runtime_status in _DATABRICKS_READY_STATES:
-                            _record_check(db, run, "databricks.compute", "passed", "compute_ready")
+                            _record_check(
+                                db,
+                                run,
+                                "databricks.compute",
+                                "passed",
+                                "compute_ready",
+                                details=compute_facts,
+                            )
                         else:
-                            previous = compute_check.get("details")
-                            prior_details = previous if isinstance(previous, dict) else {}
                             startup_errors: deque[Exception] = deque(maxlen=1)
+
                             try:
                                 startup_result = _request_diagnostic_compute_start(
                                     db,
@@ -2650,7 +2485,7 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                                     settings=settings,
                                     expected_identity=tested_identity,
                                     observed_state=checked.runtime_status,
-                                    prior_details=prior_details,
+                                    prior_details=compute_facts,
                                     on_error=startup_errors.append,
                                     progress=lambda facts: _record_check(
                                         db,
@@ -2664,6 +2499,11 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                             except DiagnosticCredentialsStale:
                                 db.rollback()
                                 startup_result = "credentials_stale"
+                            recorded_facts = _diagnostic_check(run, "databricks.compute").get(
+                                "details"
+                            )
+                            if isinstance(recorded_facts, dict):
+                                compute_facts.update(recorded_facts)
                             if startup_result == "compute_ready":
                                 _record_check(
                                     db,
@@ -2671,6 +2511,7 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                                     "databricks.compute",
                                     "passed",
                                     "compute_ready_after_start",
+                                    details=compute_facts,
                                 )
                             else:
                                 status = (
@@ -2691,6 +2532,7 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                                     "databricks.compute",
                                     status,
                                     startup_result,
+                                    details=compute_facts,
                                     exception=startup_errors[-1] if startup_errors else None,
                                 )
                                 _record_check(
@@ -3064,6 +2906,14 @@ def _record_check(
                 item.pop("completed_at", None)
             if details:
                 item["details"] = details
+            if isinstance(exception, ConnectorError):
+                # Only typed protocol facts, not provider messages or upstream references.
+                item["report_protocol"] = {
+                    "http_status": safe_http_status(exception.http_status),
+                    "sqlstate": safe_sqlstate(exception.sqlstate),
+                }
+            else:
+                item.pop("report_protocol", None)
             changed = True
             break
     if changed:
@@ -3371,10 +3221,16 @@ def _diagnostic_compute_state(value: object) -> str:
     return state if state in _DATABRICKS_STATE_VALUES else "UNKNOWN"
 
 
+def _diagnostic_compute_kind(value: object) -> str:
+    return (
+        value if isinstance(value, str) and value in {"classic_cluster", "warehouse"} else "unknown"
+    )
+
+
 def _saved_diagnostic_compute_state(details: Mapping[str, object]) -> str:
     if "compute_state" in details:
         return _diagnostic_compute_state(details["compute_state"])
-    return "RUNNING" if details.get("compute_ready") == "true" else "STOPPED"
+    return "RUNNING" if details.get("compute_ready") == "true" else "UNKNOWN"
 
 
 def _startup_deadline(
@@ -3475,8 +3331,7 @@ def _request_diagnostic_compute_start(
     prior = prior_details or {}
     state = _diagnostic_compute_state(observed_state)
     initial_state = _diagnostic_compute_state(prior.get("initial_compute_state", state))
-    kind = credentials.get("compute_kind", "")
-    kind = kind if kind in {"classic_cluster", "warehouse"} else "unknown"
+    kind = _diagnostic_compute_kind(credentials.get("compute_kind"))
     outcome = prior.get("startup_outcome", "not_requested")
     outcome = (
         outcome
@@ -3514,7 +3369,7 @@ def _request_diagnostic_compute_start(
         last_progress = facts
 
     _require_diagnostic_wait_authorized(db, run, user, expected_identity)
-    publish(state)
+    publish(_diagnostic_compute_state(prior.get("last_compute_state", state)))
     # If recovery follows a confirmed or ambiguous submission, observe it
     # without issuing another provider start. The compute attempt service also
     # fences a concurrent/crash-window submission for the same compute identity.

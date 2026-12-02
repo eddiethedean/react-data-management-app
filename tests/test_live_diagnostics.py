@@ -380,6 +380,9 @@ def test_readiness_report_excludes_saved_connection_values(client) -> None:
         follow_redirects=False,
     )
     run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    active_report = client.get(f"/admin/diagnostics/runs/{run_id}/report")
+    assert active_report.status_code == 409
+    assert process_queued_diagnostic_run(client)
     report = client.get(f"/admin/diagnostics/runs/{run_id}/report")
 
     assert report.status_code == 200
@@ -1910,7 +1913,7 @@ def test_diagnostic_child_dispatch_recovers_enqueue_and_tracks_outcome(
             )
         else:
             assert result["status"] == "succeeded"
-            report = diagnostics.format_readiness_report(diagnostic_run)
+            report = diagnostics.format_readiness_report(diagnostic_run, db=db)
             assert f"Child run reference: {pipeline_run.id}" in report
             assert "verification: unverified" in report
             from types import SimpleNamespace
@@ -2459,6 +2462,20 @@ def test_catalog_failure_logs_the_visible_diagnostic_reference(client, monkeypat
     run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
     assert process_queued_diagnostic_run(client)
 
+    report = client.get(f"/admin/diagnostics/runs/{run_id}/report")
+    assert report.status_code == 200
+    assert f"support reference: {run_id}" in report.text
+    assert "HTTP status: 503" in report.text
+    assert "SQLSTATE: 08001" in report.text
+    assert "code: tls_failed" in report.text
+    for forbidden in (
+        "synthetic provider detail",
+        "synthetic-correlation",
+        "warehouse.internal.example",
+        "synthetic-diagnostics-password",
+    ):
+        assert forbidden not in report.text
+
     failure = next(
         record
         for record in caplog.records
@@ -2496,6 +2513,7 @@ def test_catalog_failure_logs_the_visible_diagnostic_reference(client, monkeypat
 )
 def test_diagnostics_checks_saved_demo_connections_and_catalogs(client) -> None:
     from app.config import get_settings
+    from app.services.live_diagnostics import format_readiness_report
 
     web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
     with SessionLocal() as db:
@@ -2568,6 +2586,17 @@ def test_diagnostics_checks_saved_demo_connections_and_catalogs(client) -> None:
         assert databricks_management["code"] == "management_api_available"
         assert databricks_compute["status"] == "passed"
         assert databricks_compute["code"] == "compute_ready"
+        assert databricks_compute["details"] == {
+            "compute_kind": "warehouse",
+            "initial_compute_state": "RUNNING",
+            "last_compute_state": "RUNNING",
+            "startup_outcome": "already_running",
+        }
+        report = format_readiness_report(run, db=db)
+        assert (
+            "Compute kind: warehouse; initial state: RUNNING; last observed state: RUNNING; startup: already_running"
+            in report
+        )
         assert databricks_catalog["status"] == "passed"
         assert databricks_catalog["code"] == "databricks_sql_catalog_available"
         postgres_cache = db.scalar(
@@ -3146,6 +3175,13 @@ def test_diagnostics_waits_resumes_and_retries_sql_after_compute_start(
         checks = {c["key"]: c for c in json.loads(run.checks_json)}
         assert checks["databricks.compute"]["code"] == "compute_ready_after_start"
         assert checks["databricks.compute"]["details"]["startup_deadline_at"] == deadline
+        assert checks["databricks.compute"]["details"]["initial_compute_state"] == "STOPPED"
+        assert checks["databricks.compute"]["details"]["last_compute_state"] == "RUNNING"
+        assert checks["databricks.compute"]["details"]["compute_kind"] == "warehouse"
+        assert (
+            "initial state: STOPPED; last observed state: RUNNING; startup: start_submitted"
+            in diagnostics.format_readiness_report(run, db=db)
+        )
         assert checks["databricks.catalog"]["status"] == "passed"
     assert starts == [True]
     assert catalogs == ["databricks", "databricks"]
@@ -3194,3 +3230,83 @@ def test_diagnostic_spool_outcomes_are_persisted(
         )
         assert result["code"] == code
         assert result["status"] == ("passed" if outcome == "ok" else "failed")
+
+
+@pytest.mark.parametrize(
+    ("state", "gate", "policy", "expected_code"),
+    [
+        ("STOPPED", True, "manual", "compute_start_not_authorized"),
+        ("FAILED", True, "allow_start", "compute_start_failed"),
+        ("STOPPED", False, "allow_start", "sql_operations_disabled"),
+    ],
+)
+def test_databricks_early_exit_preserves_observed_compute_facts(
+    client,
+    monkeypatch,
+    state,
+    gate,
+    policy,
+    expected_code,
+):
+    from app.config import get_settings
+    from app.connectors.base import ConnectionHealth
+    from app.services import databricks_compute
+    from app.services import live_diagnostics as diagnostics
+
+    settings = get_settings()
+    monkeypatch.setattr(
+        cast(FastAPI, client.app).state.execution,
+        "execution_settings",
+        settings.model_copy(update={"pipeline_databricks_startup_contract_verified": gate}),
+    )
+    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    with SessionLocal() as db:
+        admin = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert admin is not None
+        store_user_credentials(
+            db,
+            settings,
+            user=admin,
+            provider="databricks",
+            credentials={
+                "workspace_url": "https://databricks.demo.invalid",
+                "token": "synthetic-diagnostics-token",
+                "compute_kind": "warehouse",
+                "compute_id": "diagnostics-warehouse",
+                "http_path": "sql/1.0/warehouses/diagnostics-warehouse",
+                "startup_policy": policy,
+            },
+        )
+        run_id = diagnostics.create_diagnostic_run(db, user=admin, settings=settings).id
+    original_test = diagnostics._test_diagnostic_connection
+
+    def test_connection(db, **kwargs):
+        if kwargs["provider"] == "databricks":
+            return ConnectionHealth(
+                "connected", "synthetic", 0, runtime_status=state, compute_kind="warehouse"
+            )
+        return original_test(db, **kwargs)
+
+    def unexpected_start(*args, **kwargs):
+        pytest.fail("Early-exit readiness checks must not submit a start")
+
+    monkeypatch.setattr(diagnostics, "_test_diagnostic_connection", test_connection)
+    monkeypatch.setattr(databricks_compute, "request_compute_start", unexpected_start)
+    assert process_queued_diagnostic_run(client)
+    with SessionLocal() as db:
+        run = db.get(LiveDiagnosticRun, run_id)
+        assert run is not None
+        checks = {check["key"]: check for check in json.loads(run.checks_json)}
+        compute = checks["databricks.compute"]
+        assert compute["code"] == expected_code
+        assert compute["details"] == {
+            "compute_kind": "warehouse",
+            "initial_compute_state": state,
+            "last_compute_state": state,
+            "startup_outcome": "not_requested",
+        }
+        report = diagnostics.format_readiness_report(run, db=db)
+        assert (
+            f"Compute kind: warehouse; initial state: {state}; last observed state: {state}; startup: not_requested"
+            in report
+        )

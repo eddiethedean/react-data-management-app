@@ -1,0 +1,38 @@
+{
+  "appVersion": "011226.1",
+  "reportFormat": "report-v1",
+  "mode": "synthetic loopback demo",
+  "story": "CDO-5047",
+  "captures": [
+    {
+      "filename": "diagnostic-support-report-dark.png",
+      "capturedAt": "2026-12-02T14:09:53+00:00",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 1000
+      },
+      "image": {
+        "width": 934,
+        "height": 566
+      },
+      "sha256": "e9a095c36b2a7a989a244ef02730152ec93f77ea5f4a73a39b9da71432fa1b2e",
+      "state": "completed demo readiness suite, 12 passed; report preview panel"
+    },
+    {
+      "filename": "diagnostic-support-report-light.png",
+      "capturedAt": "2026-12-02T14:09:53+00:00",
+      "theme": "light",
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      },
+      "image": {
+        "width": 928,
+        "height": 566
+      },
+      "sha256": "664da5f91d84e431c330b734bb2e2b2e94eb50ecd95a732ea2b5a885132a898c",
+      "state": "completed demo readiness suite, 12 passed; report preview panel"
+    }
+  ]
+}

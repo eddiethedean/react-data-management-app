@@ -43,7 +43,7 @@ routes and write modes. Results show transfer, verification, and cleanup outcome
 | [CDO-5031](https://idstjira.socom.mil/jira/browse/CDO-5031) | Check saved connections from the deployment and understand readiness results. | [Admin access and live connection checks](live-deployment-diagnostics-admin-access-and-live-connection-checks.md) |
 | [CDO-5037](https://idstjira.socom.mil/jira/browse/CDO-5037) (LD-2) | Return to a diagnostic run after a refresh or restart without duplicating work. | [Durable diagnostic execution](live-deployment-diagnostics-durable-execution.md) |
 | [CDO-5042](https://idstjira.socom.mil/jira/browse/CDO-5042) (LD-3) | Keep diagnostic writes within operator-approved fixtures and scratch locations. | [Approve and isolate scratch resources](live-deployment-diagnostics-scratch-resources.md) |
-| LD-4 | Copy or download a safe report that developers can use to troubleshoot. | Report sharing is planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-copy-a-sanitized-support-report-ld-4). |
+| [CDO-5047](https://idstjira.socom.mil/jira/browse/CDO-5047) (LD-4) | Copy or download a safe report that developers can use to troubleshoot. | [Copy a sanitized support report](live-deployment-diagnostics-support-report.md) |
 | LD-5 | Prove one small end-to-end transfer and verify its destination rows. | The first smoke transfer is planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-run-and-verify-the-csv-to-postgresql-smoke-transfer-ld-5). |
 | LD-6 | Check supported provider directions and write modes. | Expanded coverage is planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-expand-route-and-write-mode-coverage-ld-6). |
 | LD-7 | Catch data mismatches and confirm sensitive-data guardrails behave as expected. | Integrity and guardrail checks are planned in the [implementation plan](../plans/live-deployment-diagnostics.md#data-mover-verify-data-integrity-and-guardrail-behavior-ld-7). |
@@ -53,7 +53,7 @@ routes and write modes. Results show transfer, verification, and cleanup outcome
 
 The current Diagnostics page lets an administrator run readiness checks for the deployed app,
 saved connections, and provider catalogs. It records each result, keeps history the administrator
-can reopen, and offers a copyable or downloadable readiness report. The supervisor resumes runs
+can reopen, and offers a visible, versioned support report for clipboard copy, manual selection or plain-text download. The supervisor resumes runs
 after a page refresh or app restart and tracks an isolated synthetic child transfer through the
 normal pipeline queue. It can request cancellation of an active child and retains an uncertain
 destination hold for review. This lifecycle coverage does not yet run live smoke transfers against

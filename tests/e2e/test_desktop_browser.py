@@ -178,13 +178,66 @@ def test_desktop_connection_diagnostics_and_transfer(demo_server, tmp_path) -> N
                 "Connection checks succeeded", timeout=15000
             )
             expect(page.get_by_role("button", name="Run connection checks")).to_be_enabled()
+            preview = page.get_by_role("textbox", name="Support report preview")
+            expect(preview).to_be_visible()
+            expect(preview).to_have_attribute("readonly", "")
+            canonical_report = preview.input_value()
+            assert canonical_report.endswith("\n")
+            assert "Report format: report-v1" in canonical_report
+            assert "Mode: demo" in canonical_report and "Run status: succeeded" in canonical_report
+            assert "Fixture: not applicable (no linked transfer)" in canonical_report
             copy = page.get_by_role("button", name="Copy report")
             expect(copy).to_be_visible()
             copy.click()
             expect(page.get_by_role("button", name="Report copied")).to_be_visible()
-            report = page.evaluate("navigator.clipboard.readText()")
-            assert "Data Mover deployment readiness report" in report
-            assert "12 passed" in report or "Run status: succeeded" in report
+            assert page.evaluate("navigator.clipboard.readText()") == canonical_report
+            with page.expect_download() as downloaded:
+                page.get_by_role("link", name="Download report").click()
+            assert downloaded.value.suggested_filename == "data-mover-readiness-report.txt"
+            assert downloaded.value.path().read_bytes() == canonical_report.encode("utf-8")
+            report_url = page.url
+            # Simulate denied clipboard access; the browser must select the existing preview.
+            page.reload()
+            expect(preview).to_have_value(canonical_report)
+            page.evaluate(
+                "Object.defineProperty(navigator, 'clipboard', {configurable:true,value:{writeText:() => Promise.reject(new DOMException('Denied', 'NotAllowedError'))}})"
+            )
+            page.get_by_role("button", name="Copy report").click()
+            expect(page.locator("#diagnostic-announcement")).to_contain_text(
+                "Clipboard access is unavailable"
+            )
+            expect(preview).to_be_focused()
+            assert preview.evaluate(
+                "(el) => el.selectionStart === 0 && el.selectionEnd === el.value.length"
+            )
+            assert preview.input_value() == canonical_report
+            # Both desktop themes preserve the exact selectable text and layout.
+            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
+                context.add_cookies(
+                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
+                )
+                page.set_viewport_size({"width": width, "height": height})
+                page.goto(report_url)
+                expect(page.locator("html")).to_have_attribute("data-theme", theme)
+                expect(preview).to_have_value(canonical_report)
+                assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
+                assert page.locator("#diagnostic-report-fallback").count() == 1
+            no_js = browser.new_context(
+                java_script_enabled=False,
+                storage_state=context.storage_state(),
+                viewport={"width": 1280, "height": 900},
+            )
+            try:
+                native = no_js.new_page()
+                native.goto(report_url)
+                native_preview = native.get_by_role("textbox", name="Support report preview")
+                expect(native_preview).to_be_visible()
+                expect(native_preview).to_have_value(canonical_report)
+                with native.expect_download() as native_download:
+                    native.get_by_role("link", name="Download report").click()
+                assert native_download.value.path().read_bytes() == canonical_report.encode("utf-8")
+            finally:
+                no_js.close()
             page.goto(demo_server + "/pipeline?configure=true")
             expect(page.get_by_text("Source route", exact=True)).to_be_visible()
             page.locator("[name=pipeline_name]").fill("Browser regression route")

@@ -89,25 +89,37 @@ Acceptance criteria
 - Isolated successful cleanup removes only the confirmed suite-created resource; identity mismatch, unsupported delete and permission failures preserve the resource and record recovery instructions.
 - Cancellation, restart or uncertain creation/publication/cleanup keeps a durable obligation and prevents affected target reuse; repeating cleanup or reconciliation is safe.
 - Unresolved obligations and linked evidence survive retention. Transfer, verification and cleanup outcomes are distinct, and a hold is released only after the required review and reconciliation.","","3h 45m"
-"2026-11-16","Story","LD-4","Data Mover: Copy a sanitized support report","","CDO-5030","As an administrator, I want a plain text report to share with developers so they can diagnose failures without access to NIPR.
+"2026-11-16","Story","CDO-5047","Data Mover: Copy a sanitized support report","","CDO-5030","As an administrator, I want to preview, copy or download a versioned, sanitized plain-text report so developers can diagnose failures without access to NIPR. Reuse the owned persisted diagnostic suite, child and resource records and existing report actions; do not start providers or launch transfers when exporting.
 
 Rollout: 1 · Connection checks
-Dependencies: CDO-5031, CDO-5037 (LD-2 suite records)","- Reports distinguish failure, blocked prerequisites, unsupported scenarios, cancellation, and reconciliation. Demo results are labeled demo.
-- Copy and manual selection return the same output. Authorized users can follow internal child-run references from the page.
-- Injected sensitive values do not appear in the export and safe references still locate the corresponding in-deployment run.",""
-"2026-11-16","Task","LD-4-T01","Data Mover: Define the versioned support report and result vocabulary","","LD-4","Define exportable fields, fixed outcome messages, and app-generated support references. Record verification, destination impact, and cleanup separately.
+Dependencies: CDO-5031, CDO-5037 (LD-2 suite records), CDO-5042 (LD-3 resource records)
+Implementation: docs/plans/live-deployment-diagnostics.md#data-mover-copy-a-sanitized-support-report-ld-4","- Reports distinguish passed, failed, blocked, missing/disabled, unsupported, skipped, cancelled, interrupted and unresolved reconciliation; demo results are labeled demo. Verification, destination impact and cleanup stay independent.
+- Preview, clipboard copy, manual selection and UTF-8 download return the same canonical text for unchanged persisted evidence. Authorized administrators may follow verified linked child-run references within the deployment.
+- Only explicitly allowed, typed facts and app-generated support references leave the deployment. Synthetic sensitive canaries and unknown or malformed fields never appear in the export; the exported references correlate to the exact in-deployment evidence.
+- Local tests and CI pass; operator validation of actual NIPR report sharing remains separate. Live scratch transfer launch stays deferred to LD-5.",""
+"2026-11-16","Task","LD-4-T01","Data Mover: Define the versioned support report and result vocabulary","","CDO-5047","Define report-v1 and one deterministic allowlisted formatter from owned persisted suite, check, linked child and resource evidence. Include stored build, mode, suite/fixture/scenario versions, UTC timing, stages, known outcome/reason codes, safe correlation references, typed gate/status/count fields where measured, verification, impact and cleanup separately. Keep fixed messages and degrade unknown, incomplete or legacy evidence safely. Reuse existing records and add only required safe facts at record time. Do not query providers, decrypt credentials, or include raw records or configuration.
 
-Done when: Reports distinguish failure, blocked prerequisites, unsupported scenarios, cancellation, and reconciliation. Demo results are labeled demo.","","2h 15m"
-"2026-11-16","Task","LD-4-T02","Data Mover: Render the report preview and copy action","","LD-4","Show a previewable text export with build, suite and fixture versions, scenario, timing, stage, stable codes, and safe counts or status values.
+Acceptance criteria
+- Versioned output has stable ordering and explicit unavailable values; matching evidence yields identical text.
+- All specified terminal/gap/failure/unsupported/cancelled and reconciliation outcomes are distinct; demo and live remain distinct.
+- Child and cleanup outcomes use only verified suite-linked evidence and do not claim verification or writes without evidence.
+- App-issued references correlate to structured run and check evidence; arbitrary provider values and unknown report fields are excluded.","","2h 15m"
+"2026-11-16","Task","LD-4-T02","Data Mover: Render the report preview and copy action","","CDO-5047","Reuse the mounted owner-scoped Diagnostics page and report download endpoint. Render the exact canonical plain text in a visible readonly selectable preview with Copy and Download controls. Copy the displayed text, announce success or permission failure, and preserve manual selection without clipboard access or JavaScript. Provide verified owner-linked child-run navigation within the deployment, no-store plain-text download and terminal/report availability consistency.
 
-Done when: Copy and manual selection return the same output. Authorized users can follow internal child-run references from the page.","","2h 15m"
-"2026-11-16","Task","LD-4-T03","Data Mover: Verify export allowlisting and support correlation","","LD-4","Cover secret-bearing exceptions, URLs, internal identifiers, raw data, headers, SQL, and unrecognized diagnostic fields.
+Acceptance criteria
+- Preview, clipboard, manual selection and UTF-8 download are byte-equivalent for unchanged persisted evidence including line breaks.
+- Clipboard denial, keyboard selection, reopened history and both desktop themes work; mounted links respect Posit Connect.
+- Only the owning administrator can view or download the report and navigate its verified linked child. No locator, internal URL or unrelated child is exported.","","2h 15m"
+"2026-11-16","Task","LD-4-T03","Data Mover: Verify export allowlisting and support correlation","","CDO-5047","Add focused formatter, persisted-data, owner/role, Connect mount and desktop browser regressions. Use synthetic canaries for credentials, URLs, provider identifiers, users, raw rows, SQL, headers, exceptions and unrecognized fields; verify exclusion across preview, clipboard and download. Test malformed/legacy evidence, all outcome dimensions, exact text parity, clipboard success/denial and download, no provider or credential-use side effects, and correlation to structured in-deployment logs. Update user and operator guidance and run locked uv local and CI quality gates.
 
-Done when: Injected sensitive values do not appear in the export and safe references still locate the corresponding in-deployment run.","","2h 30m"
+Acceptance criteria
+- Synthetic sensitive values never appear in any report output; unknown fields are ignored or represented by fixed unavailable evidence.
+- Safe run/check/child references map to the correct owned run and audit/log evidence.
+- All focused and repository tests and CI pass. Record actual Connect administrator sharing acceptance separately; no live data or credentials are used in development.","","2h 30m"
 "2026-11-16","Story","LD-5","Data Mover: Run and verify the CSV to PostgreSQL smoke transfer","","CDO-5030","As an administrator, I want to run a small real transfer and verify the resulting rows so I can distinguish connection health from a working pipeline.
 
 Rollout: 2 · Verified smoke transfer
-Dependencies: CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), LD-4","- The scenario aborts before writing when fixture identity or schema differs from the approved manifest.
+Dependencies: CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), CDO-5047 (LD-4)","- The scenario aborts before writing when fixture identity or schema differs from the approved manifest.
 - An administrator can start the scenario from the mounted UI. The child run records actual stage, impact, and terminal state.
 - Correct values pass. A mismatch fails, missing read permission records incomplete verification, and a cleanup failure does not erase transfer evidence.
 - The evidence distinguishes live operator observations from isolated recovery evidence and links to the relevant support references.",""
@@ -168,7 +180,7 @@ Done when: The result proves whether the boundary was reached and captures the r
 "2026-11-16","Story","LD-8","Data Mover: Verify release behavior and document operations","","CDO-5030","As a maintainer, I want repeatable local coverage and live Connect evidence so I can tell which deployment paths are proven.
 
 Rollout: 1–3 · Release acceptance
-Dependencies: CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), LD-4–LD-7, by release phase","- CI uses synthetic credentials and fixtures and catches unsafe target and report regressions.
+Dependencies: CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), CDO-5047 (LD-4), LD-5–LD-7, by release phase","- CI uses synthetic credentials and fixtures and catches unsafe target and report regressions.
 - Acceptance evidence confirms no duplicate publish and retention of outstanding obligations.
 - An operator can configure the feature, interpret a blocked case, and match a support reference to internal evidence.
 - Each live claim links to an operator-run report. Local emulator results and unavailable provider scenarios remain distinguishable.",""

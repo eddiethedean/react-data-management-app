@@ -71,6 +71,7 @@ class ConnectionHealth:
     server_identity: str = ""
     runtime_status: str = ""
     token_expiry: TokenExpiry = field(default_factory=TokenExpiry)
+    compute_kind: str = ""
 
 
 @dataclass(frozen=True)

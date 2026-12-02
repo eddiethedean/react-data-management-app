@@ -45,6 +45,18 @@ structured event passes validation.
 
 ## Support searches
 
+The [LD-4 support report](stories/live-deployment-diagnostics-support-report.md) is a
+separate `report-v1` projection of persisted diagnostic evidence. It includes the
+app-generated suite reference used as both `run_id` and `reference_id` on
+`diagnostic.check.failed`, the fixed check/stage and error code, and available recognized
+HTTP status and SQLSTATE. Those protocol facts are captured separately at check completion;
+raw messages, upstream correlation IDs, tracebacks, user identifiers, locators, and
+resource/credential bindings remain in deployment-only evidence and are not exported.
+Verified child references correlate to the normal pipeline run events, including
+`pipeline.run.failed`. For child failures, the report includes the stable failure code,
+last safe stage, retry eligibility, and available structured protocol facts persisted at
+failure time. Do not paste the internal structured log itself into a support report.
+
 Search the structured stream by the value shown to the user:
 
 ```text

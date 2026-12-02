@@ -147,6 +147,7 @@ class FakeDatabricksConnector:
             latency_ms=0,
             server_identity="Data Mover Databricks emulator",
             runtime_status="RUNNING",
+            compute_kind=credentials["compute_kind"],
         )
 
     def compute_status(self, credentials: Mapping[str, str]) -> dict[str, str]:
