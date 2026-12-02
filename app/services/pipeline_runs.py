@@ -79,6 +79,7 @@ def enqueue_run(
     idempotency_token: str | None = None,
     diagnostic_child_id: str | None = None,
     diagnostic_worker_token: str | None = None,
+    diagnostic_settings: Settings | None = None,
     request: Request | None = None,
     route_policy: Callable[[str, str], bool] | None = None,
     writer_policy: Callable[[str], bool] | None = None,
@@ -150,7 +151,7 @@ def enqueue_run(
             scratch_approvals,
         )
 
-        settings = get_settings()
+        settings = diagnostic_settings or get_settings()
         preview = require_current_preview(
             db,
             preview_id=diagnostic_child.preview_id,
@@ -294,6 +295,7 @@ def enqueue_run(
         pipeline_definition_id=pipeline.id,
         user_id=user.id,
         definition_snapshot_json=snapshot.model_dump_json(),
+        is_diagnostic=diagnostic_child is not None,
         destination_connection_identity=current_connection_identity,
         status=PipelineRunStatus.QUEUED.value,
         stage=STAGE_FOR_STATUS[PipelineRunStatus.QUEUED.value],
@@ -307,6 +309,7 @@ def enqueue_run(
             "pipeline_definition_id": run.pipeline_definition_id,
             "user_id": run.user_id,
             "definition_snapshot_json": run.definition_snapshot_json,
+            "is_diagnostic": run.is_diagnostic,
             "destination_connection_identity": run.destination_connection_identity,
             "status": run.status,
             "stage": run.stage,
@@ -629,8 +632,12 @@ def owned_run(db: Session, *, user: User, run_id: str) -> PipelineRun:
         )
         is not None
     )
-    if diagnostic_definition or orphaned_diagnostic_child:
-        current_owner = db.get(User, run.user_id)
+    if run.is_diagnostic or diagnostic_definition or orphaned_diagnostic_child:
+        current_owner = db.scalar(
+            select(User).where(User.id == run.user_id).execution_options(populate_existing=True)
+        )
+        if current_owner is not None:
+            db.expire(current_owner, ["roles"])
         if (
             current_owner is None
             or not current_owner.is_active

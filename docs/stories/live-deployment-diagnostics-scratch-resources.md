@@ -40,19 +40,26 @@ read-only check result. An unavailable namespace, occupied target, failed permis
 unready Databricks compute prevents acceptance. Previewing does not write data or start compute.
 
 The preview is tied to the administrator, exact approval, fixture, generated target, request,
-and saved credential revisions. Accepting a preview reserves that target for 15 minutes until
-it is attached to a diagnostic suite. Repeating the same submission returns the same preview;
-reusing its submission key with different inputs is rejected. If the mapping or saved connection
-changes, or the preview expires before dispatch, the administrator must create a new preview.
-A preview from another administrator cannot be opened or accepted.
+and saved credential revisions. A valid preview reserves its target for 15 minutes from
+creation, not from acceptance. Create, accept and launch a fresh preview before that expiry.
+Repeating the same submission returns the same preview; reusing its submission key with different
+inputs is rejected. A preview from another administrator cannot be opened or accepted.
 
-LD-3 establishes this approval and preview process. The first live transfer and destination
-readback are delivered in [LD-5](../plans/live-deployment-diagnostics.md#data-mover-run-and-verify-the-csv-to-postgresql-smoke-transfer-ld-5).
-Until then, accepting a preview does not launch a transfer.
+Once the PostgreSQL smoke suite has been successfully launched, its accepted preview stays
+reserved throughout the queued, running and waiting-for-child phases, even after the original
+15-minute expiry. The active suite can continue with its original approval and saved connection;
+do not recreate it just because the preview expired. Changes to the mapping, saved connection
+or authorization still invalidate affected work. Reopen an existing run to see its outcome and
+resolve any outstanding resource hold before attempting to reuse a target. A new smoke attempt
+requires a fresh approved preview.
+
+LD-3 establishes this approval and preview process. [CDO-5054 (LD-5)](live-deployment-diagnostics-postgresql-smoke-transfer.md)
+adds a separate launch action for current accepted PostgreSQL previews. Accepting a preview
+alone still does not launch a transfer; other provider previews remain non-executable.
 
 ## Resource tracking and recovery
 
-Before a future scenario creates a target or staging resource, it records the intended
+Before the smoke scenario creates a target or staging resource, it records the intended
 resource and the approval binding. The ledger records whether creation was confirmed, whether
 the provider identity was verified, and whether cleanup succeeded, failed, needs manual
 action, or needs reconciliation. A target is not removed when its identity or publication
@@ -60,13 +67,17 @@ outcome is uncertain. Those obligations and linked pipeline evidence remain avai
 ordinary diagnostic history expires.
 
 Only resources created and tracked for the diagnostic scenario are eligible for cleanup.
-PostgreSQL cleanup is automatic when the relation OID captured by the committed transfer still
-matches the recorded target. If cleanup is interrupted, an administrator can retry this
-identity-checked cleanup from the resource review. Other
-providers require manual cleanup because the app does not currently have a safe
-identity-conditional delete operation for them. An uncertain result keeps the target protected
-until review resolves the obligation. The resource review shows the exact target location; an
-administrator can release a hold after verifying that the target is absent or cleanup is done.
+For an automatic PostgreSQL approval, cleanup checks the relation OID captured by the committed
+transfer against the recorded target before deleting it. For an interrupted automatic cleanup,
+the **Retry safe PostgreSQL cleanup** action is available in eligible resource states after the
+smoke suite finishes. Identity uncertainty or other reconciliation-required outcomes instead
+need operator review. Other providers' previews specify manual cleanup for future write scenarios;
+the app does not currently have a safe identity-conditional delete operation for them.
+
+An uncertain result keeps the target protected until review resolves the obligation. **Destination
+review** shows the exact target location inside the deployment. Follow the [LD-5 cleanup and
+reconciliation workflow](live-deployment-diagnostics-postgresql-smoke-transfer.md#resolve-cleanup-and-reconciliation)
+to inspect the child, complete cleanup and record the confirmed disposition.
 
 ## Acceptance
 

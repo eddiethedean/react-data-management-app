@@ -1,5 +1,22 @@
 # Changelog
 
+## [021226.1] — 2026-12-02
+
+### Added
+
+- LD-5 (CDO-5054): explicit approved CSV-to-PostgreSQL smoke transfers using the normal
+  durable pipeline, exact typed fixture readback, create-only scratch targets, independent
+  cleanup/reconciliation and report evidence.
+- Hardened LD-5 scratch reservations and settlement leases, revalidated application-database
+  exclusion at every phase, bounded readback by deployment limits, and preserved diagnostic
+  run authorization across history retention (`0032_diag_run_origin`).
+
+### Changed
+
+- Bumped the application version to `021226.1`.
+- Updated deployment and recovery guidance, documentation link validation, and desktop screenshot capture workflows.
+- Expanded smoke-transfer regression coverage. NIPR live acceptance remains pending.
+
 ## [021226.0] — 2026-12-02
 
 ### Added

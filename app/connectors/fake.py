@@ -13,6 +13,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import cast
+from uuid import uuid4
 
 import polars as pl
 
@@ -199,10 +200,15 @@ class _DemoTable:
     primary_key: tuple[str, ...] = ()
     unique_constraints: tuple[tuple[str, ...], ...] = ()
     identity_column: str = ""
+    remote_id: str = field(default_factory=lambda: f"demo-table:{uuid4()}")
 
     def copy(self) -> _DemoTable:
         return _DemoTable(
-            _clone(self.frame), self.primary_key, self.unique_constraints, self.identity_column
+            _clone(self.frame),
+            self.primary_key,
+            self.unique_constraints,
+            self.identity_column,
+            self.remote_id,
         )
 
 
@@ -216,6 +222,7 @@ class _PendingLoad:
     rows: int = 0
     bytes: int = 0
     last_sequence: int = 0
+    diagnostic_create_only: bool = False
 
 
 class _DemoBackend:
@@ -269,6 +276,20 @@ class _DemoBackend:
             table = self._postgres_for(connection_id).get((locator.schema_name, locator.table))
             return table.copy() if table is not None else None
 
+    def delete_postgres_target(
+        self, connection_id: str, locator: PostgresTableLocator, expected_identity: str
+    ) -> bool:
+        with self._lock:
+            tables = self._postgres_for(connection_id)
+            key = (locator.schema_name, locator.table)
+            table = tables.get(key)
+            if table is None:
+                return True
+            if table.remote_id != expected_identity:
+                return False
+            del tables[key]
+            return True
+
     def commit_postgres(self, pending: _PendingLoad) -> tuple[int, _DemoTable]:
         assert isinstance(pending.locator, PostgresTableLocator)
         incoming = (
@@ -280,6 +301,13 @@ class _DemoBackend:
         with self._lock:
             tables = self._postgres_for(pending.connection_id)
             current = tables.get(key)
+            if pending.diagnostic_create_only and (
+                current is not None or key[0] not in {schema for schema, _ in tables}
+            ):
+                raise ConnectorError(
+                    TransferErrorCode.DESTINATION_CONFLICT,
+                    "The demo scratch target is no longer available.",
+                )
             target = current.copy() if current is not None else None
             policy = pending.write_policy
             recreates_schema = (
@@ -664,6 +692,100 @@ class FakePostgresConnector:
             table.frame, batch_rows=batch_rows, batch_bytes=batch_bytes
         )
 
+    def preflight_diagnostic_target(self, credentials, locator: Locator) -> dict[str, bool]:
+        connection_id = self._validate(credentials)
+        if not isinstance(locator, PostgresTableLocator):
+            raise ConnectorError(TransferErrorCode.DESTINATION_NOT_FOUND, "Invalid scratch target.")
+        namespace = locator.schema_name in self._backend.postgres_namespaces(connection_id)
+        return {
+            "namespace_visible": namespace,
+            "target_exists": self._backend.postgres_table(connection_id, locator) is not None,
+            "can_create": namespace,
+        }
+
+    def prepare_diagnostic_destination(self, credentials, locator, schema, write_policy, *, run_id):
+        if (
+            not isinstance(write_policy, PostgresReplacePolicy)
+            or write_policy.schema_policy != "require_compatible"
+        ):
+            raise ConnectorError(
+                TransferErrorCode.PERMISSION_DENIED, "Invalid diagnostic write policy."
+            )
+        preflight = self.preflight_diagnostic_target(credentials, locator)
+        if not preflight["can_create"] or preflight["target_exists"]:
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT, "The demo scratch target is unavailable."
+            )
+        session = self.prepare_destination(
+            credentials, locator, schema, write_policy, run_id=run_id
+        )
+        self._pending[session.staging_name].diagnostic_create_only = True
+        return session
+
+    def identify_diagnostic_target(self, credentials, locator: Locator) -> str | None:
+        connection_id = self._validate(credentials)
+        if not isinstance(locator, PostgresTableLocator):
+            raise ConnectorError(TransferErrorCode.DESTINATION_NOT_FOUND, "Invalid scratch target.")
+        table = self._backend.postgres_table(connection_id, locator)
+        return table.remote_id if table else None
+
+    def delete_diagnostic_target(
+        self, credentials, locator: Locator, *, expected_identity: str
+    ) -> bool:
+        connection_id = self._validate(credentials)
+        if not isinstance(locator, PostgresTableLocator):
+            return False
+        return self._backend.delete_postgres_target(connection_id, locator, expected_identity)
+
+    def read_smoke_fixture(
+        self,
+        credentials,
+        locator: Locator,
+        *,
+        expected_identity: str,
+        max_rows: int,
+        max_bytes: int,
+    ) -> dict[str, object]:
+        from app.services.diagnostic_smoke_fixture import COLUMNS, EXPECTED, mismatch_reason
+
+        connection_id = self._validate(credentials)
+        if not isinstance(locator, PostgresTableLocator):
+            raise ConnectorError(TransferErrorCode.DESTINATION_NOT_FOUND, "Invalid scratch target.")
+        table = self._backend.postgres_table(connection_id, locator)
+        if table is None or table.remote_id != expected_identity:
+            raise ConnectorError(
+                TransferErrorCode.DESTINATION_CONFLICT, "The published scratch identity changed."
+            )
+        schema = tuple(table.frame.columns) == COLUMNS and table.primary_key == ("id",)
+        if not schema:
+            return {
+                "diagnostic_readback_state": "mismatch",
+                "diagnostic_schema_match": False,
+                "diagnostic_readback_reason": "readback_schema_mismatch",
+            }
+        if table.frame.height > len(EXPECTED):
+            return {
+                "diagnostic_readback_state": "mismatch",
+                "diagnostic_schema_match": True,
+                "diagnostic_row_overflow": True,
+                "diagnostic_readback_reason": "readback_extra_rows",
+            }
+        if table.frame.height > max_rows or table.frame.estimated_size() > max_bytes:
+            return {
+                "diagnostic_readback_state": "incomplete",
+                "diagnostic_schema_match": True,
+                "destination_rows_after": table.frame.height,
+                "diagnostic_readback_reason": "readback_byte_limit_exceeded",
+            }
+        reason = mismatch_reason(table.frame.rows())
+        return {
+            "diagnostic_readback_state": "verified" if reason is None else "mismatch",
+            "diagnostic_schema_match": True,
+            "diagnostic_values_match": reason is None,
+            "destination_rows_after": table.frame.height,
+            **({"diagnostic_readback_reason": reason} if reason else {}),
+        }
+
     def prepare_destination(
         self,
         credentials,
@@ -730,8 +852,13 @@ class FakePostgresConnector:
             raise ConnectorError(
                 TransferErrorCode.INTERNAL_ERROR, "Destination session is not open."
             )
-        loaded, _ = self._backend.commit_postgres(pending)
-        return DestinationManifest(locator=load_session.locator, rows=loaded, bytes=0)
+        loaded, table = self._backend.commit_postgres(pending)
+        return DestinationManifest(
+            locator=load_session.locator,
+            rows=loaded,
+            bytes=0,
+            remote_id=table.remote_id if pending.diagnostic_create_only else "",
+        )
 
     def abort(self, load_session: LoadSession) -> AbortResult:
         self._pending.pop(load_session.staging_name, None)

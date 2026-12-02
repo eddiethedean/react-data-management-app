@@ -610,6 +610,9 @@ class PipelineRun(Base):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
     definition_snapshot_json: Mapped[str] = mapped_column(Text)
+    is_diagnostic: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
     destination_connection_identity: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(
         String(40), default=PipelineRunStatus.QUEUED.value, index=True

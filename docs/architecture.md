@@ -146,7 +146,8 @@ or expired runs after restart and runs retention cleanup. PostgreSQL supervisors
 retry/lease/compute deadlines. Empty queues have no repeating query timer. Each process owns
 one autocommit notification connection; notification failure falls back to 60-second recovery
 polling and reconnect attempts. SQLite uses that polling fallback. Retention maintenance retains
-its independent hourly timer. Migration `0027_queue_notifications` supplies the PostgreSQL triggers.
+its independent hourly timer. Migration `0027_queue_notifications` supplies pipeline triggers;
+`0029_durable_diagnostic_suites` adds committed diagnostic suite queue notifications.
 Normal Run submissions trigger immediate response background tasks. CSV sources do not require a source
 credential. The browser polls HTMX fragments that render only those persisted facts.
 
@@ -164,6 +165,33 @@ app/ui routes ──► pipeline + catalog services ──► application DB
                               ▼
                  Polars batches / Parquet spool ──► destination write + verification
 ```
+
+## Administrator diagnostic suites
+
+The owner-scoped Diagnostics page delegates to `app/services/live_diagnostics.py` and uses the
+same database-backed supervisor as the pipeline runtime. Each deployment admits at most one active
+suite. Readiness checks use only the initiating administrator's current saved connections; where
+consented and permitted, Databricks startup and SQL/catalog observation complete before the check
+finishes. Persisted checks, lease, deadline and cancellation state support recovery without relying
+on a browser visit.
+
+Approved scratch previews bind an endpoint, credential revision, namespace, fixed fixture, limits
+and cleanup policy before a separate launch. LD-5 materializes one owner-scoped synthetic CSV and
+hidden pipeline definition, dispatches the normal create-only PostgreSQL child, and retains the
+target reservation even if the preview expires during the active suite. Settlement renews and
+fences its lease while independently checking typed readback and identity-conditional cleanup.
+It never replays a published write. Uncertain outcomes retain the target and evidence for review.
+
+`app/services/diagnostic_reports.py` renders a versioned, allowlisted snapshot of persisted facts
+without provider access; the owner sees internal resource evidence separately. Ordinary pipeline
+history retention must not expose diagnostic children after their suite expires: migration
+`0032_diag_run_origin` preserves their administrator-only origin.
+
+See the [diagnostics implementation plan](plans/live-deployment-diagnostics.md),
+[diagnostic runtime runbook](runbooks/pipeline-worker.md#diagnostic-suite-recovery-and-retention),
+and [LD-5 administrator workflow](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md).
+The fixed CSV-to-PostgreSQL smoke route is the only executable diagnostic transfer through LD-5;
+other diagnostic routes are planned, and NIPR acceptance remains pending.
 
 ## CSV pipeline sources
 

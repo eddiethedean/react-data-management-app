@@ -70,30 +70,26 @@ cryptography stay behind their owning service boundaries.
 Use Python 3.11 for the local baseline. CI also exercises Python 3.12 and 3.13:
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-make install
-cp .env.example .env
-make migrate
-ADMIN_EMAIL=admin@example.gov \
-  ADMIN_BOOTSTRAP_PASSWORD='Your-Long-Password-15+' \
-  make create-admin
-make serve
-```
-
-If you use `uv`, synchronize the locked development environment (including test and lint tools)
-with:
-
-```bash
 uv sync --locked --extra dev --python 3.11
+uv run --locked --extra dev playwright install chromium
+test -f .env || cp .env.example .env
+uv run --locked --extra dev make migrate
+ADMIN_EMAIL=admin@example.gov \
+  uv run --locked --extra dev make create-admin
+uv run --locked --extra dev make serve
 ```
+
+CI installs the locked environment for each supported Python version. On Linux, install the
+Chromium system dependencies with `uv run --locked --extra dev playwright install --with-deps chromium`.
+Use the interactive admin password prompt or a private environment value, not a committed
+password.
 
 Open `http://127.0.0.1:8000`. For a disposable local workflow with fake, already-validated
 connections, use `make demo`; it serves on port 8765 and refuses to seed production environments.
 Never put real credentials in `.env.example`, fixtures, demo seeds, or screenshots.
-Keep the virtual environment activated in this shell while running the commands below. Make targets
-prefer `.venv/bin/python` when that repository virtual environment exists, and otherwise use the
-`python` available on `PATH`; set `PYTHON=/path/to/python` to override that selection explicitly.
+Use `uv run --locked --extra dev` for repository checks. Make targets prefer the repository
+`.venv/bin/python` when it exists; otherwise they use the `python` available on `PATH`.
+Use `PYTHON=/path/to/python` only for a deliberately selected compatible environment.
 
 ### Emulator fidelity rules
 
@@ -359,21 +355,29 @@ fields, raw CSV values, DSNs, or full provider responses into an issue.
 
 ## Testing and CI
 
-The local gate is the same gate used by CI:
+The local gate is the same locked gate used by CI:
 
 ```bash
-make check
+uv sync --locked --extra dev
+uv run --locked --extra dev playwright install chromium
+uv run --locked --extra dev make check
 ```
 
-It runs Ruff linting, format verification, basedpyright, Hedron route checks, application tests with
-an 80% coverage floor, and demo-app tests. CI then runs `make hedron-build` to create the production
-manifest.
+It runs Ruff lint and format checks, basedpyright, documentation path/section-anchor checks,
+Hedron route checks, the Posit compatibility matrix, Databricks test-tool setup, application
+pytest with xdist and 80% aggregate coverage, the critical-module and branch floors from
+[`scripts/check_test_coverage.py`](../scripts/check_test_coverage.py), dependency-isolated demo-app
+tests, and two desktop Chromium workflows. CI exercises Python 3.11, 3.12 and 3.13; it builds
+the Hedron production manifest on Python 3.11. See the [workflow](../.github/workflows/ci.yml).
+
+An additional opt-in local analyzer is `uv run --locked --extra dev make skylos`
+(pinned Skylos analysis with upload disabled). It is separate from the default quality gate.
 
 For a focused UI iteration before the complete gate, run:
 
 ```bash
-pytest tests/test_ui_shell.py tests/test_ui_interactions.py tests/test_pipelines.py
-make hedron-check
+uv run --locked --extra dev pytest tests/test_ui_shell.py tests/test_ui_interactions.py tests/test_pipelines.py
+uv run --locked --extra dev make hedron-check
 git diff --check
 ```
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import time
@@ -30,6 +31,23 @@ def demo_server(tmp_path):
     env["ADMIN_BOOTSTRAP_PASSWORD"] = SYSTEM_PASSWORD
     env["PIPELINE_BACKGROUND_POLL_SECONDS"] = "0.5"
     env["PIPELINE_SPOOL_ROOT"] = str(tmp_path / "spool")
+    from app.services.demo import DEMO_CONNECTION_CREDENTIALS
+    from app.services.diagnostic_scratch import endpoint_fingerprint
+
+    env["DIAGNOSTIC_SCRATCH_APPROVALS"] = json.dumps(
+        [
+            {
+                "approval_id": "demo-postgres-scratch",
+                "provider": "postgres",
+                "endpoint_fingerprint": endpoint_fingerprint(
+                    "postgres", DEMO_CONNECTION_CREDENTIALS["postgres"]
+                ),
+                "namespace": {"schema": "staging"},
+                "write_modes": ["create"],
+                "cleanup": "automatic",
+            }
+        ]
+    )
     (tmp_path / "spool").mkdir()
     _run_cli(env, "migrate")
     _run_cli(
@@ -108,6 +126,10 @@ def test_desktop_connection_diagnostics_and_transfer(demo_server, tmp_path) -> N
             page.get_by_role("button", name="Continue to workspace").click()
             page.wait_for_url(lambda url: not url.endswith("/login"))
             page.goto(demo_server + "/security")
+            # Capture current administrator documentation views only from the isolated demo.
+            assert (
+                "Transfers are simulated" in page.locator("footer.hedron-app-footer").inner_text()
+            )
             for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
                 context.add_cookies(
                     [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
@@ -124,6 +146,35 @@ def test_desktop_connection_diagnostics_and_transfer(demo_server, tmp_path) -> N
                         profile = card.locator("[name=ca_profile]").bounding_box()
                         date = card.locator("[name=token_expires_at]").bounding_box()
                         assert profile and date and abs(profile["y"] - date["y"]) <= 3
+                expect(
+                    page.get_by_text(
+                        "Saved values stay hidden; enter only the fields you want to change."
+                    ).first
+                ).to_be_visible()
+                suffix = "" if theme == "dark" else "-light"
+                page.screenshot(
+                    path=str(tmp_path / f"connection-credentials{suffix}.jpg"),
+                    full_page=True,
+                    type="jpeg",
+                    quality=92,
+                    animations="disabled",
+                )
+                page.goto(demo_server + "/admin/diagnostics")
+                expect(
+                    page.get_by_text(
+                        "If your Databricks connection allows automatic startup", exact=False
+                    )
+                ).to_be_visible()
+                expect(page.get_by_text("Preview an approved diagnostic target")).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
+                page.screenshot(
+                    path=str(tmp_path / f"live-diagnostics{suffix}.jpg"),
+                    full_page=True,
+                    type="jpeg",
+                    quality=92,
+                    animations="disabled",
+                )
+                page.goto(demo_server + "/security")
             card = page.locator("#secret-slot-postgres")
             card.locator("[name=sslmode]").select_option("verify-full")
             card.locator("[name=connect_timeout]").fill("30")
@@ -270,6 +321,27 @@ def test_desktop_connection_diagnostics_and_transfer(demo_server, tmp_path) -> N
             expect(page.locator("#pipeline-run-monitor")).to_contain_text(
                 "Transfer succeeded.", timeout=45000
             )
+            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
+                context.add_cookies(
+                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
+                )
+                page.set_viewport_size({"width": width, "height": height})
+                page.goto(
+                    demo_server + "/admin/audit?event_type=pipeline.run.completed&outcome=success"
+                )
+                expect(page.locator("#audit-results-region")).to_contain_text(
+                    "pipeline.run.completed"
+                )
+                expect(page.get_by_text("Errors only", exact=True)).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
+                suffix = "" if theme == "dark" else "-light"
+                page.screenshot(
+                    path=str(tmp_path / f"audit-activity{suffix}.jpg"),
+                    full_page=True,
+                    type="jpeg",
+                    quality=92,
+                    animations="disabled",
+                )
             assert not errors, errors
             assert not failed_responses, failed_responses
         except Exception:
@@ -278,5 +350,66 @@ def test_desktop_connection_diagnostics_and_transfer(demo_server, tmp_path) -> N
                 field.fill("")
             page.screenshot(path=str(tmp_path / "desktop-failure.png"), full_page=True)
             raise
+        finally:
+            browser.close()
+
+
+def test_desktop_smoke_transfer(demo_server, tmp_path):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        context = browser.new_context(viewport={"width": 1440, "height": 1000})
+        context.grant_permissions(["clipboard-read", "clipboard-write"], origin=demo_server)
+        page = context.new_page()
+        try:
+            page.goto(demo_server + "/login")
+            page.locator("[name=email]").fill("admin@example.gov")
+            page.locator("[name=password]").fill(SYSTEM_PASSWORD)
+            page.get_by_role("button", name="Continue to workspace").click()
+            page.wait_for_url(lambda url: not url.endswith("/login"))
+            page.goto(demo_server + "/admin/diagnostics")
+            page.get_by_role("button", name="Create preview").click()
+            expect(page.get_by_role("button", name="Accept this preview")).to_be_visible()
+            page.get_by_role("button", name="Accept this preview").click()
+            launch = page.get_by_role("button", name="Run CSV to PostgreSQL smoke transfer")
+            expect(launch).to_be_visible()
+            page.get_by_text("Preview an approved diagnostic target", exact=True).locator(
+                ".."
+            ).screenshot(path=str(tmp_path / "smoke-preview.png"), animations="disabled")
+            launch.click()
+            expect(page.locator("#diagnostic-announcement")).to_contain_text(
+                "Smoke transfer succeeded", timeout=30000
+            )
+            preview = page.get_by_role("textbox", name="Support report preview")
+            expect(preview).to_be_visible()
+            expect(page.get_by_text("Scratch cleanup: removed.", exact=True)).to_be_visible()
+            expect(
+                page.get_by_text(
+                    "Readback: verified · expected rows: 6 · observed rows: 6", exact=True
+                )
+            ).to_be_visible()
+            canonical = preview.input_value()
+            assert "Diagnostic readback: verified" in canonical
+            assert "expected rows: 6; observed destination rows: 6" in canonical
+            assert "resource state: removed" in canonical
+            with page.expect_download() as download:
+                page.get_by_role("link", name="Download report").click()
+            assert download.value.path().read_text() == canonical
+            page.get_by_role("button", name="Copy report").click()
+            assert page.evaluate("navigator.clipboard.readText()") == canonical
+            run_url = page.url
+            page.reload()
+            expect(preview).to_have_value(canonical)
+            assert page.url == run_url
+            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
+                context.add_cookies(
+                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
+                )
+                page.set_viewport_size({"width": width, "height": height})
+                page.reload()
+                expect(preview).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+                page.locator("#diagnostic-run").screenshot(
+                    path=str(tmp_path / f"smoke-result-{theme}.png"), animations="disabled"
+                )
         finally:
             browser.close()

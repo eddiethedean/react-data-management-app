@@ -361,3 +361,49 @@ def test_adopt_existing_schema_refuses_partial_legacy_shapes(
         assert current_revision(engine) is None
     finally:
         engine.dispose()
+
+
+def test_diagnostic_pipeline_origin_backfills_existing_links(access_app):
+    from sqlalchemy import select
+
+    from app.config import get_settings
+    from app.database import SessionLocal
+    from app.models import LiveDiagnosticRun, PipelineDefinition, PipelineRun, User
+    from tests.helpers import ADMIN_EMAIL
+
+    with SessionLocal() as db:
+        owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert owner is not None
+        suite = LiveDiagnosticRun(user_id=owner.id, status="succeeded")
+        db.add(suite)
+        db.flush()
+        definition = PipelineDefinition(
+            user_id=owner.id,
+            name="Historical diagnostic",
+            source_provider="csv",
+            source_dataset="",
+            destination_provider="postgres",
+            write_mode="replace",
+            diagnostic_suite_id=suite.id,
+            diagnostic_check_key="diagnostic.transfer.synthetic",
+        )
+        db.add(definition)
+        db.flush()
+        old_child = PipelineRun(
+            user_id=owner.id,
+            pipeline_definition_id=definition.id,
+            definition_snapshot_json="{}",
+            status="succeeded",
+        )
+        ordinary = PipelineRun(user_id=owner.id, definition_snapshot_json="{}", status="succeeded")
+        db.add_all([old_child, ordinary])
+        db.commit()
+        child_id, ordinary_id = old_child.id, ordinary.id
+    config = alembic_config(get_settings().database_url)
+    command.downgrade(config, "0031_diag_scratch")
+    command.upgrade(config, "head")
+    with SessionLocal() as db:
+        child = db.get(PipelineRun, child_id)
+        ordinary = db.get(PipelineRun, ordinary_id)
+        assert child is not None and child.is_diagnostic
+        assert ordinary is not None and not ordinary.is_diagnostic

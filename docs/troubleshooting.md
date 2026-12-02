@@ -208,3 +208,40 @@ blocked or unsupported, use its fixed reason code rather than copying a provider
 Give an authorized operator the app-generated suite or child-run reference for log
 correlation; keep the detailed provider information inside the deployment.
 See [CDO-5047 / LD-4](stories/live-deployment-diagnostics-support-report.md).
+
+## Diagnostic smoke readback or cleanup incomplete
+
+A successful child run is not necessarily a verified diagnostic. Reopen the finished run
+in **Admin → Diagnostics**. Check the suite outcome, **Readback** summary, fixed reason in
+the **Support report**, linked child and scratch cleanup independently.
+
+| Readback reason | Meaning and next check |
+| --- | --- |
+| `readback_schema_mismatch` | The actual columns, types or key constraint did not match the fixed fixture. Ask the operator to review the child and recorded scratch schema evidence. |
+| `readback_extra_rows` | More than six rows were detected. An overflow marker means the exact total was not measured. Investigate unexpected rows or publication behavior without exporting row contents. |
+| `readback_missing_rows` | Fewer than six rows were observed. Compare measured source, loaded and observed counts in the linked child. |
+| `readback_key_mismatch` | The observed key set differed even if counts matched. Inspect the transfer and key handling using only the approved scratch target. |
+| `readback_value_mismatch` | The typed values did not match the fixture. Inspect parsing, conversion and write evidence; matching counts alone do not establish correctness. |
+| `readback_byte_limit_exceeded` | The bounded readback exceeds the smaller of the approval and deployment byte caps. Review the [smoke configuration limits](configuration.md#configure-the-postgresql-smoke-transfer) with the operator; verification is incomplete. |
+| `readback_evidence_inconsistent` | Saved verification facts were incomplete or contradictory. Treat the result as unverified and give support the suite and child references. |
+
+If readback could not be completed because of permission, cancellation, timeout or another
+provider failure, review the fixed reason and any recorded SQLSTATE or HTTP status in the
+report. Missing counts are unavailable, not zero. A successful transfer with incomplete
+readback is not a passing smoke diagnostic.
+
+If the launch is blocked, check approval, provider writer, private spool, row/byte limits,
+saved connection and current administrator access. Accept and launch before the preview's
+15-minute expiry. If another diagnostic is running, wait; expiry after successful smoke
+launch does not require recreating its preview.
+
+For unresolved cleanup, wait for the suite to finish, then use **Destination review**.
+Retry safe automatic cleanup only if the action is offered. Otherwise verify the exact
+resource and complete any required linked pipeline reconciliation before recording cleanup.
+Do not release an uncertain hold, rerun the diagnostic child or reuse its target. If credentials
+or approval changed, settle any outstanding obligation with the authorized operator; use a
+fresh preview for a new attempt.
+
+See the [CDO-5054 cleanup and reconciliation procedure](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md#resolve-cleanup-and-reconciliation)
+and [synthetic report example](stories/live-deployment-diagnostics-support-report.md#csv-to-postgresql-smoke-report-example).
+Share only the reviewed sanitized report through the approved support channel.

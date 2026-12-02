@@ -69,6 +69,17 @@ Live release, the provider contract, and release evidence remain open. Read the
 [Databricks acceptance ledger](plans/databricks-acceptance.md). Advana and MongoDB are not current
 product connections; archived transfer notes describe legacy integrations.
 
+**How can an administrator test the actual Posit Connect deployment?**
+
+Open **Admin → Diagnostics** and choose **Run connection checks**. Results use the administrator's
+own saved connections and the deployment's network environment; Databricks may start compute when
+authorized and wait for readiness. Reopen the finished run to copy or download the sanitized
+support report. With an operator-approved PostgreSQL scratch mapping, LD-5 also allows the fixed
+six-row CSV-to-new-table smoke transfer with independent readback and cleanup. A demo result or
+passing connection check does not prove live transfer acceptance. See the
+[diagnostics epic](stories/live-deployment-diagnostics-epic.md) and
+[smoke transfer guide](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md).
+
 **Is there a public REST or OpenAPI API?**  
 No. The product surface is an HTMX UI over FastAPI cookie sessions. Do not expect bearer-token
 resource APIs from this repository.

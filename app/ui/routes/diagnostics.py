@@ -23,6 +23,7 @@ from app.services.diagnostic_reports import (
     REPORT_MESSAGES,
     child_display_facts,
     report_schema_revision,
+    smoke_readback_summary,
     verified_child_runs,
 )
 from app.services.diagnostic_scratch import (
@@ -109,7 +110,7 @@ def _scratch_setup(request: Request, settings, preview, *, csrf_token: str):
         Text(
             "This preview uses the built-in synthetic CSV fixture and allocates a unique target "
             "inside an operator-approved namespace. Previewing does not write data or start compute. "
-            "The transfer launch is delivered in the next story."
+            "Only the approved PostgreSQL smoke scenario can currently be launched."
         ),
         Form(
             csrf_hidden(csrf_token),
@@ -189,6 +190,7 @@ def _scratch_setup(request: Request, settings, preview, *, csrf_token: str):
             "staging",
             "target",
             "write_permission",
+            *(("fixture",) if "fixture" in preflight else ()),
         ):
             value = preflight.get(name, {})
             if isinstance(value, dict):
@@ -209,6 +211,11 @@ def _scratch_setup(request: Request, settings, preview, *, csrf_token: str):
                 Text(f"Preview status: {preview.status}"),
                 Text(f"Scenario: {preview.scenario_id}"),
                 Text(f"Source: {source_label}"),
+                *(
+                    [Text("Expected fixture: 6 synthetic rows and exact typed values.")]
+                    if preview.provider == "postgres" and "fixture_manifest" in bindings
+                    else []
+                ),
                 Text(f"Approved target: {target_label}"),
                 Text("Write mode: create a new scratch target."),
                 Text(f"Transfer limit: {rows} rows and {byte_limit} bytes."),
@@ -256,7 +263,44 @@ def _scratch_setup(request: Request, settings, preview, *, csrf_token: str):
                 )
             )
         elif preview.status == "accepted":
-            children.append(Text("Preview accepted. A diagnostic transfer is not started by LD-3."))
+            from app.services.diagnostic_smoke_fixture import manifest_matches
+
+            children.append(
+                Text("Preview accepted. Accepting a preview does not start a transfer.")
+            )
+            if preview.accepted_suite_id:
+                children.append(
+                    html.a(
+                        "Review the diagnostic smoke run",
+                        href=page_href(
+                            request, f"/admin/diagnostics?run_id={preview.accepted_suite_id}"
+                        ),
+                    )
+                )
+            elif preview.provider == "postgres" and manifest_matches(bindings):
+                children.extend(
+                    [
+                        Text("Only a new scratch table will be created and verified."),
+                        Form(
+                            csrf_hidden(csrf_token),
+                            Button(
+                                "Run CSV to PostgreSQL smoke transfer",
+                                type="submit",
+                                variant="primary",
+                            ),
+                            action=form_action(
+                                request, f"/admin/diagnostics/scratch/previews/{preview.id}/run"
+                            ),
+                            method="post",
+                        ),
+                    ]
+                )
+            else:
+                children.append(
+                    Text(
+                        "This preview is not executable. Create a current PostgreSQL smoke preview."
+                    )
+                )
     return surface_card(Stack(*children, gap="md"))
 
 
@@ -492,7 +536,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             raise HTTPException(status_code=404, detail="Diagnostic preview not found") from exc
         except (PermissionError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        # LD-3 persists operator approval. LD-5 attaches the first executable transfer.
+        # Accepting an operator-approved preview is deliberately non-mutating at the provider.
         if preview.status == "previewed":
             preview.status = "accepted"
             db.commit()
@@ -500,6 +544,42 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             redirect_path(request, f"/admin/diagnostics?preview_id={preview.id}"),
             status_code=status.HTTP_303_SEE_OTHER,
         )
+
+    @app.action(
+        "/admin/diagnostics/scratch/previews/{preview_id}/run",
+        fragment_regions=(MAIN_PANEL, DIAGNOSTIC_RUN, TOAST_HOST, REQUEST_FEEDBACK),
+        include_in_schema=False,
+    )
+    async def diagnostics_smoke_submit(
+        request: Request,
+        preview_id: str,
+        auth: AdminAuth,
+        db: DbSession,
+        settings: SettingsDep,
+        _csrf: RequireCsrf,
+    ) -> Response:
+        runtime = getattr(request.state, "execution", None)
+        if runtime is None or not runtime.is_accepting():
+            raise HTTPException(status_code=503, detail="The application runtime is unavailable")
+        try:
+            run = create_diagnostic_run(
+                db, user=auth.user, settings=settings, smoke_preview_id=preview_id
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="Diagnostic preview not found") from exc
+        except (ValueError, PermissionError, DiagnosticRunBusy) as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="The smoke preview is unavailable or a diagnostic is already running.",
+            ) from exc
+        destination = redirect_path(
+            request, f"/admin/diagnostics?run_id={run.id}&preview_id={preview_id}"
+        )
+        if is_htmx_request(request):
+            from app.ui.interactions import htmx_redirect, interaction_response
+
+            return await interaction_response(request, htmx_redirect(destination))
+        return RedirectResponse(destination, status_code=status.HTTP_303_SEE_OTHER)
 
     @app.action(
         "/admin/diagnostics/run",
@@ -524,6 +604,8 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                 settings=settings,
                 submission_key=submission_key or str(uuid.uuid4()),
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid diagnostic submission.") from exc
         except DiagnosticRunBusy:
             message = (
                 "A diagnostic suite is already running in this deployment. "
@@ -803,7 +885,11 @@ def _run_control(
     active = run is not None
     busy_elsewhere = deployment_busy and not active
     button = Button(
-        "Running connection checks…"
+        (
+            "Running smoke transfer…"
+            if run and run.suite_version == "csv-postgres-smoke-v1"
+            else "Running connection checks…"
+        )
         if active
         else "Diagnostics running in this deployment…"
         if busy_elsewhere
@@ -934,6 +1020,33 @@ def _run_overview(request: Request, run: LiveDiagnosticRun | None, *, db, csrf_t
         Text(f"Application build: {run.app_version or 'unknown'}"),
         Text(announcement),
     ]
+    if run.suite_version == "csv-postgres-smoke-v1":
+        for child in verified_child_runs(db, run):
+            if child.check_key == "diagnostic.transfer.csv_postgres_smoke":
+                children.append(
+                    Text(
+                        smoke_readback_summary(
+                            child, active=run.status in {"queued", "running", "waiting_child"}
+                        )
+                    )
+                )
+        for resource in list_diagnostic_resources(db, run_id=run.id, user_id=run.user_id):
+            if resource.check_key == "diagnostic.transfer.csv_postgres_smoke":
+                cleanup = (
+                    resource.cleanup_status
+                    if resource.cleanup_status
+                    in {
+                        "not_started",
+                        "pending",
+                        "in_progress",
+                        "removed",
+                        "failed",
+                        "manual_action",
+                        "needs_reconciliation",
+                    }
+                    else "unavailable"
+                )
+                children.append(Text(f"Scratch cleanup: {cleanup.replace('_', ' ')}."))
     if run.status in {"queued", "running", "waiting_child"}:
         cancelling = run.cancel_requested_at is not None
         children.append(
@@ -1012,7 +1125,7 @@ def _run_overview(request: Request, run: LiveDiagnosticRun | None, *, db, csrf_t
             ]
         )
     else:
-        children.append(Text("The support report is available when connection checks finish."))
+        children.append(Text("The support report is available when the diagnostic finishes."))
     attrs = {
         "id": DIAGNOSTIC_RUN.id,
         "data-status": result_status,
@@ -1078,10 +1191,19 @@ def _run_announcement(run: LiveDiagnosticRun | None) -> str:
             if run.status == "waiting_child"
             else "running"
         )
-        return f"Connection checks are {phase}. {progress} {summary}."
+        subject = (
+            "Smoke transfer"
+            if run.suite_version == "csv-postgres-smoke-v1"
+            else "Connection checks"
+        )
+        verb = "is" if subject == "Smoke transfer" else "are"
+        return f"{subject} {verb} {phase}. {progress} {summary}."
     result_status = diagnostic_run_status(run)
     summary = ", ".join(f"{count} {name}" for name, count in counts.items() if count)
-    return f"Connection checks {result_status.replace('_', ' ')}. {summary}."
+    subject = (
+        "Smoke transfer" if run.suite_version == "csv-postgres-smoke-v1" else "Connection checks"
+    )
+    return f"{subject} {result_status.replace('_', ' ')}. {summary}."
 
 
 def _run_checks(run: LiveDiagnosticRun | None, *, db: DbSession, include_region: bool = True):
@@ -1265,7 +1387,11 @@ def _diagnostic_resources(
             ),
             Text(f"Cleanup status: {resource.cleanup_status.replace('_', ' ')}"),
         ]
-        if resource.state in {
+        operator_action_allowed = not (
+            resource.check_key == "diagnostic.transfer.csv_postgres_smoke"
+            and run.status in {"queued", "running", "waiting_child"}
+        )
+        if operator_action_allowed and resource.state in {
             "planned",
             "creating",
             "created",
@@ -1301,7 +1427,8 @@ def _diagnostic_resources(
                 )
             )
         if (
-            resource.provider == "postgres"
+            operator_action_allowed
+            and resource.provider == "postgres"
             and cleanup_is_automatic
             and resource.state in {"created", "cleanup_due", "cleaning", "cleanup_failed"}
         ):

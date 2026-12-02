@@ -458,23 +458,399 @@ synthetic fixtures and documents the operator workflow. Keep the full suite and 
 coverage thresholds passing. No additional live transfer launch or operator configuration
 is needed to complete LD-4 development.
 
+### Data Mover: Run and verify the CSV to PostgreSQL smoke transfer (LD-5)
+
+[CDO-5054](https://idstjira.socom.mil/jira/browse/CDO-5054) · Depends on CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), and CDO-5047 (LD-4).
+**10h 30m** of the existing 100-hour epic. The smoke workflow is implemented; live
+operator acceptance on NIPR Posit Connect remains pending.
+See the [administrator story guide](../stories/live-deployment-diagnostics-postgresql-smoke-transfer.md).
+
+**User outcome:** An administrator selects an operator-approved PostgreSQL scratch
+connection, reviews and accepts an exact synthetic CSV-to-table preview, and runs one
+small transfer from the deployed app. They can see it queue, execute, verify the actual
+destination values, and settle its scratch target. They can reopen the outcome and copy
+a safe report that distinguishes connection readiness, pipeline execution, readback,
+destination impact, cleanup, and outstanding reconciliation.
+
+#### Implementation baseline and story boundary
+
+- [LD-2](../stories/live-deployment-diagnostics-durable-execution.md) supplies durable
+  admission, child dispatch, idempotent enqueue, cancellation, restart recovery and
+  retention. Reuse `create_diagnostic_run`, `dispatch_diagnostic_child`,
+  `reconcile_diagnostic_children` and the existing pipeline worker/supervisor; do not
+  add an independent transfer engine or execute a transfer inside an HTTP request.
+- [LD-3](../stories/live-deployment-diagnostics-scratch-resources.md) supplies
+  `DIAGNOSTIC_SCRATCH_APPROVALS`, credential-revision binding, read-only preview,
+  unique target allocation, and the resource ledger. The [accept-preview route](../../app/ui/routes/diagnostics.py) accepts a preview;
+  the separate smoke launch action creates the durable suite. Preview acceptance alone
+  remains non-mutating.
+- [LD-4](../stories/live-deployment-diagnostics-support-report.md) supplies a versioned report,
+  verified child links, live progress display and cleanup totals. Extend its registered
+  scenario and evidence vocabulary; do not export the synthetic row contents, target
+  locator, credentials, PostgreSQL object identity or raw provider error.
+- The preview currently binds a symbolic `ld3-synthetic-v1` / version `1` fixture
+  locator. The actual [CSV connector](../../app/connectors/csv_source.py) and
+  [worker](../../app/worker.py) require an ordinary owner-scoped
+  `CsvUploadLocator` with an upload ID and checksum. Bridge these representations
+  through validated fixture provenance, not by weakening the preview comparison.
+- The normal PostgreSQL replace writer supports existing-table replacement. LD-5 permits
+  only a newly created, uniquely allocated table in an approved, already-existing schema.
+  A preview showing that a name is free is not a guarantee that it stays free; the
+  executable writer boundary must enforce create-only behavior.
+- The normal transfer engine supplies measured transfer counters and its own verification.
+  Those do not establish exact fixture readback. The diagnostic worker must persist its
+  separate readback evidence before scratch cleanup, and the suite must not finish early
+  while that outcome is pending.
+- LD-5 enables only the fixed CSV → PostgreSQL scenario. Existing readiness runs and
+  other providers' preview behavior stay intact. Existing-target append, upsert and replace,
+  cross-provider cases, remote source fixtures, the full type/guardrail matrix and other
+  writers' cleanup belong to LD-6/LD-7. No arbitrary upload, schema, query or target name
+  can be supplied to this scenario.
+
+| Task | Original estimate | Implementation and evidence |
+| --- | ---: | --- |
+| LD-5-T01 · Build the versioned CSV and PostgreSQL fixtures | 2h 15m | Deterministic fixture bytes, expected typed state, checksums, approved preview binding, owner-scoped CSV materialization |
+| LD-5-T02 · Run CSV to PostgreSQL using the normal pipeline | 2h 30m | Explicit launch, create-only scratch policy, durable suite and child dispatch, presentation and recovery |
+| LD-5-T03 · Compare PostgreSQL readback and clean up | 3h 15m | Bounded exact readback, independent evidence and resource settlement, sanitized report |
+| LD-5-T04 · Prove the smoke path and recovery on Connect | 2h 30m | Unit, isolated real PostgreSQL, demo/browser, mounted deployment and operator acceptance evidence |
+| **Total** | **10h 30m** | Existing estimates and scope preserved |
+
+#### LD-5-T01 · Build the versioned CSV and PostgreSQL fixtures
+
+1. Add a single code-owned smoke fixture manifest and deterministic UTF-8 CSV payload.
+   Preserve the existing preview IDs `csv-smoke-v1` and `ld3-synthetic-v1` (version `1`).
+   Define its fixed header, byte checksum, row count, expected normalized PostgreSQL schema
+   and expected typed rows independent of the transfer implementation. Freeze the exact
+   bytes in a test; changing them requires a new fixture version, not a runtime-dependent hash.
+
+   The v1 fixture has six rows with a unique integer key and representative small, synthetic
+   values covering text, signed integers, exact fixed-scale decimals, booleans, and an optional
+   text value. The following is the planned canonical dataset; use LF line endings and no
+   user-provided substitutions.
+
+   | id | label | units | amount | active | note |
+   | ---: | --- | ---: | ---: | --- | --- |
+   | 1 | alpha | 10 | 12.50 | true | sample |
+   | 2 | beta | 0 | 0.00 | false | null |
+   | 3 | gamma | -3 | -7.25 | true | sample |
+   | 4 | delta | 7 | 100.01 | false | checked |
+   | 5 | epsilon | 42 | 19.90 | true | null |
+   | 6 | zeta | 1 | 0.05 | false | checked |
+
+   Encode null notes as empty CSV fields according to the existing parser's null contract.
+   Use the normal CSV profiling and typed extraction services; pin an independently specified
+   destination schema with the supported types (integer, text, fixed-scale numeric, boolean),
+   unique `id` key and nullable note. Verify compatible PostgreSQL type normalization,
+   numeric precision/scale and constraints, not display-name equality. Use supported column
+   type overrides only where necessary. Full timestamp/cast/batch cases belong to LD-7.
+
+2. Bind the manifest ID/version and checksum to new executable PostgreSQL previews and their
+   existing request/approval digest, destination endpoint and credential revision. Validate
+   that the manifest fits both the operator's row/byte cap and the app transfer limits. Keep
+   existing preview records readable; a legacy accepted preview without the required executable
+   fixture binding must be regenerated before launch (never silently promoted). Reject
+   mismatched fixture, scenario, type/schema, content, target or write policy before any remote
+   mutation. Preserve non-PostgreSQL preview support without enabling those scenarios.
+
+3. Materialize only the fixed bytes via the normal
+   [CSV upload/inspection code](../../app/services/csv_uploads.py). Persist a stable owner- and
+   suite/check-bound upload reference, with checksum in the immutable pipeline snapshot and
+   matching concrete `CsvUploadLocator`. Use an explicit durable fixture link or narrowly
+   scoped persistence addition if existing records cannot represent it safely. Validate actual
+   bytes, parsed schema, row count, upload owner and binding at dispatch and worker claim;
+   never accept an ordinary upload simply because its filename or claimed checksum matches.
+   Reuse the same materialization on retry/recovery. Keep generated artifacts out of ordinary
+   authoring; prune unused synthetic artifacts only when no retained diagnostic or pipeline
+   evidence refers to them. Preserve ordinary CSV upload and pipeline behavior.
+
+**Acceptance:** A valid versioned preview resolves to precisely the expected six typed rows
+and executable source locator. Changed bytes, metadata, ownership, bindings or exceeded
+limits block execution before a write; retries reuse one fixture/artifact and do not create
+ordinary saved pipelines. Existing LD-3 and LD-4 historical evidence remains readable.
+
+#### LD-5-T02 · Run CSV to PostgreSQL using the normal pipeline
+
+1. Add a distinct **Run CSV to PostgreSQL smoke transfer** action to an accepted, current
+   PostgreSQL preview. Make the preview show the fixture/version, expected count, exact
+   generated scratch table, create-only intent, caps and cleanup policy. Clearly explain
+   that acceptance is not execution and that this action writes synthetic data only.
+   Use the existing mounted action/polling patterns, admin/owner authorization and CSRF.
+   Unsupported provider previews, expired/stale/blocked previews and busy deployments get a
+   clear non-mutating response and a route back to Connections/preview setup.
+
+2. Admit one smoke suite atomically with its accepted preview and immutable scenario intent,
+   using the deployment-wide active slot, owner submission key and preview binding. Duplicate
+   clicks, concurrent app processes and retried submission of the same preview reopen the
+   same suite; changing the scenario/preview under a submission key conflicts. A new attempt
+   after a terminal suite requires a fresh preview and unique scratch target, not replaying
+   the prior write. Recheck current role, approval, endpoint, slot revision, route/writer gate,
+   limits, prerequisite availability, and no unresolved target hold under the appropriate
+   admission/worker checks. Maintain normal read-only connection check behavior.
+
+3. Register a fixed smoke suite version (for example `csv-postgres-smoke-v1`) and
+   check key `diagnostic.transfer.csv_postgres_smoke`, separate from legacy synthetic child
+   checks. Check deployment database/schema/private spool and relevant PostgreSQL readiness
+   before dispatch. Independent readiness suites still exercise all configured providers;
+   launching this smoke scenario must not start unrelated providers' compute.
+   Use the existing header/history/progress/polling and stable report reference; no report-time
+   network activity. Add the known suite/check/fixture mapping to the LD-4 vocabulary.
+
+4. Generate one hidden suite-bound normal pipeline definition with the concrete CSV locator
+   and fixed PostgreSQL write policy for that unique new table. The current pipeline
+   contract represents PostgreSQL target creation using `destination_create=true` with
+   a `PostgresReplacePolicy`; retain that normal route contract only with the explicit
+   diagnostic create-only invariant described below, and do not permit schema recreation.
+   Use the existing [read-only pipeline preflight](../../app/services/pipeline_preflight.py),
+   `prepare_diagnostic_child` / `dispatch_diagnostic_child`, resource intent and
+   [enqueue_run](../../app/services/pipeline_runs.py). Persist/validate the approved exact
+   definition, policy, fixture binding and target identity before enqueue and revalidate
+   on claim. Recover a pre-existing artifact/definition/intent/run by durable identity;
+   no second child can be enqueued after a split commit. Preserve actual worker claim,
+   timestamps, stage, progress and destination impact.
+
+5. Add a narrow create-only scratch invariant to the normal
+   [PostgreSQL writer](../../app/connectors/postgres.py) for this diagnostic context.
+   The approved namespace must already exist; do not implicitly create or modify a schema.
+   Require the destination to be absent at execution and publication using an atomic
+   create/publication contract that fails if a relation with the name already exists or
+   appears concurrently. It must never replace, truncate or drop a preexisting object,
+   even if compatible with the fixture. Use validated identifiers and the existing normal
+   writer, transaction/reconciliation behavior and bounded time/byte/row checks. Leave
+   ordinary replace/create behavior unchanged. If publication is uncertain, retain the
+   existing hold and do not automatically retry the write.
+
+6. Reuse existing cancellation and leases. A request before admission/claim prevents new
+   writes; during an active child it requests ordinary cancellation and preserves actual
+   impact. After publication, cancellation cannot claim the destination is unchanged:
+   keep observed evidence and settle the known cleanup obligation or retain a hold.
+   Revalidate ownership, approval and credentials before every provider operation;
+   stale/unauthorized work must stop and leave unresolved effects available for review.
+
+**Acceptance:** The administrator can launch the one approved smoke scenario under a
+Connect mount and reopen its live progress, linked worker outcome and cancellation state.
+Duplicate launch/recovery produces one fixture, one generated definition, and at most
+one child/write. Occupied/changed targets or failed prerequisites block safely; normal
+connection checks, ordinary saved pipelines and other provider launch gates are unchanged.
+
+#### LD-5-T03 · Compare PostgreSQL readback and clean up
+
+1. After the normal pipeline publishes, identify the exact target using the driver's
+   confirmed publication identity and the bound resource ledger. Before removing it,
+   perform a bounded read-only PostgreSQL readback through the normal connector (add a
+   narrowly-scoped readback method if necessary). Verify the approved unit of work,
+   the same ownership/revision, the exact bound endpoint/relation, and its published
+   identity; do not read unrelated tables or query arbitrary input. Use a consistent,
+   time-limited observation; cap rows to the expected count plus an overflow sentinel
+   and cap bytes using the stricter diagnostic/app limits. If the approved row cap equals
+   the expected count, use a bounded overflow/existence observation rather than loading
+   an extra row. If limits, identity, unavailable schema metadata or permissions prevent
+   a complete observation, record incomplete verification.
+
+2. Compare the result in memory with the fixture manifest by unique key, independent
+   of physical row ordering. Require the exact key set (no duplicates or extras), all
+   typed values including decimal scale/precision and nulls, expected row count, normalized
+   schema and relevant constraints. Reject wrong values with matching counts. Retain
+   only bounded facts: expected/observed counts if measured, schema/value match booleans,
+   approved mismatch category/count, fixed reason code, timestamps and a safe reference.
+   Never persist/log/export actual readback rows, raw database errors, object names or
+   checksums in the external report. Record typed HTTP/SQLSTATE only through existing
+   safe record-time validation.
+
+3. Persist readback state (pending, verified, mismatch, incomplete or not attempted)
+   independently of normal pipeline state and destination impact in the existing child
+   verification/check evidence; set `diagnostic_readback_verified=true` only for a
+   complete exact comparison. Update the LD-4 child projection and report vocabulary
+   to display those outcomes honestly, including unavailable counts instead of zero.
+   The normal pipeline's successful write may coexist with a failed diagnostic mismatch
+   or incomplete readback. Do not rewrite actual transfer status or impact to manufacture
+   a pass. Use registered fixed reasons such as `transfer_verified`,
+   `transfer_verification_mismatch` and `transfer_verification_incomplete`; separately
+   register the manual/failed cleanup outcomes. Keep one actual child check (and one
+   verified child reference); do not invent child links for readback or cleanup phases.
+   The parent supervisor must wait for durable readback/resource settlement before finalizing
+   the smoke suite and use all required facts in its rollup; a terminal child alone is not enough.
+
+4. Reuse the LD-3 resource state machine and `cleanup_tracked_resource` after persisting
+   verification evidence. Track confirmed identity and ownership before any removal. For
+   automatic cleanup, remove only the exact created scratch table and verify absence; for
+   manual cleanup, report the outstanding action and keep the target hold until an authorized
+   operator resolves it. When readback mismatches or is incomplete but a created target is
+   conclusively identified, cleanup is still independently attempted according to the
+   accepted policy. Never claim removal if absence/identity cannot be verified. A rollback
+   with confirmed absence is cleanup not required; unknown publication, target identity,
+   permission or cleanup results remain unresolved. Cleanup failures never erase verified,
+   mismatched or incomplete readback evidence.
+
+5. Cover the worker-terminal/verification/cleanup split-commit window. If the app stops
+   after the write, recovery may finish bounded readback or identity-checked cleanup
+   of the existing committed target using a current approved binding; it must not enqueue
+   or publish a second transfer. Persist outcomes/phase before advancing the suite so
+   repeated reconciliation cannot repeat writes or misreport cleanup. If recovery cannot
+   establish the outcome, retain the hold and mark the missing evidence honestly. Preserve
+   the approved deadline, role/cancellation checks, and retention of unresolved evidence.
+
+| Observed outcome | Diagnostic result and cleanup evidence |
+| --- | --- |
+| Normal child succeeds, all six typed rows and schema match, automatic cleanup confirms removal | Transfer verified; cleanup removed; smoke succeeds when required prerequisites pass. |
+| Child succeeds, row/key/value/schema mismatch | Transfer executed but verification failed; cleanup outcome separate; suite completed with failures. |
+| Child succeeds, read permission missing or observation incomplete | Transfer executed; verification incomplete with fixed reason and unknown facts where necessary; suite completed with gaps. |
+| Verification passed, automatic cleanup fails or publication/identity is uncertain | Preserve known transfer/readback facts; cleanup/reconciliation unresolved; suite completed with failures. |
+| Verification passed, manual cleanup was approved | Transfer verified; manual action and hold remain visible; suite records completed with gaps at finish. A later authorized disposition updates resource evidence without erasing the recorded run outcome. |
+| Preflight blocked or cancelled before any write, confirmed no resource | No verified transfer; blocked/cancelled outcome and cleanup not applicable (only if absence is established). |
+
+**Acceptance:** Correct typed values pass; altered values, duplicate/missing keys or wrong schema
+cannot pass even with identical row counts. Missing permission records incomplete verification.
+The report and reopened UI agree on the separate transfer, readback, impact and cleanup states;
+there is no premature pass or automatic duplicate write after a restart. A failed cleanup leaves
+the exact obligation visible and protected independently of the transfer result.
+
+#### LD-5-T04 · Prove the smoke path and recovery on Connect
+
+1. Add unit tests for manifest immutability, exact typed comparison, fixture binding and
+   bounds; test schema/value/key mismatch, null/decimal handling, malformed historical
+   evidence, and safe protocol/report projection. Extend focused diagnostic, profile,
+   PostgreSQL writer and pipeline worker tests rather than duplicating test harnesses.
+2. Use isolated migrated SQLite for owner/UI/orchestration tests and temporary real PostgreSQL
+   for the actual CSV → PostgreSQL path. Exercise the real connector, ordinary preflight,
+   worker claim, persisted expected/observed facts, automatic cleanup and manual cleanup.
+   Ensure a preexisting or concurrently created scratch relation and a sibling table are
+   unchanged. Simulate failures in isolated test databases only: stale preview/credential,
+   no permission, disabled writer, mismatch, cancellation, dispatch interruption,
+   interruption after publish and before readback/cleanup, cleanup failure and uncertain
+   outcome. Verify one dispatch and no target reuse while a hold remains.
+3. Use the existing desktop Chromium and mounted HTTP harnesses to validate the separate
+   launch action, disabled/blocked states, duplicate clicks, polling, history/reopen,
+   cancellation, child navigation, preview/copy/download parity, and light/dark layout.
+   Exercise wrong-role and other-owner requests; the app must not display the executable
+   scenario to an unauthorized user. Test preview-only and ordinary readiness regressions.
+   Use only synthetic fixtures/credentials and disposable targets in local development/CI.
+4. Provide a dedicated administrator story guide after implementation (including the
+   assigned Jira key once supplied), refresh epic guidance, configuration/troubleshooting
+   and safe support-report examples, and update relevant desktop screenshots. Document
+   how an operator configures the exact PostgreSQL endpoint and dedicated existing scratch
+   schema, minimum required grants, limits, accepted cleanup policy and how to distinguish
+   a verified transfer from a pending hold. Do not instruct operators to use production
+   tables, the application database or other people's connections.
+5. Run the full locked `uv run --locked --extra dev make check` quality gate locally
+   and in CI, including existing critical coverage thresholds, temporary PostgreSQL,
+   Posit mount checks, demo and desktop browser tests. On authorized NIPR Posit Connect,
+   have an operator preview and explicitly run the approved six-row smoke scenario,
+   reopen it, confirm exact readback and cleanup using in-deployment evidence, and
+   share only the sanitized LD-4 report. Exercise cancellation/restart at safe points only
+   with operator permission and an isolated target; use local fault injection for ambiguous
+   publication rather than deliberately disrupting the live deployment. Record the
+   environment and safe suite/child references, expected/observed counts, independent
+   verification, cleanup outcome and any remaining acceptance gaps.
+
+**Acceptance:** Local real-PostgreSQL and CI evidence establish the complete path and
+safe recovery; live acceptance is a separate operator observation. No synthetic demo,
+isolated PostgreSQL test or mocked connector is presented as a successful NIPR transfer.
+If access, approvals, credentials or permission are unavailable, mark the specific live
+acceptance case pending and keep the development result distinct.
+
+#### Delivery order and acceptance evidence
+
+T01 freezes the manifest and executable fixture binding; T02 admits and dispatches the
+single approved create-only child; T03 verifies and settles it without replay; T04 proves
+the integrated behavior and documents operator acceptance. Do not expand beyond the one
+smoke scenario until LD-5's safety and evidence contracts are in place.
+
+**Review hardening:** Keep the accepted preview reserved while its bound suite is active,
+including after preview expiry and before resource intent is recorded. Renew and fence the
+settlement lease through readback and cleanup; stale supervisors must not commit phase facts.
+Recheck application-database exclusion at launch, execution and cleanup. Persist diagnostic
+origin on pipeline runs (migration `0032_diag_run_origin`) so administrator-only child history
+survives suite retention. Apply the stricter preview and deployment readback limits, require
+consistent typed evidence before reporting verification, and project allowlisted mismatch
+and limit reasons rather than raw provider values.
+
+**Development validation (December 2, 2026):** The locked local quality gate passed
+1,319 application tests, 25 demo tests and two desktop browser workflows, including
+the rendered Markdown/reference-link, settings inventory and schema-head regressions. Disposable
+real PostgreSQL tests exercised verified readback, automatic and manual cleanup,
+wrong-value detection with unchanged counts, missing/extra/key/schema mismatches,
+byte-limited and denied readback, failed cleanup, a newly occupied target and recovery
+after publication. Demo tests covered cancellation, fixture and credential changes,
+expired bound previews, changed application database settings, inconsistent persisted
+evidence, lease loss during readback and cleanup, and post-retention authorization.
+Migration and mounted tests confirmed historical classification, owner and CSRF access.
+All coverage gates (including the two new smoke modules) passed: aggregate coverage
+82.78% and branch coverage 72.01%. The
+[desktop capture metadata](../screenshots/diagnostic-smoke-capture.json) records
+the simulated demonstration. CI for these local changes and NIPR operator acceptance
+remain pending until the corresponding deployment work is performed.
+
+| Evidence | Environment |
+| --- | --- |
+| Manifest, upload binding, exact comparison, malformed evidence and bounds | Unit and persistence tests |
+| Actual typed CSV load, strict new-table creation, readback, cleanup and sibling preservation | Temporary real PostgreSQL integration (local/CI) |
+| Admission, dispatch/recovery, role/credential changes, cancellation, retention and uncertain write handling | Isolated supervisor, worker and database tests |
+| Mounted launch, consent, progress and history, clipboard/download parity, desktop themes | HTTP integration and desktop Chromium |
+| One verified approved scratch transfer and its confirmed or explicitly outstanding cleanup | Actual NIPR Posit Connect; pending operator access |
+| Sanitized report correlates to internal suite/child/log evidence without restricted values | Automated tests plus operator report-sharing acceptance |
+
+### Data Mover: Expand route and write mode coverage (LD-6)
+
+**Planned — not executable through LD-5.** Generate the capability-driven route matrix, extend
+approved remote fixtures and bounded provider readback, and add permitted PostgreSQL, Foundry,
+and Databricks write scenarios. Preserve distinct target allocations and all provider gates.
+See [planned full-epic coverage](#planned-full-epic-coverage) and the
+[backlog and existing estimates](../../artifacts/jira/data-mover-live-diagnostics-issues.csv).
+
+### Data Mover: Verify data integrity and guardrail behavior (LD-7)
+
+**Planned — not executable through LD-5.** Extend fixtures and checks for type fidelity, batch
+boundaries, supported empty sources, safety-review outcomes, Hash and Remove, and destination
+integrity after failures. Require observed evidence rather than counters alone. See
+[planned full-epic coverage](#planned-full-epic-coverage) and the
+[backlog and existing estimates](../../artifacts/jira/data-mover-live-diagnostics-issues.csv).
+
+### Data Mover: Verify release behavior and document operations (LD-8)
+
+**Planned — live acceptance is not complete.** Finish deployment verification, operator
+instructions, release-behavior evidence, and the safe report handoff. Maintain explicit
+pending/blocked evidence for unavailable operators or providers. See
+[epic delivery and release gates](#epic-delivery-and-release-gates) and the
+[backlog and existing estimates](../../artifacts/jira/data-mover-live-diagnostics-issues.csv).
+
 ## Administrator workflow
 
-1. Save and test your own provider credentials in **Connections**. Diagnostics lists all enabled
-   providers and shows which are configured, missing, or limited to connection checks.
-2. Select **Connection checks**, **Transfer smoke test**, or **Full coverage**. Connection checks
-   require no scratch targets. For transfers, map the administrator's connections to operator-approved
-   synthetic source fixtures and scratch destinations. Show the exact resources the run will read
-   or change in the in-app preview, plus any required compute startup and manual cleanup.
-3. Start the run. Watch checks advance by provider, direction, and write mode. Close the browser
-   and return later to the same report. Cancel stops new checks and requests cancellation of any
-   active pipeline through the ordinary run controls.
-4. Review results and outstanding cleanup. **Copy support report** copies a previewable, sanitized
-   report for manual sharing through the deployment's approved support channel. The page links
-   back to the underlying runs and keeps provider resource details available to the administrator
-   inside the deployment.
+### Implemented through LD-5
+
+1. Save and test your own provider credentials in **Connections**. Open **Admin → Diagnostics**.
+2. Choose **Run connection checks** for deployment and configured-provider readiness, without
+   a scratch target; or choose an operator-approved PostgreSQL scratch connection, create and
+   accept a current preview, and explicitly select **Run CSV to PostgreSQL smoke transfer**.
+   Only this single fixed synthetic CSV-to-new-PostgreSQL-table write scenario is executable.
+   Other providers' diagnostic scratch previews do not launch transfers.
+3. Follow the durable suite and existing child progress, or reopen it from **Recent diagnostic
+   runs**. A launched suite retains its reservation despite preview expiry. Cancellation requests
+   stop further work and ask the existing child to cancel.
+4. Wait for settlement, then review exact readback, outstanding cleanup and the visible
+   **Support report**. **Copy report** and **Download report** produce the sanitized result for
+   approved manual sharing. Use the [LD-5 administrator guide](../stories/live-deployment-diagnostics-postgresql-smoke-transfer.md)
+   for cleanup and reconciliation. NIPR operator execution remains pending.
+
+### Planned expansion (LD-6 through LD-8)
+
+The broader target workflow adds selection of additional smoke routes and **Full coverage**,
+including approved remote fixtures, scratch writers and applicable write modes. It will present
+the exact resources, any startup consent and cleanup requirements, advance by route and write
+mode, and report unconfigured, blocked or unsupported cases. These are roadmap capabilities;
+do not look for these suite choices in the LD-5 UI.
 
 ## What the suite exercises
+
+**Current scope:** Readiness (LD-1/LD-2), approved scratch previews (LD-3), sanitized reports
+(LD-4), and the one fixed CSV-to-PostgreSQL smoke scenario including exact readback and cleanup
+(LD-5). See the [LD-5 development validation](#delivery-order-and-acceptance-evidence) above.
+
+### Planned full-epic coverage
+
+The following matrix describes the intended end-state of the epic, not all currently available
+diagnostic scenarios. Beyond the fixed LD-5 case, route/write-mode coverage belongs to LD-6,
+and the extended integrity and guardrail matrix belongs to LD-7. LD-8 completes operator
+guidance and release acceptance.
 
 | Check | Evidence |
 | --- | --- |
@@ -583,6 +959,11 @@ text, SQL, headers, environment values, credentials, hostnames, object names, us
 and row contents out of the copyable report. Show configured gate states as named booleans.
 Reuse the [diagnostic event dictionary](../diagnostics-event-dictionary.md) for correlation.
 
+The following early full-epic example is conceptual, not the current report-v1 export
+or evidence of a live deployment. For current examples, see the
+[LD-4 report guide](../stories/live-deployment-diagnostics-support-report.md) and
+[LD-5 example](../stories/live-deployment-diagnostics-support-report.md#csv-to-postgresql-smoke-report-example).
+
 ```text
 Data Mover diagnostics | Live Posit Connect | Report v1
 Build 271026.0+example | Suite full-v1 | Fixture scalar-v1 | Ref EXAMPLE-42
@@ -607,7 +988,7 @@ real connectors.
 | --- | --- | --- |
 | Live connection diagnostics | CDO-5031 and CDO-5037 (LD-2) | Meet the current sprint acceptance checks. Connect proves read-only use. The isolated integration suite proves the child execution contract. |
 | Copyable support report | CDO-5047 (LD-4) | Use the persisted outcomes and allowlisted report fields. Verify that copy and manual selection return the same text and that sensitive input never reaches the export. |
-| Verified scratch transfer | CDO-5042 (LD-3) and LD-5 | Enable one CSV-to-PostgreSQL scenario after validating the operator's scratch mapping. Prove exact readback and cleanup on Connect. Exercise cancellation, restart, credential rotation and uncertain publication in the appropriate live or isolated environment. |
+| Verified scratch transfer | CDO-5042 (LD-3) and CDO-5054 (LD-5) | Enable one CSV-to-PostgreSQL scenario after validating the operator's scratch mapping. Prove exact readback and cleanup on Connect. Exercise cancellation, restart, credential rotation and uncertain publication in the appropriate live or isolated environment. |
 | Provider and feature coverage | LD-6 and LD-7 | Add supported route and write mode cases, followed by the integrity and guardrail cases. Record outcome, verification and cleanup for each selected case. Record the reason for each unavailable case. |
 | CI, runbook and operator acceptance | LD-8 across increments | Maintain regression evidence as each increment lands. Document fixture setup, permissions, recovery and report sharing. Record the first operator-run Connect report for each supported route and scenario actually exercised. |
 

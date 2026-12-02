@@ -16,7 +16,7 @@ resolution-markers = [
 
 [[package]]
 name = "access-registry"
-version = "21226.0"
+version = "21226.1"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
@@ -43,6 +43,7 @@ dependencies = [
 [package.optional-dependencies]
 dev = [
     { name = "basedpyright" },
+    { name = "markdown-it-py" },
     { name = "minilake" },
     { name = "playwright" },
     { name = "pytest" },
@@ -67,6 +68,7 @@ requires-dist = [
     { name = "hedron", specifier = ">=1.1.1,<2" },
     { name = "hedron-posit", specifier = ">=1.0.10,<2" },
     { name = "httpx2", specifier = ">=2.9.1" },
+    { name = "markdown-it-py", marker = "extra == 'dev'", specifier = ">=4" },
     { name = "minilake", marker = "extra == 'dev'", specifier = "==1.8.0" },
     { name = "playwright", marker = "extra == 'dev'", specifier = ">=1.62" },
     { name = "polars", specifier = ">=1.21" },

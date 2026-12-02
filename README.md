@@ -40,6 +40,9 @@ See [SECURITY.md](SECURITY.md).
 - User profile, session list/revoke, and password change
 - Encrypted, provider-specific credentials for MSS, MCS-COP, PostgreSQL, and enabled Databricks
 - Connector health checks (fake in demo mode; live in real mode)
+- Administrator live readiness diagnostics, durable history, consented Databricks startup/readiness,
+  sanitized support reports, and an operator-approved six-row CSV-to-PostgreSQL smoke transfer
+  with independent readback and cleanup evidence (LD-5; NIPR acceptance pending)
 - Admin user directory, invitations, approve/deny/disable, audit log
 - Asynchronous email delivery built into the web app
 - In-process pipeline execution, lease recovery, and retention cleanup
@@ -70,8 +73,9 @@ configured providers.
 
 ## Screenshots
 
-Captured November 16, 2026 from the current Folio desktop UI in an isolated local demo. All four
-connections use synthetic credentials and local emulators; no remote endpoints were contacted.
+The gallery includes the November 16, 2026 Folio desktop baseline and refreshed December 2
+administrator views in the current build. All captures use synthetic credentials and local
+emulators; no remote endpoints were contacted.
 The [screenshot gallery](docs/screenshots/README.md) includes matching light and dark views,
 focused transfer panels, live diagnostics, and capture/reproduction details.
 
@@ -126,8 +130,13 @@ workspace acceptance. CSV is source-only.
 
 ![Administrator live diagnostics page before any checks have been run](docs/screenshots/live-diagnostics.jpg)
 
-Administrators can run a deployment-scoped readiness report from the app. The screenshot is the
-isolated demo setup screen before checks start; it does not show a live provider test.
+Administrators can run deployment-scoped connection checks using their own saved credentials,
+reopen durable history, and share sanitized reports. Databricks startup is consented and gated;
+the suite waits for SQL readiness. With an approved PostgreSQL scratch mapping, administrators
+can separately create, accept and launch the fixed synthetic smoke transfer, verify destination
+values, and review cleanup. This screenshot shows the isolated demo before launch; it is not
+evidence of live NIPR testing. See the [diagnostics epic](docs/stories/live-deployment-diagnostics-epic.md)
+and [LD-5 smoke guide](docs/stories/live-deployment-diagnostics-postgresql-smoke-transfer.md).
 [Light-mode view](docs/screenshots/live-diagnostics-light.jpg).
 
 ### Audit activity
@@ -157,6 +166,7 @@ Administrators can filter security-relevant events by type and outcome and expan
 | [docs/auth-modes.md](docs/auth-modes.md) | Choosing password vs trusted-header |
 | [docs/deploy.md](docs/deploy.md) | Posit Connect / Workbench production |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common failures |
+| [Live diagnostics epic](docs/stories/live-deployment-diagnostics-epic.md) | Administrator readiness checks, progress, safe reports, and approved smoke transfers |
 | [docs/faq.md](docs/faq.md) | Short answers |
 | [docs/architecture.md](docs/architecture.md) | Trust boundaries and layout |
 | [docs/data-pipelines.md](docs/data-pipelines.md) | Current pipeline lifecycle and future scheduling, validation, and transformation architecture |
@@ -292,7 +302,7 @@ Schema must be current before `create-admin` or `serve` (startup checks).
 | `make format-check` | Check Ruff formatting without changing files |
 | `make typecheck` | Run basedpyright only |
 | `make test-file FILE=…` | Run one focused pytest file using the repository interpreter |
-| `make docs-check` | Check local Markdown link targets |
+| `make docs-check` | Check local Markdown link paths and section anchors |
 | `make browser-check` | Run the isolated desktop Chromium workflow (requires Playwright Chromium) |
 | `make check` | Run the complete CI-quality gate: lint, formatting, types, docs, Hedron/Posit checks, pytest (80% aggregate plus critical-module coverage gates), demo-app tests, and desktop Chromium regression tests |
 | `make hedron-check` | Validate Hedron routes and interaction contracts |

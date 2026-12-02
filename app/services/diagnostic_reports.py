@@ -27,6 +27,7 @@ from app.models import (
     PipelineRunStatus,
 )
 from app.schema import alembic_config
+from app.services.diagnostic_smoke_fixture import readback_state
 from app.services.pipeline_state import STAGE_FOR_STATUS
 
 REPORT_VERSION = "report-v1"
@@ -228,6 +229,25 @@ REPORT_MESSAGES = {
 
 # Registered checks/scenarios only. LD-5/LD-6 must add their IDs to this registry.
 REPORT_LABELS["diagnostic.transfer.synthetic"] = "Diagnostic transfer"
+REPORT_LABELS["diagnostic.transfer.csv_postgres_smoke"] = "CSV to PostgreSQL smoke transfer"
+REPORT_MESSAGES.update(
+    {
+        "transfer_prerequisite_failed": "A required deployment or PostgreSQL readiness check did not pass.",
+        "transfer_fixture_or_preview_invalid": "The approved smoke fixture or preview was not current.",
+        "transfer_verified": "All expected typed smoke fixture values and schema matched.",
+        "transfer_verification_mismatch": "The published smoke table did not match the expected fixture.",
+        "transfer_verification_incomplete": "The pipeline completed, but exact smoke readback was incomplete.",
+        "transfer_cleanup_manual": "The fixture was verified; approved manual cleanup remains outstanding.",
+        "transfer_cleanup_failed": "Scratch cleanup or publication identity requires reconciliation.",
+        "readback_schema_mismatch": "The scratch schema or key constraint did not match.",
+        "readback_extra_rows": "The scratch table contains more rows than expected.",
+        "readback_missing_rows": "The scratch table contains fewer rows than expected.",
+        "readback_key_mismatch": "The observed fixture keys did not match.",
+        "readback_value_mismatch": "The observed typed fixture values did not match.",
+        "readback_byte_limit_exceeded": "The readback exceeds its approved or deployment byte limit.",
+        "readback_evidence_inconsistent": "Persisted readback evidence was incomplete or contradictory.",
+    }
+)
 REPORT_CODES = REPORT_CODES | frozenset(REPORT_MESSAGES)
 _CHECK_STATUSES = (
     "pending",
@@ -585,17 +605,36 @@ def child_display_facts(child: VerifiedChild, check: dict) -> ChildDisplayFacts:
     if pipeline.status in {"queued", "validating", "extracting", "loading", "verifying"}:
         verification = "pending"
     elif verification == "verified":
-        if not (
-            facts.get("diagnostic_readback_verified") is True and pipeline.status == "succeeded"
-        ):
+        verified = (
+            readback_state(facts) == "verified"
+            if child.check_key == "diagnostic.transfer.csv_postgres_smoke"
+            else facts.get("diagnostic_readback_verified") is True
+        )
+        if not verified or pipeline.status != "succeeded":
             verification = "unverified"
     elif verification == "pending":
-        verification = "unverified"
+        if child.check_key != "diagnostic.transfer.csv_postgres_smoke" or check.get(
+            "status"
+        ) not in {"running", "pending"}:
+            verification = "unverified"
     return ChildDisplayFacts(
         _choice(pipeline.status, _PIPELINE_STATUSES),
         _choice(pipeline.stage, _STAGES),
         _choice(pipeline.data_impact, _IMPACTS),
         verification,
+    )
+
+
+def smoke_readback_summary(child: VerifiedChild, *, active: bool = False) -> str:
+    """A safe, user-facing summary of recorded smoke comparison evidence."""
+    facts = _json_dict(child.run.verification_json)
+    state = readback_state(facts)
+    if state == "unknown" and active:
+        state = "pending"
+    return (
+        f"Readback: {state.replace('_', ' ')} · expected rows: "
+        f"{_number(facts.get('diagnostic_expected_rows'))} · observed rows: "
+        f"{_number(facts.get('diagnostic_observed_rows'))}"
     )
 
 
@@ -611,6 +650,10 @@ def _render_child(
     scenario, fixture = _child_fixture(child, previews)
     expected = _number(facts.get("expected_rows"))
     observed = _number(facts.get("destination_rows_after"))
+    if child.check_key == "diagnostic.transfer.csv_postgres_smoke":
+        expected = _number(facts.get("diagnostic_expected_rows"))
+        observed = _number(facts.get("diagnostic_observed_rows"))
+    readback = readback_state(facts)
     lines = [
         f"- Child run reference: {_reference(pipeline.id)} (status: {display.status}; destination impact: {display.impact}; verification: {display.verification})",
         f"  Scenario: {scenario}; fixture: {fixture}",
@@ -620,6 +663,26 @@ def _render_child(
         f"  Source bytes: {_number(facts.get('source_bytes'))}; loaded bytes: {_number(facts.get('loaded_bytes'))}",
         f"  Reconciliation required: {_bool_text(pipeline.reconciliation_required)}; reviewed: {_bool_text(pipeline.reconciliation_reviewed_at is not None)}",
     ]
+    if child.check_key == "diagnostic.transfer.csv_postgres_smoke":
+        lines.append(
+            f"  Diagnostic readback: {readback}; schema match: {_bool_text(facts.get('diagnostic_schema_match'))}; values match: {_bool_text(facts.get('diagnostic_values_match'))}"
+        )
+        reason = (
+            "readback_evidence_inconsistent"
+            if facts.get("diagnostic_readback_state") == "verified" and readback != "verified"
+            else _choice(facts.get("diagnostic_readback_reason"), REPORT_CODES)
+        )
+        if facts.get("diagnostic_row_overflow") is True:
+            lines.append("  Row overflow: true (exact total not measured)")
+        if reason != "unknown":
+            lines.append(f"  Readback reason: {reason}")
+        protocol = _dict(facts.get("report_protocol"))
+        http = safe_http_status(protocol.get("http_status"))
+        sql = safe_sqlstate(protocol.get("sqlstate"))
+        if http is not None and pipeline.status == "succeeded":
+            lines.append(f"  HTTP status: {http}")
+        if sql and pipeline.status == "succeeded":
+            lines.append(f"  SQLSTATE: {sql}")
     if pipeline.status in {"failed", "failed_needs_reconciliation", "blocked", "cancelled"}:
         lines.append(
             f"  Failure code: {_choice(pipeline.error_code, REPORT_CODES)}; "
@@ -761,7 +824,7 @@ def build_support_report(
         f"Report format: {REPORT_VERSION}",
         f"Run reference: {reference}",
         f"Application version: {_build(run.app_version)}",
-        f"Suite version: {_choice(run.suite_version, ('readiness-v1',))}",
+        f"Suite version: {_choice(run.suite_version, ('readiness-v1', 'csv-postgres-smoke-v1'))}",
         f"Fixture: {fixture}",
         f"Mode: {_choice(run.mode, ('live', 'demo'))}",
         f"Run status: {_choice(run_status, REPORT_STATUSES | {'unsupported', 'needs_reconciliation'})}",

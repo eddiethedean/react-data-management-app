@@ -45,6 +45,11 @@ without being able to reveal users' saved credentials.
 - **Durable transfer runs** with status, progress, cancellation, metrics, and persisted events.
 - **CSV intake** for controlled transfers from local files into supported destinations.
 - **Account administration and audit history** for access decisions and operational review.
+- **Administrator live diagnostics** for deployment readiness, consented Databricks startup,
+  durable suite history and sanitized developer reports. An approved PostgreSQL scratch mapping
+  enables a single fixed CSV-to-new-table smoke transfer with exact typed readback and separate
+  cleanup evidence. See the [diagnostics epic](docs/stories/live-deployment-diagnostics-epic.md);
+  LD-5 is implemented locally, while NIPR acceptance and broader routes remain pending.
 - **A safe demonstration mode** for training and evaluation without contacting remote systems.
 
 ## Supported movement paths

@@ -136,7 +136,9 @@ def save_pipeline(
                 PipelineUpload.user_id == user.id,
             )
         )
-        if source_upload is None:
+        if source_upload is None or (source_upload.storage_key or "").startswith(
+            "diagnostic-smoke:"
+        ):
             raise ValueError("That CSV upload is no longer available.")
         source_locator = CsvUploadLocator(
             upload_id=source_upload.id, checksum_sha256=source_upload.checksum_sha256

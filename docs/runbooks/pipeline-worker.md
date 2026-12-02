@@ -22,13 +22,16 @@ retention cleanup.
 
 PostgreSQL deployments use `LISTEN/NOTIFY` by default. After the initial recovery inspection,
 empty queues have no periodic queue-check queries. Database triggers notify each process when
-committed changes affect `pipeline_runs`, `databricks_compute_attempts`, or Databricks publication
-recovery. Owner activation also wakes queued-run recovery. Notifications carry an empty payload
+committed changes affect `pipeline_runs`, `databricks_compute_attempts`, Databricks publication
+recovery, or the diagnostic suite queue (`live_diagnostic_runs`). Owner activation also wakes
+queued-run recovery. Notifications carry an empty payload
 and are delivered only on commit. Ordinary row counters and run-lease heartbeats do not notify.
 
-Before deploying this behavior, run `make migrate` to apply `0027_queue_notifications`, then
-restart all Data Mover content processes. The migration adds PostgreSQL functions/triggers; it
-does not modify saved runs or credentials. Each process uses one additional persistent autocommit
+Before deploying this behavior, run `make migrate` through the current
+[database head](../../migrations/README.md), then restart all Data Mover content processes.
+Migration `0027_queue_notifications` installs pipeline wakeups; `0029_durable_diagnostic_suites`
+adds committed diagnostic queue insert, state-change and deletion wakeups. Routine check snapshots
+and diagnostic lease heartbeats do not generate queue notifications. Each process uses one additional persistent autocommit
 database connection, outside the application's SQLAlchemy pool. The database endpoint must
 support session-level `LISTEN` (a direct connection or session pooling, not transaction pooling).
 The normal migration role needs permission to create the function and triggers.
@@ -136,14 +139,46 @@ Run-event sequences come from an atomic counter on `pipeline_runs`. Enqueue uses
 owner/token uniqueness constraint directly, so simultaneous submissions with one idempotency token
 return the same run and create only one queued event.
 
+## Diagnostic suite recovery and retention
+
+Administrator diagnostic suites use the same in-process supervisor and database admission.
+There is one active diagnostic suite per deployment. An accepted PostgreSQL smoke preview
+remains reserved while its suite is queued, running or waiting on a child; the original
+15-minute preview expiry does not invalidate already admitted work. Approval, credentials,
+authorization and application-database exclusion are still revalidated.
+
+- The diagnostic supervisor renews a five-minute lease every 100 seconds, including during
+  terminal-child settlement. A superseded or expired settlement owner cannot save readback
+  or cleanup phase evidence. Readback is bounded and independent from the pipeline's success.
+- After restart, reopen the original suite in **Admin → Diagnostics → Recent diagnostic runs**.
+  The supervisor resumes eligible checks or reconciles the already-dispatched child. It does
+  not replay a published smoke write; uncertain impact or resource identity retains a hold.
+- Cancel requests stop new work and ask the existing child to cancel. Cancellation after
+  publication can still require cleanup/reconciliation. Do not stop provider compute just
+  because a diagnostic was cancelled.
+- Wait until the suite reaches a terminal state before operator cleanup or resolution. Follow
+  [LD-5 cleanup and reconciliation](../stories/live-deployment-diagnostics-postgresql-smoke-transfer.md#resolve-cleanup-and-reconciliation)
+  for the exact actions. The ordinary child run is not a reusable pipeline; a subsequent smoke
+  attempt requires a fresh preview.
+- `DIAGNOSTIC_RUN_RETENTION_DAYS` defaults to 30 days. Unresolved child/resource obligations
+  keep the suite and associated evidence beyond that window. The normal pipeline run/event
+  retention is separate, and retained diagnostic children remain administrator-only after
+  suite expiration.
+
 ## Reconciliation review
 
 When a run is `failed_needs_reconciliation`, inspect the destination using the provider's native
 tools and compare it with the run's persisted row counts, schema manifest, remote ID, and event
 feed. In the Pipeline monitor, use **Record reconciliation review** only after that inspection.
-This records an operator event for auditability and unlocks the explicit **Run again** control; it
-does not mutate the destination or claim that an uncertain write was safe. A new run should be
-started only after the operator has confirmed the destination state and chosen a safe write policy.
+This records an operator event for auditability. For an ordinary saved pipeline it can unlock
+**Run again**; it does not mutate the destination or claim that an uncertain write was safe.
+A new ordinary run should be started only after the operator has confirmed the destination state
+and chosen a safe write policy.
+
+For a diagnostic child, reconciliation does **not** authorize replay. Return to the diagnostic
+suite's **Destination review**, verify the exact scratch resource's disposition and complete the
+required cleanup confirmation. Follow the [smoke recovery workflow](../stories/live-deployment-diagnostics-postgresql-smoke-transfer.md#resolve-cleanup-and-reconciliation);
+a new diagnostic run requires a fresh accepted preview.
 
 ## Logs
 

@@ -12,8 +12,10 @@ so developers who cannot reach NIPR Posit Connect can help troubleshoot the depl
 ## Before sharing a report
 
 1. Open **Connections** and save your own provider connections.
-2. Open **Admin → Diagnostics**, select **Run connection checks**, and wait for the run to
-   finish. You can leave the page and return to the same owned run in **Recent diagnostic runs**.
+2. Open **Admin → Diagnostics** and select **Run connection checks** or launch the approved
+   [CSV-to-PostgreSQL smoke transfer](live-deployment-diagnostics-postgresql-smoke-transfer.md).
+   Wait for the suite to finish. You can leave the page and return to the same owned run in
+   **Recent diagnostic runs**.
 3. Review the result and any outstanding cleanup or reconciliation. A cancelled or interrupted
    run also becomes reportable when it reaches its terminal state.
 4. Under **Support report**, read the visible, readonly text. Check the build, mode, result,
@@ -62,8 +64,9 @@ linked diagnostic transfer was executed. If a dispatch or transfer attempt is re
 child evidence is missing, the report marks the fixture, reconciliation total and any missing
 cleanup evidence as unavailable or unknown instead of claiming no transfer or no outstanding
 work. Cleanup totals cover all tracked resources even if the displayed detail is limited.
-The first live verified scratch transfer is delivered in LD-5; LD-4 does not launch any transfer
-or start compute.
+LD-5 (CDO-5054) now produces report evidence for the approved six-row CSV-to-PostgreSQL
+smoke transfer. Reading, copying or downloading either kind of report does not launch
+a transfer, test a connection or start compute.
 
 Example (synthetic, abbreviated):
 
@@ -89,6 +92,51 @@ Unreviewed child reconciliations: 0
 Cleanup and reconciliation:
 Cleanup evidence: no tracked resources (not applicable)
 ```
+
+## CSV-to-PostgreSQL smoke report example
+
+The following invented, abbreviated demo report illustrates a successful pipeline write
+whose independent readback detected a value mismatch. No provider names beyond the
+registered provider type, raw values or object identities are included. This is an example
+of expected report structure, not NIPR acceptance evidence.
+
+```text
+Data Mover deployment readiness report
+Report format: report-v1
+Run reference: 4f366bfb-15d3-4650-9855-bd5ab5c43a12
+Application version: 021226.0
+Suite version: csv-postgres-smoke-v1
+Fixture: ld3-synthetic-v1 (version 1)
+Mode: demo
+Run status: completed_with_failures
+Results: 5 passed, 1 failed
+
+Checks:
+- CSV to PostgreSQL smoke transfer [diagnostic.transfer.csv_postgres_smoke]: failed (code: transfer_verification_mismatch)
+
+Diagnostic child outcomes:
+- Child run reference: 6062f968-2164-4ae3-9eba-76dee09e50c1 (status: succeeded; destination impact: verified; verification: unverified)
+  Scenario: csv-smoke-v1; fixture: ld3-synthetic-v1 (version 1)
+  Source rows: 6; loaded rows: 6; expected rows: 6; observed destination rows: 6
+  Diagnostic readback: mismatch; schema match: true; values match: false
+  Readback reason: readback_value_mismatch
+Unreviewed child reconciliations: 0
+
+Cleanup and reconciliation:
+Cleanup resources: 1; unresolved holds: 0
+- diagnostic.transfer.csv_postgres_smoke; provider: postgres; resource state: removed; cleanup: removed; policy: automatic
+```
+
+The final suite status reflects the failed diagnostic verification even though the child
+succeeded and cleanup completed. The child's destination impact of `verified` describes the
+normal pipeline's own count-based reconciliation, not the independent typed smoke readback.
+With a fully verified six-row result, the readback line
+instead reports `verified` with matching schema and values. If manual cleanup remains
+outstanding, the cleanup section records the hold separately. See the
+[readback reason guide](../troubleshooting.md#diagnostic-smoke-readback-or-cleanup-incomplete)
+for how to interpret mismatch, overflow, limit and incomplete evidence codes, and the
+[cleanup workflow](live-deployment-diagnostics-postgresql-smoke-transfer.md#resolve-cleanup-and-reconciliation)
+for resolving holds inside the deployment.
 
 ## Help developers locate the evidence
 
@@ -127,5 +175,6 @@ acceptance of report sharing on NIPR Posit Connect remains separate.
 - [Diagnostics epic](live-deployment-diagnostics-epic.md)
 - [Durable diagnostic execution](live-deployment-diagnostics-durable-execution.md)
 - [Approve and isolate scratch resources](live-deployment-diagnostics-scratch-resources.md)
+- [Run and verify the CSV to PostgreSQL smoke transfer (LD-5)](live-deployment-diagnostics-postgresql-smoke-transfer.md)
 - [LD-4 implementation plan](../plans/live-deployment-diagnostics.md#data-mover-copy-a-sanitized-support-report-ld-4)
 - [Troubleshooting](../troubleshooting.md)

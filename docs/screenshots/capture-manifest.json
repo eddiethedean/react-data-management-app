@@ -56,8 +56,19 @@
     },
     {
       "filename": "connection-credentials.jpg",
-      "state": "dark; encrypted credential forms, no saved plaintext",
-      "sha256": "d1e178d4b0e2740e32d51e54763a9e11c4729bae3593b888e05de6eb6e186e38"
+      "state": "dark; configured encrypted connection forms with masked saved values, partial editing, and no entered credentials",
+      "sha256": "53f346e4c85d1bcce59cc16d6a151d860db0752bc4ac44f46ac5e76a00f04a63",
+      "capturedAt": "2026-12-02T16:01:28+00:00",
+      "appVersion": "021226.0",
+      "viewport": {
+        "width": 1440,
+        "height": 1000
+      },
+      "image": {
+        "width": 1440,
+        "height": 3119
+      },
+      "mode": "isolated synthetic loopback demo, desktop browser regression"
     },
     {
       "filename": "connections-status.jpg",
@@ -76,13 +87,35 @@
     },
     {
       "filename": "audit-activity.jpg",
-      "state": "dark; filtered successful pipeline completion audit",
-      "sha256": "9b9a550d379c596defd7b98fd8ddf6d90b1ef3f368ac69f5e52e75df0466958d"
+      "state": "dark; successful pipeline completion audit filter with Errors only action",
+      "sha256": "41e63c1c7519b4af4e4884d9eeec73a933946b4a5985d74a11e554c69d7ca93f",
+      "capturedAt": "2026-12-02T16:01:38+00:00",
+      "appVersion": "021226.0",
+      "viewport": {
+        "width": 1440,
+        "height": 1000
+      },
+      "image": {
+        "width": 1440,
+        "height": 1000
+      },
+      "mode": "isolated synthetic loopback demo, desktop browser regression"
     },
     {
       "filename": "live-diagnostics.jpg",
-      "state": "dark; administrator diagnostics page ready; no checks started",
-      "sha256": "e09535cf4fca92dfc11e9cf4e816d8856ee7068d8d9f8eb23fb54063fce548dd"
+      "state": "dark; administrator diagnostics ready; consented Databricks startup guidance and approved PostgreSQL scratch selector; no checks started",
+      "sha256": "78ee64a9f87357a7d712434fd6033c8c5d5072332f4c20fe43c93283f9c48c58",
+      "capturedAt": "2026-12-02T16:01:28+00:00",
+      "appVersion": "021226.0",
+      "viewport": {
+        "width": 1440,
+        "height": 1000
+      },
+      "image": {
+        "width": 1440,
+        "height": 1261
+      },
+      "mode": "isolated synthetic loopback demo, desktop browser regression"
     },
     {
       "filename": "transfer-lifecycle-light.gif",
@@ -123,8 +156,19 @@
     },
     {
       "filename": "connection-credentials-light.jpg",
-      "state": "light; encrypted credential forms, no saved plaintext",
-      "sha256": "79c5146fb9f2dc97fb0995c9824813b425dfdcb4ef91a17287bff03388559e13"
+      "state": "light; configured encrypted connection forms with masked saved values, partial editing, and no entered credentials",
+      "sha256": "18475a1aeb1da9b911f57f333caa085cc2832b822272178c48b683bad19cfb1a",
+      "capturedAt": "2026-12-02T16:01:28+00:00",
+      "appVersion": "021226.0",
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      },
+      "image": {
+        "width": 1280,
+        "height": 3109
+      },
+      "mode": "isolated synthetic loopback demo, desktop browser regression"
     },
     {
       "filename": "connections-status-light.jpg",
@@ -143,13 +187,35 @@
     },
     {
       "filename": "audit-activity-light.jpg",
-      "state": "light; filtered successful pipeline completion audit",
-      "sha256": "c26ab6f088d6d571c913fff2c32b5d8321d9844a1366752dbf508f97c644d1a7"
+      "state": "light; successful pipeline completion audit filter with Errors only action",
+      "sha256": "9fcf1d2a7f045d5aa5de1e47fe9c68af9b9139b15636ec875b81d4477adf7719",
+      "capturedAt": "2026-12-02T16:01:38+00:00",
+      "appVersion": "021226.0",
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      },
+      "image": {
+        "width": 1280,
+        "height": 900
+      },
+      "mode": "isolated synthetic loopback demo, desktop browser regression"
     },
     {
       "filename": "live-diagnostics-light.jpg",
-      "state": "light; administrator diagnostics page ready; no checks started",
-      "sha256": "556b63b6e0c312c479f896fc510238ade5c7607f9b5f99c20ab5e371b91b5ccf"
+      "state": "light; administrator diagnostics ready; consented Databricks startup guidance and approved PostgreSQL scratch selector; no checks started",
+      "sha256": "062e5d11d440506f5dd67880b8acea405a3808b898c59385721492d575a84f56",
+      "capturedAt": "2026-12-02T16:01:28+00:00",
+      "appVersion": "021226.0",
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      },
+      "image": {
+        "width": 1280,
+        "height": 1251
+      },
+      "mode": "isolated synthetic loopback demo, desktop browser regression"
     }
   ]
 }

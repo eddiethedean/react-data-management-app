@@ -339,7 +339,11 @@ def register_pipeline_preview_routes(
         csv_inspection = None
         if source_provider == "csv" and source_upload_id:
             csv_upload = db.get(PipelineUpload, source_upload_id)
-            if csv_upload is not None and csv_upload.user_id == auth.user.id:
+            if (
+                csv_upload is not None
+                and csv_upload.user_id == auth.user.id
+                and not (csv_upload.storage_key or "").startswith("diagnostic-smoke:")
+            ):
                 try:
                     csv_inspection = inspection_from_upload(csv_upload)
                 except ValueError:

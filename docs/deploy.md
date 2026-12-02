@@ -24,8 +24,10 @@ for writes (default: `main.data_mover_staging`). See the [Databricks operator gu
 for permissions, startup consent, and the live acceptance record.
 
 PostgreSQL background recovery uses committed notifications and known work deadlines instead of
-polling empty queues. Apply migration `0027_queue_notifications` before startup and allow one
-additional persistent database connection per app process. Use a direct or session-pooled endpoint;
+polling empty queues. Apply all migrations through the current schema head before startup;
+`0027_queue_notifications` installs pipeline wakeups and `0029_durable_diagnostic_suites`
+extends those wakeups to diagnostic suites. Allow one additional persistent database connection
+per app process. Use a direct or session-pooled endpoint;
 transaction pooling is incompatible with the listener. Disabled notifications use polling;
 unavailable notifications log a warning and fall back to `PIPELINE_BACKGROUND_POLL_SECONDS`
 (default: 60 seconds).
@@ -228,7 +230,9 @@ After the first deployment, set `PUBLIC_BASE_URL` to the exact Connect content U
 Connect environment settings. Keep the local `.env` consistent if it is used for maintenance.
 Use `--no-verify` only when the publishing host cannot reach the deployed URL; otherwise omit it.
 
-#### Redeployment: preserve existing secrets
+<a id="redeployment-preserve-existing-secrets"></a>
+
+#### Redeployment: migrate before publishing and preserve existing secrets
 
 Open the existing app in Connect and copy its content GUID from the **Info** tab. Target that GUID
 explicitly with `--app-id` and the same registered server (`--name my-connect`) on every
@@ -236,8 +240,17 @@ redeployment. `rsconnect info .` can also show the locally saved deployment targ
 GUID ensures the command targets the intended content item even from a different checkout.
 `--new` creates a separate content item with separate environment settings; omit it for updates.
 
-Use this command for routine redeployments. It omits all `-E` options, so Connect retains every
-previously established environment variable, including secrets, and supplies them to the new app
+**Required before publishing a new build:** Arrange an approved maintenance window, stop the
+existing content from processing work, and take a recoverable backup. Using the deployment
+database credentials through the approved maintenance environment, run
+`python -m app migrate` from the checkout being published and verify
+`python -m app schema-status` reports **Current** equal to **Head**. This is required for every
+schema-changing deployment, even if diagnostic scratch writes are not enabled. Publishing may
+start the new process, and the app refuses startup against an older schema. Do not publish
+until the migration succeeds. See the [migration guide](../migrations/README.md).
+
+Once the schema is current, use this command for routine redeployments. It omits all `-E` options,
+so Connect retains every previously established environment variable, including secrets, and supplies them to the new app
 version. There is no need to regenerate, source, or resend application secrets just to publish a
 new version. Prepare `deployment/spool/.keep` as in step 3 if publishing from a fresh checkout.
 
@@ -258,14 +271,15 @@ rsconnect deploy fastapi \
 ```
 
 Replace `YOUR_EXISTING_CONTENT_GUID` with the GUID copied from Connect. Add `--no-verify` only if
-the publishing host cannot reach the deployed URL. Run any required database migrations separately
-using the existing database credentials; redeployment does not require creating another admin.
+the publishing host cannot reach the deployed URL. Redeployment does not require creating another admin.
 
 The token-expiry UI requires migration `0026_token_expiry`. Run `make migrate` against the
 deployment database before starting the updated application. It adds nullable expiry dates and
 an `unknown` source for existing connections, preserving encrypted credentials. Users can then
-retest their connections to detect available expiry metadata, or enter a date with a complete
-replacement credential bundle. No additional environment variable is required.
+retest their connections to detect available expiry metadata, or edit only the token expiry date
+under **Connections → Credentials** and choose **Save changes**. Leave other saved values blank
+or unchanged; expiry-only changes do not require re-entering credentials or retesting. No
+additional environment variable is required.
 
 Migration `0027_queue_notifications` adds PostgreSQL queue-change triggers and their notification
 function. Apply it before starting the new app; otherwise startup rejects the older schema. It is
@@ -286,6 +300,36 @@ Connect applies supplied environment updates before uploading and deploying the 
 explicit replacement takes effect even if deployment fails. See
 [Posit's environment-variable deployment behavior](https://docs.posit.co/connect/user/publishing-cli/#environment-variables).
 
+### Configure approved live diagnostics on Connect
+
+Readiness diagnostics need no scratch mapping. They can test configured connections and,
+when explicitly permitted by the saved Databricks connection and deployment gates, start
+compute and wait for SQL readiness. Scratch writes are disabled by default.
+
+For the optional LD-5 (CDO-5054) smoke test:
+
+Complete the mandatory database upgrade in the initialization or redeployment procedure
+*before* publishing; it is not dependent on scratch configuration.
+
+1. Have the deployment operator provision a dedicated, existing PostgreSQL scratch schema on
+   an approved endpoint other than the application database. Grant only the required role
+   permissions. Generate its non-secret endpoint fingerprint and prepare the JSON approval
+   using the [PostgreSQL smoke configuration instructions](configuration.md#configure-the-postgresql-smoke-transfer).
+2. Configure `DIAGNOSTIC_SCRATCH_APPROVALS` in the Connect content's environment settings
+   and confirm `PIPELINE_ENABLE_POSTGRES_WRITER=true`, writable private
+   `PIPELINE_SPOOL_ROOT`, and suitable `PIPELINE_MAX_SOURCE_BYTES`. Set
+   `DIAGNOSTIC_RUN_RETENTION_DAYS` only if approved policy requires a different support window.
+   Leave the scratch approval empty if the deployment is not authorized for diagnostic writes.
+   Pass only deliberately supplied new values with `-E NAME` when publishing; routine
+   redeployments must not overwrite stored settings. Never add credentials to the approval JSON.
+3. Restart the content and confirm readiness. The initiating administrator saves their own
+   PostgreSQL credentials in **Connections**. Run **Admin → Diagnostics → Run connection checks**
+   first; absence of an approved scratch mapping does not block that readiness workflow.
+
+Only the fixed CSV-to-new-PostgreSQL-table scenario is executable through LD-5. Approval of
+other provider previews does not enable diagnostic writes. Do not configure production schemas
+or bypass disabled writer, metadata or compute gates.
+
 ### 6. Start and verify
 
 In Connect:
@@ -296,6 +340,15 @@ In Connect:
 4. Open the content URL and confirm `/health` returns `{"status":"ok"}` and `/ready` returns
    `{"status":"ready"}`.
 5. Sign in, test a non-sensitive connection, run a test pipeline, and confirm audit events.
+6. As the authorized administrator, run **Admin → Diagnostics → Run connection checks**.
+   If LD-5 scratch approval is configured, follow the [smoke test guide](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md):
+   create, accept and explicitly launch a current preview. Wait for the suite (not just the
+   child transfer) to finish. Confirm six expected and observed rows, verified typed readback,
+   and automatic removal or the recorded manual cleanup obligation. Reopen the run, resolve
+   any holds using the approved workflow, and review/copy the sanitized report. Record the
+   environment and safe suite/child references and share through the approved support channel.
+   If access or permissions are unavailable, record live acceptance as pending; do not treat
+   a local demo or CI result as NIPR evidence.
 
 No separate worker, email service, janitor, cookie proxy, or Nginx rule is required. The Connect
 content process owns the UI, email delivery, pipeline execution, lease recovery, and retention

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "access-registry"
-version = "021226.0"
+version = "021226.1"
 description = "Data Mover — saved pipelines with encrypted user-owned connection credentials (Hedron + HTMX UI)"
 readme = "README.md"
 license = "MIT"
@@ -71,6 +71,7 @@ dev = [
   "pytest-mongo>=4.0.0",
   "minilake==1.8.0",
   "playwright>=1.62",
+  "markdown-it-py>=4",
 ]
 
 [project.urls]

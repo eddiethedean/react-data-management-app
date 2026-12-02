@@ -53,6 +53,7 @@ from app.services.databricks_publication import databricks_target_key
 from app.services.diagnostic_guards import (
     DiagnosticAdministratorUnavailable,
     DiagnosticCredentialsStale,
+    SmokeSettlementLeaseLost,
 )
 from app.services.diagnostic_reports import (
     REPORT_CODES,
@@ -321,7 +322,65 @@ def create_diagnostic_run(
     user: User,
     settings: Settings,
     submission_key: str | None = None,
+    smoke_preview_id: str | None = None,
 ) -> LiveDiagnosticRun:
+    from app.services.diagnostic_scratch import require_current_preview, scratch_approvals
+    from app.services.diagnostic_smoke_fixture import (
+        CHECK,
+        MANIFEST,
+        SCENARIO,
+        SUITE,
+        manifest_matches,
+    )
+
+    preview = None
+    approval = None
+    if smoke_preview_id is None and submission_key and submission_key.startswith("smoke:"):
+        raise ValueError("The submission key is reserved for diagnostic smoke transfers.")
+    if smoke_preview_id is not None:
+        preview = db.scalar(
+            select(LiveDiagnosticPreview)
+            .where(
+                LiveDiagnosticPreview.id == smoke_preview_id,
+                LiveDiagnosticPreview.user_id == user.id,
+            )
+            .with_for_update()
+        )
+        if preview is None:
+            raise LookupError("Diagnostic preview not found.")
+        if _active_administrator(db, user.id) is None:
+            raise PermissionError("An active administrator is required.")
+        if preview.accepted_suite_id:
+            existing = owned_diagnostic_run(db, run_id=preview.accepted_suite_id, user_id=user.id)
+            if (
+                existing.suite_version != SUITE
+                or existing.submission_key != f"smoke:{preview.id}"
+                or existing.approval_digest != preview.approval_digest
+                or existing.credential_bindings_json != preview.bindings_json
+            ):
+                raise ValueError("The accepted preview does not match the original smoke suite.")
+            return existing
+        preview = require_current_preview(
+            db, preview_id=preview.id, user_id=user.id, settings=settings
+        )
+        bindings = json.loads(preview.bindings_json)
+        if (
+            preview.status != "accepted"
+            or preview.provider != "postgres"
+            or preview.scenario_id != SCENARIO
+            or not manifest_matches(bindings)
+            or bindings.get("execution_mode") != ("demo" if settings.is_demo_mode else "live")
+            or bindings["limits"]["rows"] < MANIFEST["rows"]
+            or bindings["limits"]["bytes"] < MANIFEST["bytes"]
+            or settings.pipeline_max_source_bytes < MANIFEST["bytes"]
+        ):
+            raise ValueError(
+                "Create and accept a current PostgreSQL smoke preview with sufficient limits."
+            )
+        approval = next(
+            item for item in scratch_approvals(settings) if item.approval_id == preview.approval_id
+        )
+        submission_key = f"smoke:{preview.id}"
     submission_key = submission_key or str(uuid.uuid4())
     existing = db.scalar(
         select(LiveDiagnosticRun).where(
@@ -361,7 +420,7 @@ def create_diagnostic_run(
         {"key": "deployment.spool", "label": "Private transfer storage", "status": "pending"},
         {"key": "deployment.schema", "label": "Database schema", "status": "pending"},
     ]
-    for provider in PROVIDER_LABELS:
+    for provider in ("postgres",) if preview is not None else PROVIDER_LABELS:
         enabled = provider != "databricks" or settings.pipeline_enable_databricks
         connection_label = (
             "Databricks management API and compute visibility"
@@ -394,7 +453,16 @@ def create_diagnostic_run(
             }
         )
     planned_checks[0]["report_gates"] = report_gates(settings)
+    if preview is not None:
+        planned_checks.append(
+            {"key": CHECK, "label": "CSV to PostgreSQL smoke transfer", "status": "pending"}
+        )
     run = LiveDiagnosticRun(
+        id=str(uuid.uuid4()),
+        suite_version=SUITE if preview is not None else "readiness-v1",
+        approval_digest=preview.approval_digest if preview is not None else None,
+        approval_snapshot_json=approval.model_dump_json() if approval is not None else "{}",
+        credential_bindings_json=preview.bindings_json if preview is not None else "{}",
         user_id=user.id,
         app_version=APP_VERSION,
         status="queued",
@@ -406,6 +474,9 @@ def create_diagnostic_run(
     )
     db.add(run)
     try:
+        if preview is not None:
+            db.flush()
+            preview.accepted_suite_id = run.id
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -666,6 +737,7 @@ def prepare_diagnostic_child(
             preview_id=preview_id,
             user_id=run.user_id,
             settings=authority,
+            allow_expired_linked_run=run.suite_version == "csv-postgres-smoke-v1",
         )
         if preview.status != "accepted" or preview.accepted_suite_id not in {None, run.id}:
             raise ValueError("Accept an unexpired preview before dispatching its transfer.")
@@ -849,6 +921,7 @@ def dispatch_diagnostic_child(
             preview_id=child.preview_id,
             user_id=run.user_id,
             settings=authority,
+            allow_expired_linked_run=run.suite_version == "csv-postgres-smoke-v1",
         )
         if preview.status != "accepted" or preview.accepted_suite_id not in {None, run.id}:
             raise ValueError("The accepted diagnostic preview is already linked elsewhere.")
@@ -1111,6 +1184,32 @@ def _finish_waiting_diagnostic_child(
     if child_result.rowcount != 1:
         db.rollback()
         return False
+    if (
+        child.check_key == "diagnostic.transfer.csv_postgres_smoke"
+        and child_state in {"failed", "cancelled"}
+        and child.pipeline_run_id is None
+        and db.scalar(
+            select(PipelineRun.id)
+            .where(
+                PipelineRun.user_id == child.user_id,
+                PipelineRun.idempotency_token == child.idempotency_token,
+            )
+            .limit(1)
+        )
+        is None
+    ):
+        # A fenced, abandoned dispatch with no durable child never acquired the
+        # write. Release only its planned resource, never an uncertain creation.
+        db.execute(
+            update(LiveDiagnosticResource)
+            .where(
+                LiveDiagnosticResource.run_id == child.run_id,
+                LiveDiagnosticResource.check_key == child.check_key,
+                LiveDiagnosticResource.preview_id == child.preview_id,
+                LiveDiagnosticResource.state == "planned",
+            )
+            .values(state="failed", cleanup_status="not_started")
+        )
     if child_state == "uncertain":
         _record_uncertain_diagnostic_target(
             db,
@@ -1131,6 +1230,11 @@ def _finish_waiting_diagnostic_child(
             *(
                 [LiveDiagnosticRun.lease_expires_at > now]
                 if expected_parent[0] == "running"
+                else [
+                    LiveDiagnosticRun.lease_expires_at == expected_parent[3],
+                    LiveDiagnosticRun.lease_expires_at > now,
+                ]
+                if expected_parent[3] is not None
                 else [LiveDiagnosticRun.lease_expires_at.is_(None)]
             ),
         )
@@ -1228,6 +1332,13 @@ def _record_uncertain_diagnostic_target(
 
     identity = _diagnostic_resource_identity(pipeline, connection_identity)
     preview = db.get(LiveDiagnosticPreview, child.preview_id) if child.preview_id else None
+    if (
+        child.check_key == "diagnostic.transfer.csv_postgres_smoke"
+        and preview is not None
+        and preview.user_id == child.user_id
+        and preview.accepted_suite_id == child.run_id
+    ):
+        identity = preview.resource_identity
     existing = db.scalar(
         select(LiveDiagnosticResource).where(
             LiveDiagnosticResource.run_id == child.run_id,
@@ -1324,7 +1435,7 @@ def _terminal_diagnostic_child_result(
     return None
 
 
-def reconcile_diagnostic_children(db: Session) -> bool:
+def reconcile_diagnostic_children(db: Session, settings: Settings | None = None) -> bool:
     """Reconcile child runs and parent progress atomically at terminal outcomes."""
     child_ids = db.scalars(
         select(LiveDiagnosticChild.id)
@@ -1554,6 +1665,75 @@ def reconcile_diagnostic_children(db: Session) -> bool:
 
         terminal_result = _terminal_diagnostic_child_result(pipeline_run)
         if terminal_result is not None:
+            from app.services.diagnostic_smoke_fixture import CHECK
+
+            if child.check_key == CHECK:
+                from app.config import get_settings
+                from app.services.diagnostic_smoke import settle_smoke
+
+                if (
+                    run.status == "waiting_child"
+                    and run.worker_token
+                    and run.lease_expires_at
+                    and run.lease_expires_at > utcnow()
+                ):
+                    continue
+                # Only settle once the original dispatch lease is released.
+                if (
+                    run.status == "running"
+                    and run.lease_expires_at
+                    and run.lease_expires_at > utcnow()
+                ):
+                    continue
+                settlement_token = str(uuid.uuid4())
+                result = execute_dml(
+                    db,
+                    update(LiveDiagnosticRun)
+                    .where(
+                        LiveDiagnosticRun.id == run.id,
+                        LiveDiagnosticRun.status == run.status,
+                        LiveDiagnosticRun.worker_token == run.worker_token,
+                        LiveDiagnosticRun.lease_expires_at == run.lease_expires_at,
+                    )
+                    .values(
+                        status="waiting_child",
+                        worker_token=settlement_token,
+                        lease_expires_at=utcnow() + timedelta(seconds=RUN_LEASE_SECONDS),
+                    ),
+                )
+                if result.rowcount != 1:
+                    db.rollback()
+                    continue
+                db.commit()
+                db.refresh(run)
+                try:
+                    with _diagnostic_heartbeat(run.id, settlement_token, status="waiting_child"):
+                        try:
+                            terminal_result = settle_smoke(
+                                db,
+                                run,
+                                child,
+                                pipeline_run,
+                                settings or get_settings(),
+                                settlement_token=settlement_token,
+                            )
+                        finally:
+                            # All phase writes are committed inside their fences; release
+                            # any read/row locks before joining the heartbeat thread.
+                            db.rollback()
+                except SmokeSettlementLeaseLost:
+                    db.rollback()
+                    continue
+                db.refresh(run)
+                db.refresh(child)
+                if (
+                    run.status != "waiting_child"
+                    or run.worker_token != settlement_token
+                    or run.lease_expires_at is None
+                    or run.lease_expires_at <= utcnow()
+                ):
+                    db.rollback()
+                    continue
             child_state, check_status, check_code, details = terminal_result
             hold_pipeline = (
                 db.get(PipelineDefinition, child.pipeline_definition_id)
@@ -1657,12 +1837,10 @@ def require_diagnostic_target_available(
     if db.scalar(resource_query.limit(1)) is not None:
         raise ValueError("The diagnostic target is held for reconciliation.")
 
-    preview_query = select(LiveDiagnosticPreview.id).where(
-        LiveDiagnosticPreview.provider == provider,
-        LiveDiagnosticPreview.resource_identity == resource_identity,
-        LiveDiagnosticPreview.status.in_({"previewed", "accepted"}),
-        LiveDiagnosticPreview.expires_at > utcnow(),
-        LiveDiagnosticPreview.accepted_suite_id.is_(None),
+    from app.services.diagnostic_scratch import reserved_preview_query
+
+    preview_query = reserved_preview_query(resource_identity).where(
+        LiveDiagnosticPreview.provider == provider
     )
     if exclude_preview_id:
         preview_query = preview_query.where(LiveDiagnosticPreview.id != exclude_preview_id)
@@ -1699,6 +1877,12 @@ def resolve_diagnostic_resource(
     )
     if resource is None:
         raise LookupError("Diagnostic resource not found.")
+    if resource.check_key == "diagnostic.transfer.csv_postgres_smoke":
+        suite = db.get(LiveDiagnosticRun, resource.run_id)
+        if suite is not None and suite.status in ACTIVE_DIAGNOSTIC_STATUSES:
+            raise ValueError(
+                "Wait until the smoke diagnostic finishes before resolving its resource."
+            )
     if resource.state in {
         "planned",
         "creating",
@@ -1776,6 +1960,24 @@ def prune_diagnostic_history(
         )
         if unresolved_resource is not None or unresolved_child is not None:
             continue
+        child_run_ids = select(LiveDiagnosticChild.pipeline_run_id).where(
+            LiveDiagnosticChild.run_id == run.id,
+            LiveDiagnosticChild.pipeline_run_id.is_not(None),
+        )
+        definition_ids = select(PipelineDefinition.id).where(
+            PipelineDefinition.diagnostic_suite_id == run.id
+        )
+        db.execute(
+            update(PipelineRun)
+            .where(
+                PipelineRun.user_id == run.user_id,
+                or_(
+                    PipelineRun.id.in_(child_run_ids),
+                    PipelineRun.pipeline_definition_id.in_(definition_ids),
+                ),
+            )
+            .values(is_diagnostic=True)
+        )
         db.delete(run)
         removed += 1
     stale_previews = db.scalars(
@@ -1786,6 +1988,34 @@ def prune_diagnostic_history(
     ).all()
     for preview in stale_previews:
         db.delete(preview)
+    db.flush()
+    from app.models import PipelineUpload
+
+    for upload in db.scalars(
+        select(PipelineUpload).where(
+            PipelineUpload.storage_key.like("diagnostic-smoke:%"),
+            PipelineUpload.created_at < cutoff,
+        )
+    ):
+        if (
+            db.scalar(
+                select(PipelineDefinition.id)
+                .where(PipelineDefinition.source_upload_id == upload.id)
+                .limit(1)
+            )
+            is not None
+        ):
+            continue
+        if (
+            db.scalar(
+                select(PipelineRun.id)
+                .where(PipelineRun.definition_snapshot_json.contains(upload.id))
+                .limit(1)
+            )
+            is not None
+        ):
+            continue
+        db.delete(upload)
     db.commit()
     return removed
 
@@ -1892,7 +2122,7 @@ def process_pending_diagnostic_runs(runtime) -> bool:
     with runtime.context():
         with runtime.sessions() as db:
             reconcile_stale_diagnostic_runs(db)
-            reconcile_diagnostic_children(db)
+            reconcile_diagnostic_children(db, runtime.execution_settings)
             run = deployment_diagnostic_run(db)
             run_id = run.id if run is not None and run.status == "queued" else None
         if run_id is None:
@@ -2029,7 +2259,7 @@ def diagnostic_run_status(run: LiveDiagnosticRun) -> str:
 def _diagnostic_run_status(checks: list[dict[str, object]]) -> str:
     if any(item.get("status") == "failed" for item in checks):
         return "completed_with_failures"
-    if checks and all(item.get("status") in {"passed", "disabled"} for item in checks):
+    if checks and all(item.get("status") in {"passed", "succeeded", "disabled"} for item in checks):
         return "succeeded"
     return "completed_with_gaps"
 
@@ -2127,7 +2357,7 @@ def _finish_diagnostic_worker(run_id: str, worker_token: str, status: str, code:
 
 
 def _heartbeat_diagnostic_lease(
-    sessions: Callable[[], Session], run_id: str, worker_token: str
+    sessions: Callable[[], Session], run_id: str, worker_token: str, *, status: str = "running"
 ) -> bool:
     with sessions() as db:
         now = utcnow()
@@ -2136,7 +2366,7 @@ def _heartbeat_diagnostic_lease(
             update(LiveDiagnosticRun)
             .where(
                 LiveDiagnosticRun.id == run_id,
-                LiveDiagnosticRun.status == "running",
+                LiveDiagnosticRun.status == status,
                 LiveDiagnosticRun.worker_token == worker_token,
                 LiveDiagnosticRun.lease_expires_at > now,
             )
@@ -2147,7 +2377,9 @@ def _heartbeat_diagnostic_lease(
 
 
 @contextmanager
-def _diagnostic_heartbeat(run_id: str, worker_token: str) -> Iterator[None]:
+def _diagnostic_heartbeat(
+    run_id: str, worker_token: str, *, status: str = "running"
+) -> Iterator[None]:
     # Capture the admitted runtime's factory before crossing the thread boundary.
     sessions = current_session_factory()
     stopped = threading.Event()
@@ -2155,7 +2387,12 @@ def _diagnostic_heartbeat(run_id: str, worker_token: str) -> Iterator[None]:
     def renew() -> None:
         while not stopped.wait(RUN_HEARTBEAT_SECONDS):
             try:
-                if not _heartbeat_diagnostic_lease(sessions, run_id, worker_token):
+                alive = (
+                    _heartbeat_diagnostic_lease(sessions, run_id, worker_token)
+                    if status == "running"
+                    else _heartbeat_diagnostic_lease(sessions, run_id, worker_token, status=status)
+                )
+                if not alive:
                     return
             except Exception as exc:
                 log.error(
@@ -2229,7 +2466,9 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
 
         # Spool/schema checks can be recovered independently; the helper reads the refreshed
         # persisted state before deciding whether more work is needed.
-        for provider in PROVIDER_LABELS:
+        from app.services.diagnostic_smoke_fixture import SUITE
+
+        for provider in ("postgres",) if run.suite_version == SUITE else PROVIDER_LABELS:
             if provider == "databricks" and not settings.pipeline_enable_databricks:
                 continue
             user = _active_administrator(db, run.user_id)
@@ -2665,8 +2904,116 @@ def _run_diagnostic_checks(run_id: str, settings: Settings, worker_token: str) -
                     if provider == "databricks"
                     else "catalog_available",
                 )
+        if run.suite_version == SUITE:
+            from app.services.diagnostic_smoke_fixture import CHECK
+
+            if _diagnostic_check(run, CHECK).get("status") in {"pending", "running"}:
+                if not _dispatch_smoke(db, run, settings):
+                    return
         checks = json.loads(run.checks_json)
         _finish_run(db, run, _diagnostic_run_status(checks))
+
+
+def _dispatch_smoke(db: Session, run: LiveDiagnosticRun, settings: Settings) -> bool:
+    """Dispatch one approved fixture through the existing durable pipeline queue."""
+    from app.domain.locators import CsvUploadLocator
+    from app.services.diagnostic_scratch import require_current_preview
+    from app.services.diagnostic_smoke_fixture import CHECK, materialize, validate_upload
+    from app.services.pipeline_runs import enqueue_run, snapshot_from_definition
+    from app.worker import _credentials_for
+
+    if any(
+        item.get("status") != "passed"
+        for item in json.loads(run.checks_json)
+        if item.get("key") != CHECK
+    ):
+        _record_check(db, run, CHECK, "blocked", "transfer_prerequisite_failed")
+        return True
+    try:
+        preview = db.scalar(
+            select(LiveDiagnosticPreview).where(
+                LiveDiagnosticPreview.accepted_suite_id == run.id,
+                LiveDiagnosticPreview.user_id == run.user_id,
+            )
+        )
+        if preview is None or run.mode != ("demo" if settings.is_demo_mode else "live"):
+            raise ValueError("Missing smoke preview or changed deployment mode.")
+        preview = require_current_preview(
+            db,
+            preview_id=preview.id,
+            user_id=run.user_id,
+            settings=settings,
+            allow_expired_linked_run=True,
+        )
+        user = _active_administrator(db, run.user_id)
+        if user is None:
+            raise DiagnosticAdministratorUnavailable()
+        definition = materialize(db, run, preview)
+        snapshot = snapshot_from_definition(definition)
+        if not isinstance(snapshot.source, CsvUploadLocator):
+            raise ValueError("Invalid smoke fixture.")
+        validate_upload(db, suite_id=run.id, user_id=run.user_id, locator=snapshot.source)
+        csv_credentials = _credentials_for(
+            db, settings, user=user, provider="csv", snapshot=snapshot
+        )
+        from app.connectors.registry import object_schema_inspector_for
+
+        csv_schema = object_schema_inspector_for("csv").inspect_object(
+            csv_credentials, snapshot.source
+        )
+        bindings = json.loads(preview.bindings_json)
+        expected = (
+            bindings["destination_secret_id"],
+            datetime.fromisoformat(bindings["destination_revision"]),
+        )
+        catalog = UserCatalog(
+            db,
+            settings,
+            user,
+            cache_enabled=False,
+            allow_compute_start=False,
+            require_administrator=True,
+            expected_credential_identity=expected,
+            credential_resolver=_diagnostic_catalog_credential_resolver(
+                db, settings, user, "postgres", run.id, expected
+            ),
+        )
+        pipeline_run = dispatch_diagnostic_child(
+            db,
+            run=run,
+            check_key=CHECK,
+            pipeline=definition,
+            catalog=catalog,
+            csv_source_schema=csv_schema,
+            preview_id=preview.id,
+            settings=settings,
+            enqueue=lambda child_id, token, worker_token: enqueue_run(
+                db,
+                user=user,
+                pipeline=definition,
+                snapshot=snapshot,
+                idempotency_token=token,
+                diagnostic_child_id=child_id,
+                diagnostic_worker_token=worker_token,
+                diagnostic_settings=settings,
+            ),
+        )
+        # Dispatch transitions the suite to waiting_child; blocked preflight also yields.
+        return pipeline_run is None and run.status == "running"
+    except (
+        DiagnosticCredentialsStale,
+        ValueError,
+        LookupError,
+        PermissionError,
+        ConnectorError,
+    ) as exc:
+        db.rollback()
+        if run.status != "running":
+            return False
+        _record_check(
+            db, run, CHECK, "blocked", "transfer_fixture_or_preview_invalid", exception=exc
+        )
+        return True
 
 
 def _check_spool(db: Session, run: LiveDiagnosticRun, settings: Settings) -> None:

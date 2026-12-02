@@ -19,3 +19,7 @@ class DiagnosticCredentialsStale(ConnectorError):
             "The saved connection changed during this diagnostic check.",
             retryable=False,
         )
+
+
+class SmokeSettlementLeaseLost(RuntimeError):
+    """The current supervisor no longer owns the smoke readback/cleanup phase."""

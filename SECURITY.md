@@ -970,11 +970,15 @@ eavesdropping, injection, and replay.
 
 **Status:** Versioned schema control implemented; production operation is a deployment control.
 
-**Decision:** Twenty-seven ordered Alembic revisions, through `0027_queue_notifications`,
-create the account/session/credential baseline and the current catalog, connection-readiness,
-pipeline, reconciliation, metric-provenance, and sensitive-data review schemas. Revisions 0022–0023
-add durable Databricks compute/publication and startup-deferral state; 0024–0025 add then remove BCC
-storage; 0026 adds advisory token-expiry metadata; 0027 adds PostgreSQL queue notifications.
+**Decision:** Ordered Alembic revisions create the account/session/credential baseline and the
+catalog, connection-readiness, pipeline, reconciliation, metric-provenance, and sensitive-data
+review schemas. Revisions 0022–0023 add durable Databricks compute/publication and startup-deferral
+state; 0024–0025 add then remove BCC storage; 0026 adds advisory token-expiry metadata; 0027 adds
+PostgreSQL queue notifications. Subsequent revisions 0028–0031 add owner-scoped diagnostic history,
+durable suite and scratch tracking, destination identity and approved previews. The working-tree head
+`0032_diag_run_origin` preserves administrator-only diagnostic child authorization after suite
+retention. See the [schema migration guide](migrations/README.md) for the current revision table.
+This implementation update does not supersede the historical security review's dated acceptance evidence.
 Migration 0021 adds saved guardrail actions and run findings and strips legacy cell examples from recognized
 persisted run-schema manifests and schema-cache payloads. This scrub does not sanitize historical
 backups, raw CSV uploads, or external logs; their retention and disposal remain deployment controls.

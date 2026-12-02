@@ -209,6 +209,112 @@ class PostgresConnector(DiagnosticScratchCleaner):
         finally:
             conn.close()
 
+    def read_smoke_fixture(
+        self,
+        credentials,
+        locator: Locator,
+        *,
+        expected_identity: str,
+        max_rows: int,
+        max_bytes: int,
+    ) -> dict[str, object]:
+        """Read only the confirmed, bounded diagnostic target; retain facts, not rows."""
+        from app.services.diagnostic_smoke_fixture import COLUMNS, EXPECTED, mismatch_reason
+
+        if not isinstance(locator, PostgresTableLocator) or max_rows < len(EXPECTED):
+            raise ConnectorError(
+                TransferErrorCode.PERMISSION_DENIED, "Invalid smoke readback bounds."
+            )
+        relation = sql.Identifier(locator.schema_name, locator.table)
+        conn = connect(credentials, self.settings)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                cursor.execute("SET LOCAL statement_timeout = '10s'")
+                cursor.execute("SET LOCAL lock_timeout = '5s'")
+                cursor.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(relation))
+                cursor.execute(
+                    """SELECT c.oid::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                    WHERE n.nspname=%s AND c.relname=%s AND c.relkind='r'""",
+                    (locator.schema_name, locator.table),
+                )
+                identity = cursor.fetchone()
+                if identity is None or f"postgres-oid:{identity[0]}" != expected_identity:
+                    raise ConnectorError(
+                        TransferErrorCode.DESTINATION_CONFLICT,
+                        "The published scratch identity is unavailable.",
+                    )
+                cursor.execute(
+                    """SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull
+                    FROM pg_attribute a WHERE a.attrelid=%s::oid AND a.attnum>0 AND NOT a.attisdropped
+                    ORDER BY a.attnum""",
+                    (identity[0],),
+                )
+                schema = cursor.fetchall()
+                expected_schema = [
+                    ("id", "bigint", True),
+                    ("label", "text", False),
+                    ("units", "bigint", False),
+                    ("amount", "numeric(5,2)", False),
+                    ("active", "boolean", False),
+                    ("note", "text", False),
+                ]
+                cursor.execute(
+                    "SELECT conkey FROM pg_constraint WHERE conrelid=%s::oid AND contype='p'",
+                    (identity[0],),
+                )
+                schema_match = schema == expected_schema and cursor.fetchall() == [([1],)]
+                if not schema_match:
+                    return {
+                        "diagnostic_readback_state": "mismatch",
+                        "diagnostic_schema_match": False,
+                        "diagnostic_readback_reason": "readback_schema_mismatch",
+                    }
+                cols = sql.SQL(",").join(sql.Identifier(c) for c in COLUMNS)
+                cursor.execute(
+                    sql.SQL(
+                        "SELECT count(*),coalesce(sum(coalesce(octet_length(label),0)+coalesce(octet_length(note),0)+64),0) FROM (SELECT {} FROM {} LIMIT %s) AS bounded"
+                    ).format(cols, relation),
+                    (len(EXPECTED) + 1,),
+                )
+                measured = cursor.fetchone()
+                if measured is None:
+                    raise ConnectorError(
+                        TransferErrorCode.PROVIDER_UNAVAILABLE,
+                        "The smoke readback was unavailable.",
+                    )
+                count, size = measured
+                if count > len(EXPECTED):
+                    return {
+                        "diagnostic_readback_state": "mismatch",
+                        "diagnostic_schema_match": True,
+                        "diagnostic_row_overflow": True,
+                        "diagnostic_readback_reason": "readback_extra_rows",
+                    }
+                if size > max_bytes:
+                    return {
+                        "diagnostic_readback_state": "incomplete",
+                        "diagnostic_schema_match": True,
+                        "destination_rows_after": int(count),
+                        "diagnostic_readback_reason": "readback_byte_limit_exceeded",
+                    }
+                cursor.execute(
+                    sql.SQL("SELECT {} FROM {} LIMIT %s").format(cols, relation),
+                    (min(max_rows, len(EXPECTED)),),
+                )
+                reason = mismatch_reason(cursor.fetchall())
+                return {
+                    "diagnostic_readback_state": "verified" if reason is None else "mismatch",
+                    "diagnostic_schema_match": True,
+                    "diagnostic_values_match": reason is None,
+                    "destination_rows_after": int(count),
+                    **({"diagnostic_readback_reason": reason} if reason else {}),
+                }
+        except psycopg.Error as exc:
+            raise _postgres_connector_error(exc, operation="diagnostic readback") from None
+        finally:
+            conn.close()
+
     def preflight_diagnostic_target(self, credentials, locator: Locator) -> dict[str, bool]:
         """Check exact schema usage, name availability, and CREATE privilege in one query."""
         if not isinstance(locator, PostgresTableLocator):
@@ -866,6 +972,12 @@ class PostgresConnector(DiagnosticScratchCleaner):
         finally:
             conn.close()
 
+    def prepare_diagnostic_destination(self, credentials, locator, schema, write_policy, *, run_id):
+        """Use the ordinary writer with a strict create-only scratch contract."""
+        return self.prepare_destination(
+            credentials, locator, schema, write_policy, run_id=run_id, diagnostic_create_only=True
+        )
+
     def prepare_destination(
         self,
         credentials,
@@ -874,10 +986,20 @@ class PostgresConnector(DiagnosticScratchCleaner):
         write_policy: WritePolicy,
         *,
         run_id: str,
+        diagnostic_create_only: bool = False,
     ) -> LoadSession:
         if not isinstance(locator, PostgresTableLocator):
             raise ConnectorError(
                 TransferErrorCode.DESTINATION_NOT_FOUND, "PostgreSQL locator is invalid."
+            )
+        if diagnostic_create_only and (
+            not isinstance(write_policy, PostgresReplacePolicy)
+            or write_policy.schema_policy != "require_compatible"
+            or schema.removed_columns
+        ):
+            raise ConnectorError(
+                TransferErrorCode.PERMISSION_DENIED,
+                "The diagnostic writer requires a create-only scratch table.",
             )
         staging = f"dm_stage_{run_id.replace('-', '')[:12]}"
         columns = [column.name for column in schema.columns]
@@ -936,7 +1058,13 @@ class PostgresConnector(DiagnosticScratchCleaner):
                     isinstance(write_policy, PostgresReplacePolicy)
                     and write_policy.schema_policy == "recreate"
                 )
-                if not recreates_schema:
+                if diagnostic_create_only:
+                    cursor.execute(
+                        sql.SQL("CREATE TABLE {} ({})").format(
+                            sql.Identifier(locator.schema_name, locator.table), col_defs
+                        )
+                    )
+                if not recreates_schema and not diagnostic_create_only:
                     cursor.execute(
                         """
                         SELECT column_name, is_generated, is_identity, identity_generation,
@@ -1000,11 +1128,12 @@ class PostgresConnector(DiagnosticScratchCleaner):
                         destination_exists = bool(destination_row[0])
                         if destination_exists:
                             _validate_destination_column_casts(cursor, locator, transferable_schema)
-                cursor.execute(
-                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
-                        sql.Identifier(locator.schema_name)
+                if not diagnostic_create_only:
+                    cursor.execute(
+                        sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
+                            sql.Identifier(locator.schema_name)
+                        )
                     )
-                )
                 if recreates_schema:
                     # Build the complete replacement without touching the live
                     # table. finalize() performs the destructive swap atomically.
@@ -1014,11 +1143,12 @@ class PostgresConnector(DiagnosticScratchCleaner):
                         )
                     )
                 else:
-                    cursor.execute(
-                        sql.SQL("CREATE TABLE IF NOT EXISTS {} ({})").format(
-                            sql.Identifier(locator.schema_name, locator.table), col_defs
+                    if not diagnostic_create_only:
+                        cursor.execute(
+                            sql.SQL("CREATE TABLE IF NOT EXISTS {} ({})").format(
+                                sql.Identifier(locator.schema_name, locator.table), col_defs
+                            )
                         )
-                    )
                     cursor.execute(
                         "SELECT column_name, data_type FROM information_schema.columns "
                         "WHERE table_schema = %s AND table_name = %s "
@@ -1115,6 +1245,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
             staging_name=staging,
             columns=writable_columns,
             metadata={
+                "diagnostic_create_only": "true" if diagnostic_create_only else "",
                 "staging_sequence": staging_sequence,
                 "override_identity": "true" if override_identity else "",
                 "supplied_sequence_columns": json.dumps(supplied_sequence_columns),
@@ -1190,7 +1321,10 @@ class PostgresConnector(DiagnosticScratchCleaner):
                     _advance_owned_sequences(
                         cursor, locator, load_session.staging_name, supplied_sequence_columns
                     )
-                if isinstance(policy, PostgresAppendPolicy):
+                if (
+                    isinstance(policy, PostgresAppendPolicy)
+                    or load_session.metadata.get("diagnostic_create_only") == "true"
+                ):
                     cursor.execute(
                         sql.SQL("INSERT INTO {} ({}){} SELECT {} FROM {}").format(
                             dest, columns, identity_override, columns, stage

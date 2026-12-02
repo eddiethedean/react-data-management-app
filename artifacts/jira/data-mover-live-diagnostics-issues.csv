@@ -116,29 +116,43 @@ Acceptance criteria
 - Synthetic sensitive values never appear in any report output; unknown fields are ignored or represented by fixed unavailable evidence.
 - Safe run/check/child references map to the correct owned run and audit/log evidence.
 - All focused and repository tests and CI pass. Record actual Connect administrator sharing acceptance separately; no live data or credentials are used in development.","","2h 30m"
-"2026-11-16","Story","LD-5","Data Mover: Run and verify the CSV to PostgreSQL smoke transfer","","CDO-5030","As an administrator, I want to run a small real transfer and verify the resulting rows so I can distinguish connection health from a working pipeline.
+"2026-11-16","Story","CDO-5054","Data Mover: Run and verify the CSV to PostgreSQL smoke transfer","","CDO-5030","As an administrator, I want to launch one operator-approved synthetic CSV to PostgreSQL smoke transfer and verify the actual destination values so I can distinguish connection health from a working pipeline.
 
 Rollout: 2 · Verified smoke transfer
-Dependencies: CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), CDO-5047 (LD-4)","- The scenario aborts before writing when fixture identity or schema differs from the approved manifest.
-- An administrator can start the scenario from the mounted UI. The child run records actual stage, impact, and terminal state.
-- Correct values pass. A mismatch fails, missing read permission records incomplete verification, and a cleanup failure does not erase transfer evidence.
-- The evidence distinguishes live operator observations from isolated recovery evidence and links to the relevant support references.",""
-"2026-11-16","Task","LD-5-T01","Data Mover: Build the versioned CSV and PostgreSQL fixtures","","LD-5","Define deterministic inputs, expected rows and schemas, expected target states, and fixture version checks.
+Dependencies: CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), CDO-5047 (LD-4)
+Delivery boundary: one fixed six-row fixture, one fresh approved scratch table, normal pipeline execution, exact bounded readback and cleanup evidence. Other providers, existing-target write policies and the full type/guardrail matrix remain deferred to LD-6/LD-7.","- An active administrator can review and launch the current accepted PostgreSQL preview under the Connect mount. Readiness-only checks and non-PostgreSQL previews remain unchanged.
+- A fixed versioned fixture and independently defined expected schema/rows bind to one owner/suite-scoped executable upload and exact approved target. Invalid fixture, approval, credential revision, limits, or occupied target blocks before mutation.
+- The normal durable queue and worker execute at most one child/write per accepted preview. Progress, cancellation, reopen/recovery and destination impact use persisted evidence; ambiguous publication retains the target hold.
+- Correct values and schema pass; matching counts alone cannot pass. Mismatch fails; missing read permission or incomplete observation remains unverified. Cleanup/identity/reconciliation outcome is separate and cannot erase verification evidence.
+- The sanitized report gives stable suite/child references, measured counts and safe failure/verification/cleanup facts without exposing credentials, rows or provider locators. Local/CI isolated PostgreSQL and NIPR operator acceptance are recorded separately.",""
+"2026-11-16","Task","LD-5-T01","Data Mover: Build the versioned CSV and PostgreSQL fixtures","","CDO-5054","Freeze the built-in csv-smoke-v1 / ld3-synthetic-v1 version 1 six-row CSV, byte checksum, typed expected rows and normalized PostgreSQL schema (integer key, text, signed integer, fixed-scale decimal, boolean and nullable note). Bind that manifest and limits to current PostgreSQL previews. Materialize one owner/suite/check-bound ordinary CsvUploadLocator through existing CSV upload and inspection, validating actual bytes, type/schema, ownership, checksum and snapshot binding at dispatch/claim. Keep generated artifacts separate from ordinary routes, reuse them on retry and prune only after evidence retention.
 
-Done when: The scenario aborts before writing when fixture identity or schema differs from the approved manifest.","","2h 15m"
-"2026-11-16","Task","LD-5-T02","Data Mover: Run CSV to PostgreSQL using the normal pipeline","","LD-5","Build the scratch pipeline definition, queue it with existing preflight and worker services, and show progress and worker claim.
+Acceptance criteria
+- Deterministic payload and independently specified typed expected state are tested; IDs/version/bytes cannot drift silently.
+- Missing or changed executable fixture binding, unrelated upload, schema mismatch or exceeded approval/app limits prevents writes. Legacy previews require a new executable preview.
+- The same logical scenario materializes one fixture; ordinary CSV uploads and historical preview/report behavior are preserved.","","2h 15m"
+"2026-11-16","Task","LD-5-T02","Data Mover: Run CSV to PostgreSQL using the normal pipeline","","CDO-5054","Add an explicit mounted admin/owner/CSRF launch action for a current accepted PostgreSQL preview. Atomically admit one versioned smoke suite and bind its preview/submission, then use the existing supervisor, normal pipeline preflight, hidden generated definition, durable dispatch intent, target resource ledger, idempotent enqueue and worker. Enforce create-only publication into the approved existing scratch schema at the writer boundary, not merely in preview; no existing table can be replaced. Check role, revision, approval, route/writer gates, runtime bounds and holds before work. Preserve progress, cancellation and recovery without starting unrelated providers.
 
-Done when: An administrator can start the scenario from the mounted UI. The child run records actual stage, impact, and terminal state.","","2h 30m"
-"2026-11-16","Task","LD-5-T03","Data Mover: Compare PostgreSQL readback and clean up","","LD-5","Read back within fixed limits and compare typed values, counts, and schema in memory. Use the resource ledger for cleanup.
+Acceptance criteria
+- Admin sees exact intent, caps and cleanup before explicit launch; invalid/unsupported/busy/stale/expired requests do not write. Normal readiness remains available.
+- Duplicate launches and interrupted dispatch resolve to one suite/fixture/definition/child; a new attempt requires a fresh preview. Worker stages and actual impact are visible.
+- Existing or concurrently occupied targets block safely; ordinary pipeline writes are unaffected. Cancellation or uncertain publication cannot produce a duplicate write or erase the hold.","","2h 30m"
+"2026-11-16","Task","LD-5-T03","Data Mover: Compare PostgreSQL readback and clean up","","CDO-5054","After the ordinary pipeline publishes, revalidate ownership/approval/credentials and the recorded exact relation identity; perform bounded, consistent PostgreSQL readback before cleanup. Compare the complete key set, row values/types, decimals, nulls, counts and normalized schema/constraints with the fixture. Persist safe typed readback state and facts separately from child status and destination impact, and extend report-v1. Use the existing resource ledger and identity-checked cleanup for confirmed created targets; retain unresolved obligations. Ensure the supervisor does not finalize on child success before verification and cleanup evidence settles, and recovery never repeats the write.
 
-Done when: Correct values pass. A mismatch fails, missing read permission records incomplete verification, and a cleanup failure does not erase transfer evidence.","","3h 15m"
-"2026-11-16","Task","LD-5-T04","Data Mover: Prove the smoke path and recovery on Connect","","LD-5","Run the fixture with operator-approved credentials and record sanitized evidence for start, reopen, cancel, and restart. Use isolated fault injection for an uncertain write.
+Acceptance criteria
+- Exact six-row match verifies; wrong values, keys, counts or schema fail even when counters agree. Read denied/limited/unavailable is incomplete, not verified or zero.
+- Automatic cleanup confirms removal of only the created target; manual/failed/uncertain cleanup preserves a visible hold. Cleanup never overwrites readback evidence.
+- Restart between publish, readback and cleanup settles the existing child when safe or records unresolved evidence. Reopened UI, support report and copied/downloaded text agree; no raw rows, credentials or locators are exported.","","3h 15m"
+"2026-11-16","Task","LD-5-T04","Data Mover: Prove the smoke path and recovery on Connect","","CDO-5054","Prove the integrated smoke path with unit, isolated real PostgreSQL, durable-worker, mounted HTTP and desktop browser regressions. Cover exact typed values and cleanup, sibling/occupied target preservation, other-owner/role checks, disabled writer, stale preview and credentials, pre-write blocking, duplicate dispatch, cancellation, restart after publish, incomplete readback and identity/cleanup uncertainty. Run the full locked uv CI-quality gate and add the administrator guide, operator scratch setup, support examples and relevant screenshots. On authorized NIPR Posit Connect, record an operator's actual approved smoke run, reopen, share the sanitized report and observe cleanup; exercise cancellation/restart only at safe points with permission and use isolated fault injection for uncertainty.
 
-Done when: The evidence distinguishes live operator observations from isolated recovery evidence and links to the relevant support references.","","2h 30m"
+Acceptance criteria
+- Local and CI tests pass with synthetic credentials and disposable databases; normal readiness, CSV, other routes and historical report behavior regressions pass.
+- Demonstrated safe mounted launch, live progress, recovery, readback, cleanup and report correlation. No duplicate or unintended write.
+- Live operator acceptance is documented separately with safe run/child references and verified/cleanup facts. If access or approval is unavailable, record the specific pending acceptance; do not claim demo/CI proves live NIPR success.","","2h 30m"
 "2026-11-16","Story","LD-6","Data Mover: Expand route and write mode coverage","","CDO-5030","As an administrator, I want to exercise each available direction and write policy so I can isolate provider-specific incompatibilities.
 
 Rollout: 3 · Full coverage
-Dependencies: LD-5","- CSV has no destination cells. Same-provider cases use distinct objects. Disabled, missing, and unsupported combinations remain visible with reasons.
+Dependencies: CDO-5054 (LD-5)","- CSV has no destination cells. Same-provider cases use distinct objects. Disabled, missing, and unsupported combinations remain visible with reasons.
 - Each mode has a distinct expected destination state that detects wrong content, duplicates, or unchanged rows.
 - Replacement preserves a sibling fixture file. Creation follows existing writer and credential checks. Undeletable objects show manual cleanup.
 - Metadata, writer, and startup gates remain authoritative. Existing compute and publication paths supply readiness and reconciliation evidence.
@@ -161,7 +175,7 @@ Done when: A bad fixture, stale schema, missing permission, or disabled writer i
 "2026-11-16","Story","LD-7","Data Mover: Verify data integrity and guardrail behavior","","CDO-5030","As an administrator, I want synthetic cases to prove data integrity and review behavior so a successful row count cannot hide a bad transfer.
 
 Rollout: 3 · Full coverage
-Dependencies: LD-5, LD-6","- Readback comparison detects rounding, timezone drift, invalid casts, and missing batches within provider-specific type contracts.
+Dependencies: CDO-5054 (LD-5), LD-6","- Readback comparison detects rounding, timezone drift, invalid casts, and missing batches within provider-specific type contracts.
 - Expected empty input is distinguished from unsupported or missing files, and destination schema and rows match the scenario.
 - Expected blocks pass only with the right reason and unchanged destination. Allowed runs confirm the expected transformed output without reporting raw values.
 - The result proves whether the boundary was reached and captures the resulting destination impact and cleanup.",""
@@ -180,7 +194,7 @@ Done when: The result proves whether the boundary was reached and captures the r
 "2026-11-16","Story","LD-8","Data Mover: Verify release behavior and document operations","","CDO-5030","As a maintainer, I want repeatable local coverage and live Connect evidence so I can tell which deployment paths are proven.
 
 Rollout: 1–3 · Release acceptance
-Dependencies: CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), CDO-5047 (LD-4), LD-5–LD-7, by release phase","- CI uses synthetic credentials and fixtures and catches unsafe target and report regressions.
+Dependencies: CDO-5031, CDO-5037 (LD-2), CDO-5042 (LD-3), CDO-5047 (LD-4), CDO-5054 (LD-5), LD-6–LD-7, by release phase","- CI uses synthetic credentials and fixtures and catches unsafe target and report regressions.
 - Acceptance evidence confirms no duplicate publish and retention of outstanding obligations.
 - An operator can configure the feature, interpret a blocked case, and match a support reference to internal evidence.
 - Each live claim links to an operator-run report. Local emulator results and unavailable provider scenarios remain distinguishable.",""

@@ -164,6 +164,39 @@ def process_one(
     destination_credentials: dict[str, str] = {}
     try:
         snapshot = parse_snapshot(run.definition_snapshot_json)
+        from app.services.diagnostic_smoke_fixture import CHECK
+
+        generated_definition = (
+            db.get(PipelineDefinition, run.pipeline_definition_id)
+            if run.pipeline_definition_id
+            else None
+        )
+        if generated_definition is not None and generated_definition.diagnostic_check_key == CHECK:
+            owner_child = _diagnostic_child_for_pipeline(db, run)
+            if (
+                owner_child is None
+                or owner_child.check_key != CHECK
+                or owner_child.preview_id is None
+            ):
+                raise ConnectorError(
+                    TransferErrorCode.PERMISSION_DENIED,
+                    "The approved diagnostic child binding is unavailable.",
+                )
+        if snapshot.source_provider == "csv" and snapshot.source_upload_id:
+            from app.models import PipelineUpload
+
+            upload = db.get(PipelineUpload, snapshot.source_upload_id)
+            if upload is not None and (upload.storage_key or "").startswith("diagnostic-smoke:"):
+                owner_child = _diagnostic_child_for_pipeline(db, run)
+                if (
+                    owner_child is None
+                    or owner_child.check_key != CHECK
+                    or upload.storage_key != f"diagnostic-smoke:{owner_child.run_id}"
+                ):
+                    raise ConnectorError(
+                        TransferErrorCode.PERMISSION_DENIED,
+                        "The diagnostic fixture is not available to ordinary pipelines.",
+                    )
         resolve_credentials = credential_resolver or _credentials_for
         source_credentials = resolve_credentials(
             db, settings, user=user, provider=snapshot.source_provider, snapshot=snapshot
@@ -186,6 +219,7 @@ def process_one(
         )
         diagnostic_authorization_check = None
         scratch_child = _diagnostic_child_for_pipeline(db, run)
+        smoke = scratch_child is not None and scratch_child.check_key == CHECK
         if scratch_child is not None and scratch_child.preview_id is not None:
             from app.services.diagnostic_scratch import (
                 require_current_preview,
@@ -448,6 +482,7 @@ def process_one(
             destination_resolver=destination_writer_for,
             diagnostic_limits=diagnostic_limits,
             diagnostic_authorization_check=diagnostic_authorization_check,
+            diagnostic_create_only=smoke,
         )
     except ConnectorError as exc:
         db.rollback()
@@ -575,7 +610,9 @@ def _prepare_diagnostic_scratch(
         )
     suite = db.get(LiveDiagnosticRun, child.run_id)
     if child.preview_id is None:
-        if suite is not None and suite.approval_digest is not None:
+        if child.check_key == "diagnostic.transfer.csv_postgres_smoke" or (
+            suite is not None and suite.approval_digest is not None
+        ):
             raise ConnectorError(
                 TransferErrorCode.CREDENTIALS_STALE,
                 "The accepted diagnostic preview is missing from this transfer.",
@@ -626,6 +663,36 @@ def _prepare_diagnostic_scratch(
             write_mode=definition.write_mode,
             destination_create=definition.destination_create,
         )
+        from app.services.diagnostic_smoke_fixture import (
+            CHECK,
+            SUITE,
+            definition_id,
+            fixture_policy,
+            manifest_matches,
+            validate_upload,
+        )
+
+        if child.check_key == CHECK:
+            from app.domain.locators import CsvUploadLocator
+
+            if (
+                child.user_id != user.id
+                or run.user_id != child.user_id
+                or run.idempotency_token != child.idempotency_token
+                or run.pipeline_definition_id != child.pipeline_definition_id
+                or definition.diagnostic_suite_id != suite.id
+                or definition.diagnostic_check_key != CHECK
+                or suite.suite_version != SUITE
+                or suite.mode != ("demo" if settings.is_demo_mode else "live")
+                or not isinstance(snapshot.source, CsvUploadLocator)
+                or snapshot.source_upload_id != snapshot.source.upload_id
+                or snapshot.write_policy != fixture_policy()
+                or snapshot.guardrail_actions
+                or definition.id != definition_id(suite.id)
+                or not manifest_matches(json.loads(preview.bindings_json))
+            ):
+                raise ValueError("The executable smoke fixture or policy changed.")
+            validate_upload(db, suite_id=suite.id, user_id=user.id, locator=snapshot.source)
         validate_preview_credentials(
             preview,
             destination_credentials=destination_credentials,
@@ -691,6 +758,11 @@ def _finish_diagnostic_scratch_resource(
     run = db.get(PipelineRun, run_id)
     child = _diagnostic_child_for_pipeline(db, run) if run is not None else None
     if child is None or child.preview_id is None or run is None:
+        return
+    from app.services.diagnostic_smoke_fixture import CHECK
+
+    if child.check_key == CHECK:
+        # The supervisor settles readback and cleanup in order after terminal publication.
         return
     resource = db.scalar(
         select(LiveDiagnosticResource).where(

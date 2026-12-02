@@ -18,7 +18,7 @@ the work you need to do, then use the maintainer guide for the detailed rules.
 | Change the database schema | [Migration guide](../migrations/README.md) | [Deployment guide](deploy.md), [Troubleshooting](troubleshooting.md) |
 | Operate or recover transfers | [Pipeline runbook](runbooks/pipeline-worker.md) | [Data pipeline lifecycle](data-pipelines.md), [Troubleshooting](troubleshooting.md) |
 | Promote an existing user to administrator | [Administrator promotion epic](stories/administrator-promotion-epic.md) | [Promotion story](stories/administrator-promotion-promote-existing-user.md), [user guide](user-guide.md#make-an-existing-user-an-administrator) |
-| Check data connections from Posit Connect | [Live diagnostics epic](stories/live-deployment-diagnostics-epic.md) | [Admin connection checks](stories/live-deployment-diagnostics-admin-access-and-live-connection-checks.md), [CDO-5037 / LD-2 durable execution](stories/live-deployment-diagnostics-durable-execution.md), [CDO-5042 / LD-3 scratch resources](stories/live-deployment-diagnostics-scratch-resources.md), [CDO-5047 / LD-4 support report](stories/live-deployment-diagnostics-support-report.md), [implementation plan](plans/live-deployment-diagnostics.md) |
+| Check data connections from Posit Connect | [Live diagnostics epic](stories/live-deployment-diagnostics-epic.md) | [Admin connection checks](stories/live-deployment-diagnostics-admin-access-and-live-connection-checks.md), [CDO-5037 / LD-2 durable execution](stories/live-deployment-diagnostics-durable-execution.md), [CDO-5042 / LD-3 scratch resources](stories/live-deployment-diagnostics-scratch-resources.md), [CDO-5047 / LD-4 support report](stories/live-deployment-diagnostics-support-report.md), [CDO-5054 / LD-5 PostgreSQL smoke transfer](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md), [implementation plan](plans/live-deployment-diagnostics.md) |
 | Understand the Hedron integration | [Hedron guide](hedron.md) | [Stability contract](api/STABILITY.md), [Upgrade guide](guides/upgrade.md) |
 | Review the current desktop UI | [Screenshot gallery](screenshots/README.md) | [User guide](user-guide.md), [Guardrail screenshots](screenshots/stories/README.md) |
 | Review roadmap or release history | [Plans index](plans/README.md) | [Release index](releases/README.md), [Changelog](../CHANGELOG.md) |
@@ -68,12 +68,14 @@ make format                       # apply Ruff formatting
 make format-check                 # formatting drift
 make typecheck                    # basedpyright errors
 make test-file FILE=tests/test_foo.py
-make docs-check                   # broken local Markdown link targets
+make docs-check                   # broken local paths and Markdown section anchors
 make check                        # the same quality gate used by CI
 ```
 
 `make check` also runs Hedron route checks, the Posit deployment matrix, the application coverage
-gate, and the dependency-isolated demo-app tests. Opt-in provider and licensed deployment suites
+gate (including branch and critical-module thresholds), the dependency-isolated demo-app tests,
+and desktop Chromium regressions. The locked development environment matches CI.
+Opt-in provider and licensed deployment suites
 are documented in the [maintainer guide](maintainer-guide.md#testing-and-ci).
 
 ## Change recipes
@@ -86,9 +88,12 @@ are documented in the [maintainer guide](maintainer-guide.md#testing-and-ci).
 
 ## Current UI and provider baseline
 
-The November 16, 2026 screenshot refresh covers the CSIO-branded desktop shell, administrator
-live-diagnostics page, four-provider offline demo, native Hedron transfer panel, loading-only packet
-motion, and light/dark desktop views. Databricks connections and compute controls default to
+The screenshot gallery retains the November 16, 2026 CSIO-branded desktop baseline for unchanged
+screens and dated evidence. The administrator Diagnostics, Connections and Audit log views have
+been refreshed separately for the current build, alongside LD-4 report and LD-5 smoke captures.
+The gallery distinguishes capture dates and build versions per artifact. The four-provider offline
+demo, native Hedron transfer panel and light/dark views do not establish live provider acceptance.
+Databricks connections and compute controls default to
 enabled; live transfers require explicit metadata visibility verification. See the
 [operator guide](providers/databricks.md). Historical release and QA evidence keeps
 its original dates and test results.
@@ -97,9 +102,11 @@ its original dates and test results.
 
 Active user, provider, architecture, deployment, configuration, maintainer, migration, and security
 guides were reviewed on **October 27, 2026** against `dfb6cd7` on `main` (package `271026.0`).
-The configuration reference covers all 98 `Settings` fields. Screenshot dates, prior audit/test
-counts, and proposed scope remain historical evidence; a documentation refresh does not approve
-a production deployment or close the Databricks live release gates.
+That dated implementation review remains historical. The current configuration reference includes all
+100 `Settings` fields, including diagnostic scratch approvals and retention. Current documentation
+also covers LD-1–LD-5, while CI for the working-tree LD-5 changes and NIPR operator acceptance remain
+separate. Screenshot dates, prior audit/test counts, and proposed scope remain historical evidence;
+a documentation refresh does not approve a production deployment or close the Databricks live release gates.
 
 The latest implementation contracts are documented with their owning evidence:
 
@@ -109,7 +116,8 @@ The latest implementation contracts are documented with their owning evidence:
 | Exact integer/Decimal and timestamp semantics | [PostgreSQL](providers/postgres.md), [Databricks](providers/databricks.md#writer-behavior-and-recovery) | `app/connectors/postgres.py`, `app/connectors/databricks.py`, their connector tests |
 | CSV time normalization, exact multi-batch Decimals, and empty Foundry files | [CSV guide](user-guide.md#upload-and-inspect-a-csv), [Foundry read contract](providers/mss.md#read-contract) | `app/domain/csv_inference.py`, `app/connectors/csv_source.py`, `app/connectors/foundry.py`, connector/runtime tests |
 | Recovery evidence retained beyond ordinary expiry | [Runtime runbook](runbooks/pipeline-worker.md#logs) | `app/services/pipeline_runs.py::janitor`, `tests/test_pipeline_runs.py` |
-| Schema head and upgrade | [Migration guide](../migrations/README.md) | Revisions through `0030_dest_conn_identity`, `tests/test_schema_defaults.py` |
+| Schema head and upgrade | [Migration guide](../migrations/README.md) | Revisions through `0032_diag_run_origin`, `tests/test_schema_defaults.py` |
+| Administrator live diagnostics and safe reports | [Diagnostics epic](stories/live-deployment-diagnostics-epic.md), [LD-5 smoke guide](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md) | `app/services/live_diagnostics.py`, `app/services/diagnostic_smoke.py`, `app/services/diagnostic_reports.py`, `tests/test_diagnostic_smoke.py` |
 
 Documentation validation uses `make docs-check` and the existing documentation/deployment-guidance
 tests. Security references have individual review dates in [SECURITY.md](../SECURITY.md#evidence-and-claim-discipline).

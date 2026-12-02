@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import uuid
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Literal, cast
 from urllib.parse import urlsplit
@@ -517,6 +518,8 @@ def _preflight_ready(preflight: dict[str, object], *, provider: str) -> bool:
         result = preflight.get(key)
         if not isinstance(result, dict) or result.get("status") not in allowed:
             return False
+    if "fixture" in preflight and preflight["fixture"] != {"status": "passed"}:
+        return False
     expected_staging = "passed" if provider == "databricks" else "not_applicable"
     staging = preflight.get("staging")
     if not isinstance(staging, dict) or staging.get("status") != expected_staging:
@@ -530,12 +533,41 @@ def _preflight_ready(preflight: dict[str, object], *, provider: str) -> bool:
     return True
 
 
+def reserved_preview_query(resource_identity: str, *, now=None):
+    """Keep a preview reservation continuous until its bound suite is terminal."""
+    from sqlalchemy import and_, or_, select
+
+    from app.models import LiveDiagnosticRun
+
+    moment = now or _now()
+    return (
+        select(LiveDiagnosticPreview.id)
+        .outerjoin(
+            LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticPreview.accepted_suite_id
+        )
+        .where(
+            LiveDiagnosticPreview.resource_identity == resource_identity,
+            LiveDiagnosticPreview.status.in_({"previewed", "accepted"}),
+            or_(
+                and_(
+                    LiveDiagnosticPreview.accepted_suite_id.is_(None),
+                    LiveDiagnosticPreview.expires_at > moment,
+                ),
+                and_(
+                    LiveDiagnosticPreview.accepted_suite_id.is_not(None),
+                    LiveDiagnosticRun.status.in_({"queued", "running", "waiting_child"}),
+                ),
+            ),
+        )
+    )
+
+
 def _require_unheld_target(
     db: Session, *, resource_identity: str, now=None, exclude_preview_id: str | None = None
 ) -> None:
     from sqlalchemy import select
 
-    from app.models import LiveDiagnosticPreview, LiveDiagnosticResource
+    from app.models import LiveDiagnosticResource
 
     moment = now or _now()
     resource = db.scalar(
@@ -550,11 +582,7 @@ def _require_unheld_target(
         raise ValueError(
             "The approved diagnostic target is already held for a live run or cleanup."
         )
-    preview_query = select(LiveDiagnosticPreview.id).where(
-        LiveDiagnosticPreview.resource_identity == resource_identity,
-        LiveDiagnosticPreview.status.in_({"previewed", "accepted"}),
-        LiveDiagnosticPreview.expires_at > moment,
-    )
+    preview_query = reserved_preview_query(resource_identity, now=moment)
     if exclude_preview_id:
         preview_query = preview_query.where(LiveDiagnosticPreview.id != exclude_preview_id)
     if db.scalar(preview_query.limit(1)) is not None:
@@ -715,13 +743,27 @@ def cleanup_tracked_resource(
     destination_secret_id: str,
     destination_revision: str,
     expected_approval_digest: str,
+    settlement_guard: Callable[[bool], None] | None = None,
 ):
     """Run a provider's identity-conditional cleanup under current authorization."""
     from sqlalchemy import select
 
     from app.connectors.base import DiagnosticScratchCleaner
     from app.connectors.registry import destination_writer_for
-    from app.models import LiveDiagnosticPreview, LiveDiagnosticResource, User, UserSecret
+    from app.models import (
+        LiveDiagnosticPreview,
+        LiveDiagnosticResource,
+        LiveDiagnosticRun,
+        User,
+        UserSecret,
+    )
+    from app.services.diagnostic_guards import SmokeSettlementLeaseLost
+
+    def fence(lock: bool = False) -> None:
+        if settlement_guard is not None:
+            settlement_guard(lock)
+
+    fence()
 
     resource = db.scalar(
         select(LiveDiagnosticResource)
@@ -731,6 +773,10 @@ def cleanup_tracked_resource(
     )
     if resource is None:
         raise LookupError("Diagnostic scratch resource not found.")
+    if resource.check_key == "diagnostic.transfer.csv_postgres_smoke" and settlement_guard is None:
+        suite = db.get(LiveDiagnosticRun, resource.run_id)
+        if suite is not None and suite.status in {"queued", "running", "waiting_child"}:
+            raise ValueError("Wait until the smoke diagnostic finishes before requesting cleanup.")
     if (
         resource.preview_id is None
         or resource.approval_digest != expected_approval_digest
@@ -820,7 +866,9 @@ def cleanup_tracked_resource(
         validate_preview_credentials(
             current_preview, destination_credentials=destination_credentials
         )
+        fence()
         observed_identity = cleaner.identify_diagnostic_target(destination_credentials, locator)
+        fence(True)
         if observed_identity is None:
             resource.state = "removed"
             resource.cleanup_status = "removed"
@@ -846,20 +894,27 @@ def cleanup_tracked_resource(
         validate_preview_credentials(
             current_preview, destination_credentials=destination_credentials
         )
+        fence()
         deleted = cleaner.delete_diagnostic_target(
             destination_credentials,
             locator,
             expected_identity=resource.remote_identity,
         )
+        fence()
         after_identity = cleaner.identify_diagnostic_target(destination_credentials, locator)
+        fence(True)
         if deleted is not True or after_identity is not None:
             resource.state = "reconciliation_required"
             resource.cleanup_status = "needs_reconciliation"
         else:
             resource.state = "removed"
             resource.cleanup_status = "removed"
+    except SmokeSettlementLeaseLost:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
+        fence(True)
         resource = db.get(LiveDiagnosticResource, resource_id)
         if resource is None:
             raise
@@ -953,6 +1008,19 @@ def create_scratch_preview(
         bound_source_locator = _source_identity(parsed_source, approval.provider)
         if not source_secret_id or not source_revision:
             raise ValueError("The saved source credential revision is unavailable.")
+    from app.services.diagnostic_smoke_fixture import MANIFEST, SCENARIO
+
+    executable_fixture = (
+        approval.provider == "postgres" and source_provider == "csv" and scenario_id == SCENARIO
+    )
+    fixture_binding = (
+        {
+            "fixture_manifest": MANIFEST,
+            "execution_mode": "demo" if settings.is_demo_mode else "live",
+        }
+        if executable_fixture
+        else {}
+    )
     approval_digest = hashlib.sha256(approval.model_dump_json().encode()).hexdigest()
     request_digest = _canonical_digest(
         {
@@ -965,6 +1033,7 @@ def create_scratch_preview(
             "source_revision": source_revision,
             "source_locator": bound_source_locator,
             "scenario_id": scenario_id,
+            **fixture_binding,
             "databricks_staging_schema": (
                 settings.pipeline_databricks_staging_schema
                 if approval.provider == "databricks"
@@ -993,6 +1062,13 @@ def create_scratch_preview(
         credentials=destination_credentials,
         settings=settings,
     )
+    if executable_fixture:
+        preflight["fixture"] = (
+            {"status": "passed"}
+            if approval.max_rows >= MANIFEST["rows"]
+            and min(approval.max_bytes, settings.pipeline_max_source_bytes) >= MANIFEST["bytes"]
+            else {"status": "failed", "code": "fixture_limits_exceeded"}
+        )
     from app.services.live_diagnostics import diagnostic_resource_identity_for
 
     resource_identity = diagnostic_resource_identity_for(
@@ -1007,6 +1083,7 @@ def create_scratch_preview(
         # existing reservation is a hard stop, not an invitation to overwrite it.
         raise
     binding = {
+        **fixture_binding,
         "owner_id": user_id,
         "approval_id": approval.approval_id,
         "approval_digest": approval_digest,
@@ -1126,7 +1203,11 @@ def require_current_preview(
         allow_expired_linked_run and preview.status == "accepted" and preview.accepted_suite_id
     ):
         raise ValueError("The diagnostic preview expired or was already accepted.")
-    user = db.get(User, user_id)
+    user = db.scalar(
+        select(User).where(User.id == user_id).execution_options(populate_existing=True)
+    )
+    if user is not None:
+        db.expire(user, ["roles"])
     if user is None or not user.is_active or "administrator" not in user.role_names:
         raise PermissionError("An active administrator is required.")
     approval = next(
@@ -1139,6 +1220,12 @@ def require_current_preview(
         != preview.approval_digest
     ):
         raise ValueError("The operator approval changed after the preview was created.")
+    if approval.provider == "postgres":
+        app_database_fingerprint = _application_database_fingerprint(settings)
+        if app_database_fingerprint and approval.endpoint_fingerprint == app_database_fingerprint:
+            raise ValueError(
+                "The application database cannot be used as a diagnostic scratch target."
+            )
     writer_enabled = {
         "postgres": settings.pipeline_enable_postgres_writer,
         "mss": settings.pipeline_enable_mss_writer,
@@ -1196,11 +1283,27 @@ def require_current_preview(
             "source_revision": bindings.get("source_revision"),
             "source_locator": bindings.get("source_locator"),
             "scenario_id": preview.scenario_id,
+            **(
+                {
+                    "fixture_manifest": bindings["fixture_manifest"],
+                    **(
+                        {"execution_mode": bindings["execution_mode"]}
+                        if "execution_mode" in bindings
+                        else {}
+                    ),
+                }
+                if "fixture_manifest" in bindings
+                else {}
+            ),
             "databricks_staging_schema": bindings.get("databricks_staging_schema", ""),
         }
     )
     if request_digest != preview.request_digest:
         raise ValueError("The diagnostic preview request binding was changed.")
+    if "execution_mode" in bindings and bindings["execution_mode"] != (
+        "demo" if settings.is_demo_mode else "live"
+    ):
+        raise ValueError("The deployment mode changed after this preview was created.")
     if preview.status == "blocked" or not _preflight_ready(preflight, provider=preview.provider):
         raise ValueError("The read-only connection and target checks did not all pass.")
     for slot in ("destination", "source"):
@@ -1294,6 +1397,12 @@ def require_preview_matches_pipeline(
         raise ValueError("The pipeline write mode is outside the approved scratch operation.")
     if source_provider.casefold() == "csv":
         source_matches = source_locator == bindings.get("source_locator")
+        if not source_matches and preview.provider == "postgres" and preview.accepted_suite_id:
+            from app.services.diagnostic_smoke_fixture import fixture_locator, manifest_matches
+
+            source_matches = manifest_matches(bindings) and source_locator == fixture_locator(
+                preview.accepted_suite_id
+            ).model_dump(mode="json", by_alias=True)
     else:
         parsed_source = (
             FoundryDatasetFilesLocator.model_validate(source_locator)

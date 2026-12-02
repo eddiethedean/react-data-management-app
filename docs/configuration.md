@@ -23,6 +23,7 @@ Most deployments only need to make decisions in these areas:
 | Directory gate | `DIRECTORY_LOOKUP_*` | Optional authoritative eligibility check for enrollment; it does not replace authentication |
 | Live transfers | `DATA_MOVER_MODE`, `PIPELINE_SPOOL_ROOT`, `PIPELINE_ALLOWED_HTTPS_HOSTS`, `PIPELINE_ENABLE_*_WRITER`, `PIPELINE_SENSITIVE_METADATA_MARKERS` | Whether real movement is enabled, where temporary data is stored, which destinations are allowed, and which Foundry labels trigger sensitivity review |
 | Diagnostic scratch approvals | `DIAGNOSTIC_SCRATCH_APPROVALS` | Exact operator-approved provider endpoints, source fixtures, scratch namespaces, limits, and cleanup policy used for diagnostic previews. Empty by default. |
+| Diagnostic history | `DIAGNOSTIC_RUN_RETENTION_DAYS` | Retention of resolved, terminal diagnostic suites and their reports; unresolved obligations are preserved. Default 30 days. |
 
 If you are changing a value because of performance, queue behavior, or a
 network constraint, override the corresponding setting in `.env` only after
@@ -109,7 +110,8 @@ operations require them:
   `0027_queue_notifications`, PostgreSQL processes use one dedicated `LISTEN` connection each.
   They inspect queues at startup/reconnect, on a committed queue-state notification, or when a
   known work deadline arrives. Empty queues have no repeating query timer. SQLite uses polling.
-  Notification payloads contain no IDs, credentials, or data. Use direct or session-pooled database
+  Migration `0029_durable_diagnostic_suites` extends wakeups to durable diagnostic suite
+  changes. Notification payloads contain no IDs, credentials, or data. Use direct or session-pooled database
   connections; transaction pooling does not support the listener's persistent session.
 - `PIPELINE_BACKGROUND_POLL_SECONDS` sets the fallback recovery delay (default: 60 seconds;
   accepted range: 0.5–60). It applies to SQLite and to disabled/unavailable PostgreSQL notifications;
@@ -144,6 +146,12 @@ operations require them:
   retention preserves unreviewed reconciliation evidence and Databricks publication records with
   unresolved publication, pending cleanup, or an active target fence. These holds can outlive the
   configured retention days; see the [runtime runbook](runbooks/pipeline-worker.md#logs).
+- `DIAGNOSTIC_RUN_RETENTION_DAYS` defaults to 30 days (accepted range: 1–730). The existing
+  retention cycle removes old terminal diagnostic suites only after their child dispatch and scratch
+  obligations settle. Active suites, unresolved resource holds, and linked evidence survive that
+  window. Pipeline run/event retention is a separate policy. If the suite expires before a retained
+  child, the child remains restricted to its active administrator owner; do not treat it as an
+  ordinary saved pipeline. See the [diagnostic runtime runbook](runbooks/pipeline-worker.md#diagnostic-suite-recovery-and-retention).
 - `LOG_FORMAT` defaults to `text`; set it to `json` when the deployment collects structured logs.
 - `SCHEDULED_EVENT_TIMEZONE` defaults to `America/New_York` and must be an installed IANA timezone
   name. Each FastAPI process logs `app.scheduled_event.ran` at local midnight without an HTTP
@@ -180,7 +188,7 @@ The inventory below is intentionally complete so this page and `.env.example` ca
 | Rate limits | `RATE_LIMIT_ENABLED`, `RATE_LIMIT_WINDOW_SECONDS`, `RATE_LIMIT_LOGIN_PER_SOURCE`, `RATE_LIMIT_LOGIN_PER_ACCOUNT`, `RATE_LIMIT_REGISTRATION_PER_SOURCE`, `RATE_LIMIT_REGISTRATION_PER_ACCOUNT`, `RATE_LIMIT_RESET_PER_SOURCE`, `RATE_LIMIT_RESET_PER_ACCOUNT` |
 | Directory eligibility | `DIRECTORY_LOOKUP_URL`, `DIRECTORY_LOOKUP_TIMEOUT_SECONDS`, `DIRECTORY_LOOKUP_VERIFY_TLS`, `DIRECTORY_LOOKUP_CA_BUNDLE`, `DIRECTORY_LOOKUP_REQUIRED`, `DIRECTORY_LOOKUP_BEARER_TOKEN` |
 | Email and SMTP | `EMAIL_BACKEND`, `EMAIL_REDACT_SENT_BODIES`, `EMAIL_MAX_ATTEMPTS`, `EMAIL_RETRY_BASE_SECONDS`, `EMAIL_RETRY_MAX_SECONDS`, `EMAIL_CLAIM_TIMEOUT_SECONDS`, `EMAIL_FROM`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_ALLOW_LEGACY_PORT25_FALLBACK`, `SMTP_USERNAME`, `SMTP_PASSWORD` |
-| Diagnostics | `LOG_FORMAT`, `LOG_LEVEL`, `SCHEDULED_EVENT_TIMEZONE` |
+| Diagnostics | `LOG_FORMAT`, `LOG_LEVEL`, `SCHEDULED_EVENT_TIMEZONE`, `DIAGNOSTIC_RUN_RETENTION_DAYS`, `DIAGNOSTIC_SCRATCH_APPROVALS` |
 | Password hashing and policy | `PASSWORD_HASH_SCHEME`, `PBKDF2_ITERATIONS`, `PASSWORD_BLOCKLIST_PATH` |
 | Pipeline runtime and limits | `DATA_MOVER_MODE`, `PIPELINE_WORKER_ID`, `PIPELINE_QUEUE_NOTIFICATIONS_ENABLED`, `PIPELINE_BACKGROUND_POLL_SECONDS`, `PIPELINE_JANITOR_INTERVAL_SECONDS`, `PIPELINE_LEASE_SECONDS`, `PIPELINE_BATCH_ROWS`, `PIPELINE_BATCH_TARGET_BYTES`, `PIPELINE_MAX_RUN_SECONDS`, `PIPELINE_MAX_SOURCE_BYTES`, `PIPELINE_MAX_SPOOL_BYTES`, `PIPELINE_SPOOL_ROOT`, `PIPELINE_SENSITIVE_METADATA_MARKERS` |
 | Provider HTTP and catalog policy | `PIPELINE_HTTP_CONNECT_SECONDS`, `PIPELINE_HTTP_READ_SECONDS`, `PIPELINE_HTTP_WRITE_SECONDS`, `PIPELINE_HTTP_RETRY_ATTEMPTS`, `PIPELINE_CATALOG_TTL_SECONDS`, `PIPELINE_CONNECTION_MAX_AGE_SECONDS`, `PIPELINE_ALLOWED_HTTPS_HOSTS`, `PIPELINE_CA_BUNDLE` |
@@ -238,10 +246,9 @@ Preview checks are read-only. PostgreSQL checks schema visibility, target-name a
 and the schema USAGE and CREATE grants. Foundry checks the approved dataset and branch can be listed and
 that the generated path is unused. Databricks checks management API compute state and, only if
 compute is already SQL-ready, target and configured staging-schema visibility and target-name
-availability. The preview
-does not start compute or test Foundry and Databricks write grants; those grants are exercised
-by the approved transfer. An occupied target, failed required check, or unready Databricks
-compute cannot be accepted.
+availability. The preview does not start compute or test Foundry and Databricks write grants;
+those grants will be exercised by later executable diagnostic scenarios. An occupied target,
+failed required check, or unready Databricks compute cannot be accepted.
 
 Generate the fingerprint from endpoint fields with
 `uv run python scripts/diagnostic_endpoint_fingerprint.py --provider postgres --host db.example.gov --port 5432 --database analytics`.
@@ -252,7 +259,42 @@ The script accepts no credential fields and prints only the fingerprint.
 Databricks still requires its independent writer, metadata, publication, and compute-start
 gates. A scratch approval cannot enable a provider or bypass those gates. Previewing a
 destination does not write data or start compute. LD-3 records and binds the accepted
-preview; LD-5 provides the first executable live transfer.
+preview. [CDO-5054 (LD-5)](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md)
+enables only a current accepted PostgreSQL preview and a separate explicit smoke launch.
+
+### Configure the PostgreSQL smoke transfer
+
+For a live deployment, configure the following settings through the deployment operator rather
+than in the Diagnostics form. Follow the [deployment guide](deploy.md) for the other real-mode
+prerequisites.
+
+| Setting or approval field | Requirement |
+| --- | --- |
+| `DATA_MOVER_MODE` | `real` for live provider operations; `demo` is simulated and does not establish live acceptance. |
+| `DIAGNOSTIC_SCRATCH_APPROVALS` | Add the PostgreSQL approval illustrated above. Its exact fingerprint must match the administrator's saved destination. Use an existing dedicated scratch schema, not the app database. |
+| `PIPELINE_ENABLE_POSTGRES_WRITER` | Must be `true` (the default); an approval cannot override a disabled writer. |
+| `PIPELINE_SPOOL_ROOT` | An existing private, writable directory available to the deployment's transfer runtime. Confirm the diagnostic spool readiness check passes. |
+| `PIPELINE_MAX_SOURCE_BYTES` | Must accommodate the source fixture and bounded typed readback. The readback uses the smaller of this setting and the approval's `max_bytes`. |
+| Approval `write_modes`, `max_rows`, `max_bytes` | Include `create`; allow at least six rows and enough bytes for both transfer and readback. The example's 100 rows and 1 MiB are sufficient for the fixed fixture. Keep all limits within approved deployment policy. |
+| Approval `cleanup` | Choose `automatic` for identity-checked deletion or `manual` for operator-managed disposal; manual cleanup leaves a hold until confirmed. |
+
+The CSV source itself is 197 bytes. A limit that admits only those file bytes may still be
+insufficient for the typed destination readback, whose bounded byte estimate accounts for
+field data and per-row overhead. A readback byte-limit failure is reported as incomplete, not
+verified. If this occurs, have the operator review both byte limits and the approved policy
+before creating a new preview.
+
+Use a database role with CONNECT to the destination database, USAGE and CREATE on the
+dedicated schema, and permission to write, inspect, read and remove its newly created tables.
+No permission to alter or remove other tables is needed. PostgreSQL preflight checks USAGE and
+CREATE without writing; the smoke transfer and readback exercise the actual data path. The app
+never uses an existing table for smoke writes and revalidates the application-database exclusion
+through execution and cleanup. Do not use a live business-data schema.
+
+After changing required settings, apply the deployment's normal configuration/restart procedure.
+Open **Connections**, save and test the administrator's own destination, then create a fresh
+preview. Old previews without executable fixture/version and mode binding cannot be launched.
+See the [administrator workflow and cleanup guidance](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md).
 
 These settings are deployment overrides, not user-editable application fields. Their defaults,
 allowed ranges, production restrictions, and compatibility aliases remain authoritative in

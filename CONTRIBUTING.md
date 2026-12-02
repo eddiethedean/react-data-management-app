@@ -27,22 +27,22 @@ only when an explicitly disposable database should be reset to the fake values.
 
 ```bash
 uv sync --locked --extra dev
-uv run playwright install chromium
-uv run make check
+uv run --locked --extra dev playwright install chromium
+uv run --locked --extra dev make check
 ```
 
-This runs Ruff (lint + format check), basedpyright on `app/`, `tests/`, and `scripts/`, Hedron and
-HedronPosit checks, pytest with an 80% aggregate gate plus per-module and branch coverage floors, the demo-app tests,
-and the desktop Chromium workflow. CI installs the locked development environment and runs the same on
+This runs Ruff (lint + format check), basedpyright on `app/`, `tests/`, and `scripts/`, documentation
+path and section-anchor checks, Hedron and HedronPosit checks, Databricks test-tool setup, pytest
+with an 80% aggregate gate plus per-module and branch coverage floors, demo-app tests, and desktop
+Chromium workflows. CI installs the locked development environment and runs the same on
 Python 3.11, 3.12, and 3.13 for pushes and PRs to `main`, followed by the production Hedron
 manifest build on Python 3.11.
 
-Run only the desktop workflow with `uv run make browser-check`. It starts its own synthetic demo
+Run only the desktop workflows with `uv run --locked --extra dev make browser-check`. It starts its own synthetic demo
 server and performs no live provider operations.
 
 For faster feedback while iterating, use `make lint`, `make format-check`, `make typecheck`, or
-`make test-file FILE=tests/test_example.py`. `make docs-check` catches broken local Markdown link
-targets.
+`make test-file FILE=tests/test_example.py`. `make docs-check` catches broken local Markdown paths and section anchors.
 The [documentation guide](docs/README.md) maps common changes to their owning modules and tests.
 When UI changes affect the guides, refresh the [desktop screenshots](docs/screenshots/README.md#reproduce)
 and relevant [guardrail story captures](docs/screenshots/stories/README.md#reproduce). Capture the

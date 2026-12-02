@@ -448,9 +448,21 @@ Set `PIPELINE_ENABLE_DATABRICKS=false` before `make demo` to omit this connectio
 - Administrators can use **Audit log** to review application-wide events, including connection,
   CSV, pipeline, authentication, and account-management changes.
 
+### Verify the CSV to PostgreSQL smoke transfer
+
+With an operator-approved PostgreSQL scratch mapping, create and accept a current preview under
+**Admin → Diagnostics**, then explicitly choose **Run CSV to PostgreSQL smoke transfer**.
+Accepting alone does not write data. The app loads six built-in synthetic rows into a new
+scratch table, attempts exact typed destination readback, and reports cleanup independently.
+Reopen the finished suite from **Recent diagnostic runs**. If a resource hold remains, complete
+the [cleanup and reconciliation procedure](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md#resolve-cleanup-and-reconciliation)
+before releasing it. See the [CDO-5054 administrator guide](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md)
+for configuration, launch and result interpretation.
+
 ### Share a live diagnostic support report
 
-Open **Admin → Diagnostics**, run connection checks, and reopen the owned run after it finishes.
+Open **Admin → Diagnostics**, run connection checks or the approved PostgreSQL smoke transfer,
+and reopen the owned run after it finishes.
 Under **Support report**, review the exact sanitized plain text. Select **Copy report**,
 select the text yourself if clipboard access is unavailable, or **Download report**.
 The report is versioned and includes the build, live/demo mode, check outcomes, timing,

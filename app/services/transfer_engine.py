@@ -26,6 +26,7 @@ from app.connectors.base import (
     DestinationRowCounter,
     DestinationSchemaInspector,
     DestinationWriter,
+    LoadSession,
     ObjectSchema,
     ProviderCapabilities,
     SourceReader,
@@ -661,6 +662,7 @@ def execute_transfer(
     writer_policy: Callable[[str], bool] | None = None,
     diagnostic_limits: Mapping[str, int] | None = None,
     diagnostic_authorization_check: Callable[[], None] | None = None,
+    diagnostic_create_only: bool = False,
     clock: Clock = system_clock,
     sleeper: Sleeper = system_sleep,
 ) -> None:
@@ -1156,13 +1158,26 @@ def execute_transfer(
             message="Starting destination load.",
         )
         _demo_stage_pause(settings, sleeper=sleeper)
-        session = destination.prepare_destination(
+        prepare = destination.prepare_destination
+        if diagnostic_create_only:
+            prepare = getattr(destination, "prepare_diagnostic_destination", None)
+            if not callable(prepare):
+                raise ConnectorError(
+                    TransferErrorCode.PERMISSION_DENIED,
+                    "The diagnostic create-only writer is unavailable.",
+                )
+        prepared_session = prepare(
             destination_credentials,
             snapshot.destination,
             schema,
             snapshot.write_policy,
             run_id=run.id,
         )
+        if not isinstance(prepared_session, LoadSession):
+            raise ConnectorError(
+                TransferErrorCode.INTERNAL_ERROR, "The destination session is invalid."
+            )
+        session = prepared_session
         loaded_bytes = 0
         extracted_rows = 0
         extracted_bytes = 0

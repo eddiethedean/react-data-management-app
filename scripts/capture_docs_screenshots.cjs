@@ -1,7 +1,6 @@
 /* Capture the real desktop UI from an isolated `make demo` instance.
  * See docs/screenshots/README.md. No DOM, CSS, or application-state overrides.
  */
-const { chromium } = require('playwright');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -10,16 +9,58 @@ const { execFileSync } = require('node:child_process');
 
 const base = process.env.DOCS_BASE_URL;
 const password = process.env.DOCS_PASSWORD;
-const output = path.resolve(__dirname, '../docs/screenshots');
+const output = path.resolve(process.env.DOCS_OUTPUT_DIR || path.join(__dirname, '../docs/screenshots'));
 const captures = [];
 const errors = [];
+
+// An optional animation capture must not erase provenance for an existing GIF.
+function mergeCaptureManifest(previous, metadata, captured) {
+  const replaced = new Set(captured.map(entry => entry.filename));
+  const oldDefaults = {
+    capturedAt: previous.capturedAt,
+    appVersion: previous.appVersion,
+    mode: previous.mode,
+    viewport: previous.viewport,
+  };
+  const retained = (previous.captures || [])
+    .filter(entry => !replaced.has(entry.filename))
+    .map(entry => ({ ...oldDefaults, ...entry }));
+  return {
+    ...metadata,
+    captures: [...retained, ...captured.map(entry => ({ ...metadata, ...entry }))],
+  };
+}
+
+function publishCaptures(destination, staged, metadata, captured) {
+  const manifestPath = path.join(destination, 'capture-manifest.json');
+  const previous = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, 'utf8')) : {};
+  const manifest = mergeCaptureManifest(previous, metadata, captured);
+  const replaced = new Set(captured.map(entry => entry.filename));
+  // Validate both new files and retained evidence before moving anything.
+  for (const entry of manifest.captures) {
+    if (path.basename(entry.filename) !== entry.filename) throw new Error('Invalid capture filename');
+    const file = path.join(replaced.has(entry.filename) ? staged : destination, entry.filename);
+    const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    if (hash !== entry.sha256) throw new Error(`Capture hash mismatch: ${entry.filename}`);
+  }
+  const stagedManifest = path.join(staged, 'capture-manifest.json');
+  fs.writeFileSync(stagedManifest, JSON.stringify(manifest, null, 2) + '\n');
+  for (const entry of captured) {
+    fs.renameSync(path.join(staged, entry.filename), path.join(destination, entry.filename));
+  }
+  fs.renameSync(stagedManifest, manifestPath);
+}
 
 async function main() {
   if (!base) throw new Error('Set DOCS_BASE_URL to the isolated demo URL before capturing');
   if (!password) throw new Error('Set DOCS_PASSWORD to the generated local demo password');
   if (!['127.0.0.1', 'localhost'].includes(new URL(base).hostname)) throw new Error('Use an isolated loopback demo');
-  const browser = await chromium.launch({ headless: true });
+  const { chromium } = require('playwright');
+  fs.mkdirSync(output, { recursive: true });
+  const staged = fs.mkdtempSync(path.join(output, '.capture-'));
+  let browser;
   try {
+    browser = await chromium.launch({ headless: true });
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1 });
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
@@ -30,7 +71,7 @@ async function main() {
     const capture = async (filename, state, locator) => {
       await ready();
       if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error(`Page overflow: ${filename}`);
-      const filepath = path.join(output, filename);
+      const filepath = path.join(staged, filename);
       if (locator) {
         await locator.scrollIntoViewIfNeeded();
         await locator.screenshot({ path: filepath, type: 'jpeg', quality: 92, animations: 'disabled' });
@@ -38,7 +79,7 @@ async function main() {
         await page.evaluate(() => scrollTo(0, 0));
         await page.screenshot({ path: filepath, fullPage: true, type: 'jpeg', quality: 92, animations: 'disabled' });
       }
-      captures.push({ filename, state, sha256: crypto.createHash('sha256').update(fs.readFileSync(filepath)).digest('hex') });
+      captures.push({ filename, state, capturedAt: new Date().toISOString(), sha256: crypto.createHash('sha256').update(fs.readFileSync(filepath)).digest('hex') });
       console.log(filename);
     };
     // Login honors the same host-owned color-mode preference as the workspace.
@@ -54,12 +95,29 @@ async function main() {
     const footer = await page.locator('footer.hedron-app-footer').innerText();
     if (!footer.includes('Transfers are simulated')) throw new Error('Refusing to capture a live environment');
     const appVersion = footer.match(/Version ([\d.]+)/)[1];
-    await page.goto(`${base}/pipeline`);
-    await page.getByRole('button', { name: 'Configure route', exact: true }).click();
-    await page.getByRole('tab', { name: 'Route setup', exact: true }).click();
-    await page.locator('[name=destination_provider]').selectOption('databricks');
-    await page.waitForFunction(() => document.querySelector('[name=destination_schema]')?.selectedOptions[0]?.textContent.includes('analytics'));
-    const namespace = await page.locator('[name=destination_schema]').inputValue();
+    // Refuse to replace the approved-scratch documentation with a no-approval demo.
+    await page.goto(`${base}/admin/diagnostics`);
+    const approved = page.getByRole('combobox', { name: 'Approved destination' });
+    if (!await approved.isVisible() || !(await approved.locator('option').allTextContents()).some(
+      entry => entry.includes('demo-postgres-scratch · postgres · automatic cleanup')
+    )) throw new Error('Configure the synthetic PostgreSQL scratch approval from the screenshot guide');
+    await page.goto(`${base}/pipeline?configure=true`);
+    const chooseProvider = async (name, value) => {
+      const control = page.locator(`[name=${name}]`);
+      if (await control.inputValue() === value) return;
+      const preview = page.waitForResponse(response =>
+        response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/pipeline/preview')
+      );
+      await control.selectOption(value);
+      if (!(await preview).ok()) throw new Error(`Unable to select demo provider ${value}`);
+      await page.locator('.htmx-request').first().waitFor({ state: 'hidden' });
+    };
+    await chooseProvider('source_provider', 'postgres');
+    await chooseProvider('destination_provider', 'databricks');
+    const analytics = page.locator('[name=destination_schema] option').filter({ hasText: 'analytics' }).first();
+    await analytics.waitFor({ state: 'attached' });
+    const namespace = await analytics.getAttribute('value');
+    if (!namespace) throw new Error('Demo analytics namespace is not available');
     const csrf = await page.locator('[name=csrf_token]').first().inputValue();
     const post = async (url, form) => {
       const result = await context.request.post(`${base}${url}`, { form: { csrf_token: csrf, ...form }, maxRedirects: 0 });
@@ -128,10 +186,10 @@ async function main() {
           '    canvases.append(canvas)',
           'durations = [max(20, frames[i+1]["time"]-f["time"]) if i+1 < len(frames) else 100 for i, f in enumerate(frames)]',
           'canvases[0].save(sys.argv[2], save_all=True, append_images=canvases[1:], duration=durations, loop=0, disposal=2)',
-        ].join('\n'), path.join(directory, 'frames.json'), path.join(output, filename)]);
+        ].join('\n'), path.join(directory, 'frames.json'), path.join(staged, filename)]);
         captures.push({ filename, state: `${mode}; actual demo lifecycle through loading to success`,
           observedStates: states, frames: frames.length,
-          sha256: crypto.createHash('sha256').update(fs.readFileSync(path.join(output, filename))).digest('hex') });
+          sha256: crypto.createHash('sha256').update(fs.readFileSync(path.join(staged, filename))).digest('hex') });
         console.log(filename, states.join(' → '));
       } finally {
         fs.rmSync(directory, { recursive: true, force: true });
@@ -168,15 +226,24 @@ async function main() {
       await page.locator('#audit-results-region').waitFor();
       await capture(`audit-activity${suffix}.jpg`, `${mode}; filtered successful pipeline completion audit`);
       await page.goto(`${base}/admin/diagnostics`);
-      await capture(`live-diagnostics${suffix}.jpg`, `${mode}; administrator diagnostics page ready; no checks started`);
+      await page.getByRole('combobox', { name: 'Approved destination' }).waitFor();
+      await capture(`live-diagnostics${suffix}.jpg`, `${mode}; consented startup guidance and approved PostgreSQL scratch preview; no checks started`);
     }
     if (errors.length) throw new Error(`Browser errors: ${errors.join('; ')}`);
-    fs.writeFileSync(path.join(output, 'capture-manifest.json'), JSON.stringify({
+    publishCaptures(output, staged, {
       capturedAt: new Date().toISOString(), appVersion, mode: 'isolated synthetic demo',
-      viewport: { width: 1440, height: 1000 }, captures,
-    }, null, 2) + '\n');
+      viewport: { width: 1440, height: 1000 },
+    }, captures);
   } finally {
-    await browser.close();
+    try {
+      if (browser) await browser.close();
+    } finally {
+      fs.rmSync(staged, { recursive: true, force: true });
+    }
   }
 }
-main().catch(error => { console.error(error); process.exitCode = 1; });
+
+module.exports = { mergeCaptureManifest, publishCaptures };
+if (require.main === module) {
+  main().catch(error => { console.error(error); process.exitCode = 1; });
+}

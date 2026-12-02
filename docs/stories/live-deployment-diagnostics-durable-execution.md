@@ -71,4 +71,4 @@ the transfer and destination status visible until it is safe to finish or requir
 
 - [Epic overview](live-deployment-diagnostics-epic.md)
 - [Admin access and live connection checks](live-deployment-diagnostics-admin-access-and-live-connection-checks.md)
-- [Durable diagnostic execution implementation plan](../plans/live-deployment-diagnostics.md#data-mover-durable-diagnostic-execution-ld-2)
+- [Durable diagnostic execution implementation plan](../plans/live-deployment-diagnostics.md#data-mover-durable-diagnostic-execution-cdo-5037--ld-2)

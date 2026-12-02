@@ -24,7 +24,9 @@ This story lets the administrator check those connections where the app actually
 
 ![Administrator Diagnostics page ready to run a connection check](../screenshots/live-diagnostics.jpg)
 
-The screenshot shows the page before a check starts. [View the light theme](../screenshots/live-diagnostics-light.jpg).
+The refreshed December 2, 2026 demo screenshot shows the page before a check starts, including
+consented Databricks startup guidance and the optional PostgreSQL scratch preview control added
+in LD-5. No real providers were contacted. [View the light theme](../screenshots/live-diagnostics-light.jpg).
 
 ## What the results tell you
 
