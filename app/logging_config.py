@@ -166,6 +166,12 @@ _EVENT_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "retryable",
         "duration_ms",
     ),
+    "diagnostic.matrix.preview_rejected": (
+        "reference_id",
+        "error_code",
+        "exception_type",
+        "operation",
+    ),
     "diagnostic.check.failed": (
         "reference_id",
         "run_id",
@@ -278,6 +284,7 @@ _EVENT_OUTCOMES: dict[str, frozenset[str]] = {
     "connection.test.completed": frozenset({"success", "incomplete", "superseded"}),
     "connection.test.failed": frozenset({"failed"}),
     "email.delivery.failed": frozenset({"failed"}),
+    "diagnostic.matrix.preview_rejected": frozenset({"rejected"}),
     "diagnostic.check.failed": frozenset({"failed"}),
     "connection.save.failed": frozenset({"failed"}),
     "connection.save_test.failed": frozenset({"failed"}),

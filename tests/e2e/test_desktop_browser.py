@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -322,6 +323,102 @@ def test_desktop_connection_diagnostics_and_transfer(demo_server, tmp_path) -> N
             expect(page.locator("#pipeline-run-monitor")).to_contain_text(
                 "Transfer succeeded.", timeout=45000
             )
+            old_run_id = page.evaluate("new URL(location.href).searchParams.get('run_id')")
+            assert old_run_id
+            # A completed run must not steal focus from an explicit new route.
+            page.goto(demo_server + "/pipeline")
+            page.get_by_role("tab", name="Route setup").click()
+            page.get_by_role("button", name="Configure route").click()
+            expect(page.get_by_role("tab", name="Route setup")).to_have_attribute(
+                "aria-selected", "true"
+            )
+            expect(page.locator("#pipeline-form")).to_be_visible()
+            workflow = page.locator("#pipeline-workflow-status")
+            expect(workflow).to_contain_text("In progress")
+            expect(workflow).to_contain_text("Next")
+            expect(workflow).not_to_contain_text("Succeeded")
+            # A real late status fragment from the old run must not restore its summary.
+            page.evaluate(
+                "(url) => htmx.ajax('GET', url, {target: '#pipeline-run-monitor', swap: 'outerHTML'})",
+                f"/pipeline/runs/{old_run_id}/status",
+            )
+            expect(workflow).to_have_attribute("data-new-route", "true")
+            expect(workflow).not_to_contain_text("Succeeded")
+            page.screenshot(path=str(tmp_path / "configure-after-transfer.png"), full_page=True)
+
+            # Correcting a rejected CSV replaces its earlier transient notification.
+            choose("source_provider", "csv")
+            csv_scope = page.locator('#hedron-toast [data-toast-scope="csv-inspection"]')
+            page.locator('input[name="csv_file"]').set_input_files(
+                {"name": "bad.csv", "mimeType": "text/csv", "buffer": b"id,id\n1,2\n"}
+            )
+            expect(csv_scope).to_contain_text("column names must be unique")
+            expect(page.locator("#pipeline-csv-upload-state")).to_contain_text("Scan failed")
+            page.locator(".htmx-request, .htmx-settling").first.wait_for(state="hidden")
+            page.locator('input[name="csv_file"]').set_input_files(
+                {"name": "corrected.csv", "mimeType": "text/csv", "buffer": b"id,label\n1,alpha\n"}
+            )
+            expect(csv_scope).to_have_count(1)
+            expect(csv_scope).to_contain_text("Scanned corrected.csv")
+            expect(page.locator("#hedron-toast")).not_to_contain_text("column names must be unique")
+            expect(page.locator("#pipeline-csv-upload-state")).to_contain_text("Scan complete")
+            expect(
+                page.get_by_text("Source and destination connections are ready.", exact=False)
+            ).to_be_visible()
+            page.locator(".htmx-request, .htmx-settling").first.wait_for(state="hidden")
+            page.screenshot(path=str(tmp_path / "csv-corrected-feedback.png"), full_page=True)
+
+            # Rapid health checks identify the provider while replacing only
+            # the previous health-check toast, not other independent feedback.
+            page.goto(demo_server + "/security")
+            page.get_by_role("tab", name="Status", exact=True).click()
+            health_scope = page.locator('#hedron-toast [data-toast-scope^="connection-health:"]')
+            for i, provider in enumerate(("MSS", "MCS-COP", "PostgreSQL", "Databricks")):
+                page.get_by_role("button", name="Test connection", exact=True).nth(i).click()
+                expect(health_scope).to_have_count(1)
+                expect(health_scope).to_contain_text(provider + ": Connection is ready.")
+                page.locator(".htmx-request, .htmx-settling").first.wait_for(state="hidden")
+            page.screenshot(path=str(tmp_path / "connection-health-feedback.png"), full_page=True)
+            expect(health_scope).to_have_count(0, timeout=6000)
+            # An incomplete MSS check is independent of the next Databricks result.
+            page.get_by_role("tab", name="Credentials", exact=True).click()
+            mss = page.locator("#secret-slot-mss")
+            mss.locator('[name="clear_dataset_rid"]').check()
+            mss.get_by_role("button", name="Save changes", exact=True).click()
+            page.locator(".htmx-request, .htmx-settling").first.wait_for(state="hidden")
+            page.get_by_role("tab", name="Status", exact=True).click()
+            page.locator("#test-connection-mss").click()
+            warning = page.locator('[data-toast-scope="connection-health:mss"]')
+            expect(warning).to_contain_text("MSS:")
+            expect(warning).to_have_class(re.compile("hedron-toast-warning"))
+            page.locator(".htmx-request, .htmx-settling").first.wait_for(state="hidden")
+            page.locator("#test-connection-databricks").click()
+            expect(
+                page.locator('[data-toast-scope="connection-health:databricks"]')
+            ).to_contain_text("Databricks: Connection is ready.")
+            expect(warning).to_be_visible()
+            page.screenshot(
+                path=str(tmp_path / "connection-independent-feedback.png"), full_page=True
+            )
+            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
+                context.add_cookies(
+                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
+                )
+                page.set_viewport_size({"width": width, "height": height})
+                page.goto(demo_server + "/admin/users")
+                own_row = page.get_by_role("row").filter(has_text="admin@example.gov")
+                expect(own_row.get_by_text("Current account", exact=True)).to_be_visible()
+                expect(own_row.get_by_role("button", name="Disable")).to_have_count(0)
+                assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
+                suffix = "" if theme == "dark" else "-light"
+                page.screenshot(
+                    path=str(tmp_path / f"team{suffix}.jpg"),
+                    full_page=True,
+                    type="jpeg",
+                    quality=92,
+                    animations="disabled",
+                )
+
             for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
                 context.add_cookies(
                     [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
@@ -452,8 +549,40 @@ def test_desktop_route_matrix(demo_server, tmp_path):
                     full_page=True,
                     animations="disabled",
                 )
-            page.locator("#diagnostic-matrix-selection").select_option("full")
-            plan.get_by_text("Optional: choose a smaller full-coverage case subset").click()
+            selection = page.locator("#diagnostic-matrix-selection")
+            reference = page.locator("#diagnostic-matrix-reference")
+            subset = plan.get_by_text("Optional: choose a smaller case subset")
+            subset.click()
+            append_case = plan.locator("[value='matrix.csv.postgres.append']")
+            expect(reference).to_be_hidden()
+            expect(append_case).to_be_disabled()
+            expect(plan.locator('input[name="case_ids"]:enabled')).to_have_count(4)
+            plan.screenshot(
+                path=str(output / "diagnostic-matrix-fanout-choices.png"), animations="disabled"
+            )
+            selection.select_option("remote")
+            expect(reference).to_be_visible()
+            reference.select_option("postgres")
+            expect(plan.locator('input[name="case_ids"]:enabled')).to_have_count(4)
+            expect(plan.locator("[value='matrix.mss.postgres.create']")).to_be_visible()
+            expect(append_case).to_be_disabled()
+            plan.screenshot(
+                path=str(output / "diagnostic-matrix-reference-choices.png"), animations="disabled"
+            )
+            selection.select_option("full")
+            expect(reference).to_be_hidden()
+            expect(append_case).to_be_enabled()
+            append_case.check()
+            selection.select_option("fanout")
+            expect(append_case).not_to_be_checked()
+            expect(append_case).to_be_disabled()
+            case_scope = page.locator("#diagnostic-matrix-case-scope")
+            expect(case_scope).to_have_value("subset")
+            assert case_scope.evaluate("(element) => !element.checkValidity()")
+            case_scope.select_option("all")
+            assert case_scope.evaluate("(element) => element.checkValidity()")
+            selection.select_option("full")
+            expect(plan.locator('input[name="case_ids"]:enabled')).to_have_count(55)
             plan.locator("[value='matrix.csv.postgres.append']").check()
             plan.locator("[value='matrix.csv.mss.replace']").check()
             plan.get_by_role("button", name="Preview route matrix").click()
@@ -504,5 +633,56 @@ def test_desktop_route_matrix(demo_server, tmp_path):
                     path=str(output / f"diagnostic-matrix-checks-{theme}.png"),
                     animations="disabled",
                 )
+
+            # The server independently validates the native form, even when
+            # JavaScript is unavailable, and preserves the compatible draft.
+            native = browser.new_context(
+                java_script_enabled=False,
+                storage_state=context.storage_state(),
+                viewport={"width": 1280, "height": 900},
+            )
+            try:
+                native_page = native.new_page()
+                native_page.goto(demo_server + "/admin/diagnostics")
+                native_plan = native_page.locator("#diagnostic-matrix-setup")
+                native_plan.get_by_text("Optional: choose a smaller case subset").click()
+                native_plan.locator("[value='matrix.csv.postgres.append']").check()
+                native_plan.locator("[value='matrix.csv.postgres.create']").check()
+                with native_page.expect_response(
+                    lambda r: (
+                        r.request.method == "POST"
+                        and r.url.endswith("/admin/diagnostics/matrix/preview")
+                    )
+                ) as rejected:
+                    native_plan.get_by_role("button", name="Preview route matrix").click()
+                assert rejected.value.status == 303
+                native_page.wait_for_url(lambda url: "/admin/diagnostics?matrix_draft=" in url)
+                ref = rejected.value.headers["x-support-reference"]
+                expect(native_page.locator("#side-nav")).to_be_visible()
+                expect(native_plan.get_by_text(f"Reference: {ref}", exact=True)).to_be_visible()
+                expect(native_plan.locator('[name="case_scope"]')).to_have_value("subset")
+                expect(
+                    native_plan.get_by_text("Some selected cases are not available", exact=False)
+                ).to_be_visible()
+                expect(native_plan.locator("[value='matrix.csv.postgres.create']")).to_be_checked()
+                expect(
+                    native_plan.locator("[value='matrix.csv.postgres.append']")
+                ).not_to_be_checked()
+                current_url = native_page.url
+                with native_page.expect_response(
+                    lambda r: r.request.method == "POST" and r.url.endswith("/preferences/theme")
+                ) as themed:
+                    native_page.get_by_role("button", name="Apply mode").click()
+                assert themed.value.status == 303
+                native_page.wait_for_url(current_url, wait_until="load")
+                expect(native_plan.get_by_text(f"Reference: {ref}", exact=True)).to_be_visible()
+                expect(native_plan.locator("[value='matrix.csv.postgres.create']")).to_be_checked()
+                native_page.screenshot(
+                    path=str(output / "diagnostic-matrix-inline-error.png"),
+                    full_page=True,
+                    animations="disabled",
+                )
+            finally:
+                native.close()
         finally:
             browser.close()

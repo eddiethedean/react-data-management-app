@@ -246,7 +246,11 @@ def color_mode_toggle(request: Request, *, csrf_token: str) -> NodeLike:
     return html.form(
         csrf_hidden(csrf_token),
         html.input(type="hidden", name="theme", value=preference.theme),
-        html.input(type="hidden", name="next", value=get_route_path(request.scope)),
+        html.input(
+            type="hidden",
+            name="next",
+            value=getattr(request.state, "theme_return_path", get_route_path(request.scope)),
+        ),
         ToggleSwitch(
             "dark_mode",
             "Dark mode",

@@ -475,7 +475,16 @@ def test_native_connection_test_failure_stays_visible_with_status_and_reference(
 
     assert response.status_code == 503
     assert "connection test could not be completed" in response.text.casefold()
+    assert "MSS:" in response.text
     assert "ref-" in response.text
+    fragment = client.post(
+        "/security/secrets/mss/test",
+        data={"csrf_token": csrf_from(client.get("/security").text)},
+        headers={"HX-Request": "true", "HX-Target": "connection-status-list"},
+    )
+    assert fragment.status_code == 503
+    assert 'data-feedback-scope="connection-health:mss"' in fragment.text
+    assert "MSS:" in fragment.text
 
 
 def test_mcscop_credentials_are_saved_tested_and_available_at_run_boundary(

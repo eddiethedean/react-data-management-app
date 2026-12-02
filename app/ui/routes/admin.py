@@ -110,7 +110,11 @@ _PROMOTION_ERRORS = {
 
 
 def _user_table(
-    request: Request, listing: UserListingValues, csrf_token: str, authentication_mode: str
+    request: Request,
+    listing: UserListingValues,
+    csrf_token: str,
+    authentication_mode: str,
+    current_user_id: str,
 ):
     return ui.user_table(
         request,
@@ -123,6 +127,7 @@ def _user_table(
         page_count=listing["page_count"],
         total_users=listing["total_users"],
         page_size=ADMIN_PAGE_SIZE,
+        current_user_id=current_user_id,
     )
 
 
@@ -132,6 +137,7 @@ async def _user_mutation_response(
     *,
     csrf_token: str,
     authentication_mode: str,
+    current_user_id: str,
     notice: str,
 ) -> Response:
     query = urlencode(
@@ -146,7 +152,7 @@ async def _user_mutation_response(
         request,
         redirect=redirect_path(request, f"/admin/users?{query}"),
         fragment=ok_fragment(
-            _user_table(request, listing, csrf_token, authentication_mode),
+            _user_table(request, listing, csrf_token, authentication_mode, current_user_id),
             oob=(user_match_count_oob(listing["total_users"]),),
             toast=_USER_NOTICES[notice],
             reswap="outerHTML",
@@ -198,11 +204,14 @@ def register_admin_routes(app: Hedron, fragment_router: HedronRouter) -> None:
             total_users=listing["total_users"],
             page_size=ADMIN_PAGE_SIZE,
             success=listing["user_success"],
+            current_user_id=auth.user.id,
         )
         if is_filter_fragment(request, "#user-directory", "#user-directory-body"):
             target = hx_target(request)
             if target == "#user-directory-body":
-                body = _user_table(request, listing, csrf, settings.authentication_mode)
+                body = _user_table(
+                    request, listing, csrf, settings.authentication_mode, auth.user.id
+                )
                 return await interaction_response(
                     request,
                     ok_fragment(
@@ -428,6 +437,7 @@ def register_admin_routes(app: Hedron, fragment_router: HedronRouter) -> None:
             listing,
             csrf_token=auth.session.csrf_token,
             authentication_mode=settings.authentication_mode,
+            current_user_id=auth.user.id,
             notice=notice,
         )
 
@@ -491,6 +501,7 @@ def register_admin_routes(app: Hedron, fragment_router: HedronRouter) -> None:
             listing,
             csrf_token=csrf,
             authentication_mode=settings.authentication_mode,
+            current_user_id=auth.user.id,
             notice="role-updated"
             if result is PromotionResult.PROMOTED
             else "already-administrator",

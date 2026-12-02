@@ -441,7 +441,24 @@ def test_admin_invite_and_toggle_toasts(htmx, make_user) -> None:
     assert_fragment_body(toggle_adapter, contains="user-directory-body")
     assert_html_contains(toggle_adapter, "hedron-toast")
     assert_html_contains(toggle_adapter, "account status was updated")
-    assert_html_contains(toggle_adapter, "hedron-dialog")
+    assert_html_contains(toggle_adapter, "Current account")
+    assert_html_contains(toggle_adapter, "Enable")
+    # Both rows are now ineligible for a disable dialog: the current admin and
+    # the newly disabled account. Re-enabling restores only the target action.
+    assert "toggle-user-" not in toggled.text
+    reenabled = htmx.post(
+        f"/admin/users/{target.id}/toggle",
+        data={
+            "csrf_token": csrf_from(htmx.get("/admin/users").text),
+            "q": "",
+            "status": "",
+            "page": "1",
+        },
+        headers={"HX-Target": "#user-directory-body", "Accept": "text/html"},
+    )
+    assert reenabled.status_code == 200
+    assert reenabled.text.count(f'id="toggle-user-{target.id}"') == 1
+    assert "Current account" in reenabled.text
 
 
 def test_promotion_htmx_keeps_filter_and_page_and_replaces_only_directory_body(

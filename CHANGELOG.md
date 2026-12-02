@@ -1,16 +1,29 @@
 # Changelog
 
-## [Unreleased]
+## [021226.2] — 2026-12-02
 
 ### Added
 
-- LD-6: approved route and write-mode diagnostics with immutable multi-case plans,
+- LD-6 (CDO-5058): approved route and write-mode diagnostics with immutable multi-case plans,
   verified synthetic seeds and source fixtures, all 55 route/policy candidates, separate
   Foundry provisioning consent, and bounded Databricks compute/SQL readiness.
 - Per-case typed readback and identity-fenced PostgreSQL cleanup, independent Foundry
   sibling and Delta version/staging evidence, and sanitized matrix support reports.
 - Route matrix administrator/operator guidance, fixture downloads, and isolated
   integration and desktop regression coverage. NIPR live acceptance remains pending.
+
+### Changed
+
+- Bumped the application version to `021226.2`.
+- Refreshed administrator diagnostics and team documentation screenshots.
+
+### Fixed
+
+- Preserve explicit matrix case scope and compatible selections after rejected previews,
+  with canonical navigation, support references and structured audit events.
+- Keep new pipeline configuration status independent of previous transfer updates.
+- Preserve provider-specific connection test feedback, replace stale CSV scan notifications,
+  and improve administrator account action feedback.
 
 ## [021226.1] — 2026-12-02
 

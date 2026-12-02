@@ -76,6 +76,7 @@ def register_pipeline_csv_routes(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     toast=detail,
                     toast_tone="danger",
+                    toast_scope="csv-inspection",
                     oob=(
                         OobUpdate(
                             Badge("Scan failed", tone="danger"),
@@ -100,6 +101,7 @@ def register_pipeline_csv_routes(
             ok_fragment(
                 inspection_fragment(upload, inspection),
                 toast=f"Scanned {inspection.filename}: {len(inspection.columns)} columns detected.",
+                toast_scope="csv-inspection",
                 oob=(
                     OobUpdate(
                         Badge("Scan complete", tone="success"),

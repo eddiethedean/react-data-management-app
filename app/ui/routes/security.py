@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import cast
 from urllib.parse import urlsplit
 
@@ -34,6 +35,7 @@ from app.services.accounts import (
 )
 from app.services.auth import revoke_session
 from app.services.mailer import schedule_email_delivery
+from app.services.secret_catalog import SECRET_CATALOG
 from app.services.secrets import (
     ConnectionEditConflict,
     ConnectionNotConfiguredError,
@@ -949,6 +951,8 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
         settings: SettingsDep,
         _csrf: RequireCsrf,
     ) -> Response:
+        provider_label = SECRET_CATALOG.require(provider).label
+        feedback_scope = f"connection-health:{provider}"
         try:
             specification = require_secret_provider(provider, settings)
             checked = await run_owned_sync(
@@ -970,6 +974,7 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
                 else "connection_invalid"
             )
             outcome = connection_failure(code, reference_id=reference_id)
+            outcome = replace(outcome, title=f"{provider_label}: {outcome.title}")
             values = security_page_values(db, auth.user, settings)
             if not is_htmx_request(request):
                 request.state.security_page_feedback = outcome
@@ -1000,25 +1005,22 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
                         if isinstance(exc, SecretStorageError)
                         else status.HTTP_400_BAD_REQUEST
                     ),
-                    toast=(
-                        f"{outcome.message} Reference: {outcome.reference_id}."
-                        if outcome.reference_id
-                        else outcome.message
-                    ),
                     oob=(
                         request_feedback_oob(
                             outcome.message,
                             title=outcome.title,
                             reference_id=outcome.reference_id,
+                            scope=feedback_scope,
                         ),
                     ),
-                    toast_tone="danger" if isinstance(exc, SecretStorageError) else "warning",
                 ),
             )
         values = security_page_values(db, auth.user, settings)
         outcome = connection_outcome(checked)
         toast = (
-            outcome.title if outcome is not None else f"{specification.label} connection checked."
+            f"{specification.label}: {outcome.title}"
+            if outcome is not None
+            else f"{specification.label} connection checked."
         )
         toast_tone = (
             "success"
@@ -1039,6 +1041,7 @@ def register_security_routes(app: Hedron, fragment_router: HedronRouter) -> None
                 ),
                 toast=toast,
                 toast_tone=toast_tone,
+                toast_scope=feedback_scope,
             ),
         )
 

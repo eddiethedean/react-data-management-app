@@ -16,7 +16,7 @@ resolution-markers = [
 
 [[package]]
 name = "access-registry"
-version = "21226.1"
+version = "21226.2"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

@@ -596,3 +596,148 @@ document.addEventListener("change", (event) => {
 
 syncNewDestinationName();
 syncPipelineEditor();
+
+// Match the server's versioned case catalog. Incompatible selections never
+// become part of a submitted plan, even when users change coverage mid-form.
+function syncDiagnosticMatrix(form) {
+  const coverage = form.querySelector('[name="selection"]');
+  const reference = form.querySelector('[name="reference"]');
+  const scope = form.querySelector('[name="case_scope"]');
+  if (!coverage || !reference || !scope) return;
+  const remote = coverage.value === "remote";
+  reference.disabled = !remote;
+  const referenceField = form.querySelector("[data-matrix-reference-field]");
+  if (referenceField) referenceField.hidden = !remote;
+  let eligibleCount = 0;
+  let checkedCount = 0;
+  form.querySelectorAll('input[name="case_ids"]').forEach((input) => {
+    const eligible =
+      coverage.value === "full" ||
+      (coverage.value === "fanout" && input.dataset.matrixFanout === "true") ||
+      (remote && input.dataset.matrixReference === reference.value);
+    if (!eligible) input.checked = false;
+    input.disabled = !eligible;
+    const label = input.closest("label");
+    if (label) label.hidden = !eligible;
+    if (eligible) {
+      eligibleCount += 1;
+      if (input.checked) checkedCount += 1;
+    }
+  });
+  form.querySelectorAll("[data-matrix-case-group]").forEach((group) => {
+    group.hidden = !group.querySelector('input[name="case_ids"]:not(:disabled)');
+  });
+  const hint = form.querySelector("#diagnostic-matrix-case-hint");
+  const emptySubset = scope.value === "subset" && checkedCount === 0;
+  const guidance = emptySubset
+    ? `${eligibleCount} compatible cases. Choose at least one case or explicitly select All compatible cases.`
+    : `${eligibleCount} compatible cases. ${scope.value === "subset" ? `${checkedCount} selected.` : "All compatible cases will be included."}`;
+  if (hint && hint.textContent !== guidance) hint.textContent = guidance;
+  scope.setCustomValidity(emptySubset ? "Choose at least one compatible case or All compatible cases." : "");
+}
+
+function initializeDiagnosticMatrix() {
+  document.querySelectorAll("[data-diagnostic-matrix-form]").forEach(syncDiagnosticMatrix);
+}
+
+document.addEventListener("change", (event) => {
+  const form = event.target.closest?.("[data-diagnostic-matrix-form]");
+  if (!form) return;
+  const scope = form.querySelector('[name="case_scope"]');
+  if (!scope) return;
+  if (event.target.matches('input[name="case_ids"]') && event.target.checked) {
+    scope.value = "subset";
+  } else if (event.target === scope) {
+    if (scope.value === "all") {
+      form.querySelectorAll('input[name="case_ids"]').forEach((input) => { input.checked = false; });
+    } else {
+      const details = form.querySelector("details");
+      if (details) details.open = true;
+    }
+  }
+  syncDiagnosticMatrix(form);
+});
+document.addEventListener("submit", (event) => {
+  if (event.target.matches?.("[data-diagnostic-matrix-form]")) {
+    syncDiagnosticMatrix(event.target);
+  }
+}, true);
+document.addEventListener("htmx:afterSettle", initializeDiagnosticMatrix);
+window.addEventListener("pageshow", initializeDiagnosticMatrix);
+
+// Keep the most recent notification for each deliberately scoped activity.
+// Other independent notifications maintain Hedron's normal queue semantics.
+const observedToastHosts = new WeakSet();
+const resolvedFeedbackToasts = new WeakSet();
+const seenProviderFeedback = new WeakSet();
+function reconcileScopedToasts(host) {
+  const scopes = new Map();
+  const feedback = new Map();
+  host.querySelectorAll("[data-feedback-scope]").forEach((node) => {
+    const scope = node.dataset.feedbackScope;
+    feedback.get(scope)?.remove();
+    feedback.set(scope, node);
+    if (!seenProviderFeedback.has(node)) {
+      seenProviderFeedback.add(node);
+      host.querySelectorAll("[data-hedron-toast][data-toast-scope]").forEach((toast) => {
+        if (toast.dataset.toastScope === scope) toast.remove();
+      });
+    }
+  });
+  let latestConnectionSuccess = null;
+  host.querySelectorAll("[data-hedron-toast][data-toast-scope]").forEach((toast) => {
+    const scope = toast.dataset.toastScope;
+    scopes.get(scope)?.remove();
+    scopes.set(scope, toast);
+    if (scope.startsWith("connection-health:") && toast.classList.contains("hedron-toast-success")) {
+      latestConnectionSuccess?.remove();
+      latestConnectionSuccess = toast;
+      // Only a newly received successful check of this exact provider resolves
+      // its request feedback; a prior success must not dismiss a later failure.
+      if (!resolvedFeedbackToasts.has(toast)) {
+        resolvedFeedbackToasts.add(toast);
+        feedback.get(scope)?.remove();
+      }
+    }
+  });
+}
+document.addEventListener("click", (event) => {
+  const dismiss = event.target.closest?.("[data-feedback-dismiss]");
+  dismiss?.closest("[data-feedback-scope]")?.remove();
+});
+function initializeScopedToasts() {
+  const host = document.getElementById("hedron-toast");
+  if (!host) return;
+  reconcileScopedToasts(host);
+  if (observedToastHosts.has(host)) return;
+  observedToastHosts.add(host);
+  new MutationObserver(() => reconcileScopedToasts(host)).observe(host, {
+    childList: true,
+    subtree: true,
+  });
+}
+document.addEventListener("htmx:oobAfterSwap", initializeScopedToasts);
+document.addEventListener("htmx:afterSettle", initializeScopedToasts);
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initializeDiagnosticMatrix, { once: true });
+  document.addEventListener("DOMContentLoaded", initializeScopedToasts, { once: true });
+} else {
+  initializeDiagnosticMatrix();
+  initializeScopedToasts();
+}
+
+// A rejected account toggle must not obscure its feedback behind a dialog.
+document.addEventListener("htmx:afterRequest", (event) => {
+  if (event.detail.failed && event.detail.elt?.closest?.("[data-user-toggle-form]")) {
+    event.detail.elt.closest("dialog")?.close();
+  }
+});
+
+// Background updates for a previous run must not replace an unsaved new-route
+// workflow summary. Starting a new run navigates to its own monitor as before.
+document.addEventListener("htmx:oobBeforeSwap", (event) => {
+  const target = event.detail.target;
+  if (target?.id !== "pipeline-workflow-status" || target.dataset.newRoute !== "true") return;
+  if (document.querySelector('#pipeline-form [name="pipeline_id"]')?.value) return;
+  event.detail.shouldSwap = false;
+});

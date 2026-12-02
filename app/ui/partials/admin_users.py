@@ -118,6 +118,7 @@ def user_table(
     page_count: int,
     total_users: int | None = None,
     page_size: int = 50,
+    current_user_id: str | None = None,
 ) -> Component[Any]:
     """Directory with native table actions and independently composed dialogs."""
     rows: list[list[NodeLike]] = []
@@ -148,7 +149,9 @@ def user_table(
                     },
                 )
             )
-        if user.status == UserStatus.PENDING.value:
+        if user.id == current_user_id:
+            actions.append(Text("Current account", role="caption"))
+        elif user.status == UserStatus.PENDING.value:
             for action, label in (("approve", "Approve"), ("deny", "Deny")):
                 actions.append(
                     Form(
@@ -185,6 +188,7 @@ def user_table(
                 ),
                 action=form_action(request, f"admin/users/{user.id}/toggle"),
                 method="post",
+                data={"user-toggle-form": "true"},
                 **hx_attrs(
                     request,
                     path=f"admin/users/{user.id}/toggle",
@@ -325,6 +329,7 @@ def user_directory(
     total_users: int | None = None,
     page_size: int = 50,
     success: str = "",
+    current_user_id: str | None = None,
 ) -> Component[Any]:
     status_options = [("", "All"), *[(item.value, item.value) for item in UserStatus]]
     return Section(
@@ -383,6 +388,7 @@ def user_directory(
             page_count=page_count,
             total_users=total_users,
             page_size=page_size,
+            current_user_id=current_user_id,
         ),
         id="user-directory",
     )

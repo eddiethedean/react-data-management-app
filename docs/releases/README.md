@@ -8,7 +8,8 @@ Published status requires separate tag/package and release-approval evidence.
 | Release note | Status | Scope |
 |---|---|---|
 | [Unreleased changes](../../CHANGELOG.md#unreleased) | Current working-tree additions | Credential-generation guards, timestamp/numeric/CSV integrity, recovery retention, queue wakeups, token expiry, and the four-provider desktop demo |
-| [Data Mover 021226.1](../../CHANGELOG.md#0212261--2026-12-02) | Current repository release | LD-5 (CDO-5054) approved CSV-to-PostgreSQL smoke transfer with bounded readback, independent cleanup and fenced recovery; diagnostic child authorization migration; documentation and screenshot tooling. NIPR acceptance pending. |
+| [Data Mover 021226.2](../../CHANGELOG.md#0212262--2026-12-02) | Current repository release | LD-6 (CDO-5058) approved route and write-mode matrix, verified synthetic fixtures and cleanup evidence, explicit case selection, and improved desktop feedback. NIPR acceptance pending. |
+| [Data Mover 021226.1](../../CHANGELOG.md#0212261--2026-12-02) | Historical repository release | LD-5 (CDO-5054) approved CSV-to-PostgreSQL smoke transfer with bounded readback, independent cleanup and fenced recovery; diagnostic child authorization migration; documentation and screenshot tooling. NIPR acceptance pending. |
 | [Data Mover 021226.0](../../CHANGELOG.md#0212260--2026-12-02) | Historical repository release | LD-4 (CDO-5047) sanitized diagnostic support reports and evidence accuracy |
 | [Data Mover 011226.1](../../CHANGELOG.md#0112261--2026-12-01) | Historical repository release | Partial connection editing and expanded test quality gates |
 | [Data Mover 011226.0](../../CHANGELOG.md#0112260--2026-12-01) | Historical repository release | Version bump |

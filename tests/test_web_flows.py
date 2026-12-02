@@ -82,6 +82,9 @@ def test_admin_invite_toggle_filter_and_self_protection(client, make_user) -> No
         assert admin is not None
         admin_id = admin.id
 
+    assert "Current account" in users.text
+    assert f"toggle-user-{admin_id}" not in users.text
+    assert f"toggle-user-{target.id}" in users.text
     self_toggle = client.post(
         f"/admin/users/{admin_id}/toggle",
         data={"csrf_token": csrf_from(client.get("/admin/users").text)},
@@ -108,6 +111,11 @@ def test_admin_invite_toggle_filter_and_self_protection(client, make_user) -> No
     filtered = client.get("/admin/users", params={"q": "managed.user", "status": "disabled"})
     assert filtered.status_code == 200
     assert "managed.user@example.gov" in filtered.text
+    refreshed = client.get(
+        "/admin/users", headers={"HX-Request": "true", "HX-Target": "user-directory-body"}
+    )
+    assert "Current account" in refreshed.text
+    assert f"toggle-user-{admin_id}" not in refreshed.text
 
 
 def test_admin_promotes_a_user_and_records_the_change(client, make_user) -> None:

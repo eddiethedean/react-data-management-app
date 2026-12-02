@@ -82,8 +82,19 @@
     },
     {
       "filename": "team.jpg",
-      "state": "dark; isolated demo user directory",
-      "sha256": "3eca426fcbb0692b80380ac18588974e02358e7a9b02938ae879a1a825f13cf5"
+      "state": "dark; isolated demo user directory; current administrator is labeled Current account",
+      "sha256": "3697c10e0c26a90e8a370277fae112b39e4c17b93e58bf868d2fe3d808acb504",
+      "capturedAt": "2026-12-02T19:24:02+00:00",
+      "appVersion": "021226.1",
+      "viewport": {
+        "width": 1440,
+        "height": 1000
+      },
+      "image": {
+        "width": 1440,
+        "height": 1051
+      },
+      "mode": "isolated synthetic loopback demo, desktop browser regression"
     },
     {
       "filename": "audit-activity.jpg",
@@ -103,9 +114,9 @@
     },
     {
       "filename": "live-diagnostics.jpg",
-      "state": "dark; administrator Diagnostics ready; readiness checks, approved scratch smoke preview and route matrix selection; no checks started",
-      "sha256": "5cf2cce7090e884c9802aba489cbaf5a27a164ad6e650c00ee4df6238a2aa256",
-      "capturedAt": "2026-12-02T17:57:09+00:00",
+      "state": "dark; administrator Diagnostics ready; readiness, smoke preview and explicit coverage and case scope selection; no checks started",
+      "sha256": "b50eaf1fff8376ef612d65f7eb5a807814e5a973cc2ad7300ce154f654591844",
+      "capturedAt": "2026-12-02T19:40:40+00:00",
       "appVersion": "021226.1",
       "viewport": {
         "width": 1440,
@@ -115,7 +126,7 @@
         "width": 1440,
         "height": 1937
       },
-      "mode": "isolated synthetic loopback demo, LD-6 working tree, desktop browser regression"
+      "mode": "isolated synthetic loopback demo, desktop browser regression"
     },
     {
       "filename": "transfer-lifecycle-light.gif",
@@ -182,8 +193,19 @@
     },
     {
       "filename": "team-light.jpg",
-      "state": "light; isolated demo user directory",
-      "sha256": "3223a945b58a549c29fe2fdb3ffc4d050be730756828fae445555444142de9ac"
+      "state": "light; isolated demo user directory; current administrator is labeled Current account",
+      "sha256": "8553cf564fdf2d52955d696c482319ef30202f88915e19e6c803ea25899c45ee",
+      "capturedAt": "2026-12-02T19:24:02+00:00",
+      "appVersion": "021226.1",
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      },
+      "image": {
+        "width": 1280,
+        "height": 1041
+      },
+      "mode": "isolated synthetic loopback demo, desktop browser regression"
     },
     {
       "filename": "audit-activity-light.jpg",
@@ -203,9 +225,9 @@
     },
     {
       "filename": "live-diagnostics-light.jpg",
-      "state": "light; administrator Diagnostics ready; readiness checks, approved scratch smoke preview and route matrix selection; no checks started",
-      "sha256": "7d8a9267e5a6996c035556fd30226f0ba3da4e75b257a3c98eb448e7fbebab0c",
-      "capturedAt": "2026-12-02T17:57:09+00:00",
+      "state": "light; administrator Diagnostics ready; readiness, smoke preview and explicit coverage and case scope selection; no checks started",
+      "sha256": "962d71eaa1242db3fd35e7548161f7c263ce4c103795f77f4e1743d70f27a9c7",
+      "capturedAt": "2026-12-02T19:40:41+00:00",
       "appVersion": "021226.1",
       "viewport": {
         "width": 1280,
@@ -215,7 +237,7 @@
         "width": 1280,
         "height": 1927
       },
-      "mode": "isolated synthetic loopback demo, LD-6 working tree, desktop browser regression"
+      "mode": "isolated synthetic loopback demo, desktop browser regression"
     }
   ]
 }

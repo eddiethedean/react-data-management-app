@@ -46,6 +46,12 @@ dataset creation cases are separate from the 55 route cases.
 
 1. Open **Admin → Diagnostics → Route and write mode diagnostics**. Choose the coverage
    option, a reference destination if applicable, and optionally a smaller case subset.
+   The browser shows only compatible cases for the chosen coverage and reference destination;
+   switching coverage clears incompatible selections. Choose **All compatible cases** or
+   **Only checked cases** explicitly. If a chosen subset becomes empty, select a compatible
+   case or explicitly switch to all cases before previewing again. A rejected selection
+   returns to Diagnostics with the compatible draft, an inline correction message, and a
+   support reference.
    Select **Allow starting approved stopped Databricks compute for this plan** only if
    authorized. Choose either separate dataset creation checkbox only if the operator has
    approved the specific parent folder.

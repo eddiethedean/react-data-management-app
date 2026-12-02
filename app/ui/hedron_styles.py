@@ -231,6 +231,9 @@ def desktop_default_styles() -> str:
 }
 """
     accessibility_presentation = """@layer components {
+  [data-diagnostic-matrix-form] [hidden] {
+    display: none !important;
+  }
   .data-mover-visually-hidden {
     position: absolute;
     width: 1px;

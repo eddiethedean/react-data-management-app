@@ -12,6 +12,7 @@ from hedron import (
     ActionTrace,
     Alert,
     Badge,
+    Button,
     FragmentRegion,
     InteractionPolicy,
     InteractionResult,
@@ -23,6 +24,7 @@ from hedron import (
 from hedron import swap as build_swap
 from hedron.responses import render_interaction
 from hedron_core import NodeLike
+from hedron_core.html import NativeElement
 from starlette.responses import Response
 
 from app.ui import regions as region_defs
@@ -107,9 +109,17 @@ def toast_oob(
     message: str,
     *,
     tone: ToastTone = "success",
+    scope: str | None = None,
 ) -> OobUpdate:
+    toast: NodeLike = Toast(message, tone=tone, ttl_ms=3000)
+    if scope:
+        # Hedron moves toast nodes into its host, discarding wrapping elements.
+        # Keep the grouping marker on the native toast itself.
+        native = toast.render()
+        if isinstance(native, NativeElement):
+            toast = native.with_attributes({**native.attributes, "data-toast-scope": scope})
     return OobUpdate(
-        content=Toast(message, tone=tone, ttl_ms=3000),
+        content=toast,
         element_id="hedron-toast",
         swap="beforeend",
     )
@@ -120,13 +130,24 @@ def request_feedback(
     *,
     title: str = "Request could not be completed.",
     reference_id: str = "",
+    scope: str | None = None,
 ) -> NodeLike:
     return html.div(
         Alert(message or "The request could not be completed.", title=title, tone="danger"),
         html.p(f"Reference: {reference_id}", role="caption") if reference_id else None,
-        id="request-feedback",
+        Button(
+            "Dismiss",
+            type="button",
+            variant="secondary",
+            size="sm",
+            attrs={"data-feedback-dismiss": "true"},
+        )
+        if scope
+        else None,
+        id="request-feedback" if not scope else f"request-feedback-{scope.replace(':', '-')}",
         role="region",
-        aria={"label": "Request feedback"},
+        aria={"label": "Request feedback" if not scope else title},
+        data={"feedback-scope": scope} if scope else {},
     )
 
 
@@ -135,12 +156,13 @@ def request_feedback_oob(
     *,
     title: str = "Request could not be completed.",
     reference_id: str = "",
+    scope: str | None = None,
 ) -> OobUpdate:
-    """Persist a request failure in the page-level feedback region."""
+    """Persist request feedback, optionally independently of unrelated requests."""
     return OobUpdate(
-        content=request_feedback(message, title=title, reference_id=reference_id),
+        content=request_feedback(message, title=title, reference_id=reference_id, scope=scope),
         element_id="hedron-toast",
-        swap="innerHTML",
+        swap="beforeend" if scope else "innerHTML",
     )
 
 
@@ -227,6 +249,7 @@ def ok_fragment(
     push_url: str | bool | None = None,
     toast: str | None = None,
     toast_tone: ToastTone = "success",
+    toast_scope: str | None = None,
     redirect: str | None = None,
     status_code: int = 200,
     region_id: str | None = None,
@@ -242,7 +265,7 @@ def ok_fragment(
     effective_policy = policy or APP_POLICY
     return build_swap(
         content,
-        toast=toast_oob(toast, tone=toast_tone) if toast else None,
+        toast=toast_oob(toast, tone=toast_tone, scope=toast_scope) if toast else None,
         oob=oob,
         push_url=push_url,
         redirect=redirect,

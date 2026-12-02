@@ -11,6 +11,7 @@ from app.config import get_settings
 from app.connectors.postgres import PostgresConnector, connect
 from app.database import SessionLocal
 from app.models import (
+    AuditEvent,
     LiveDiagnosticChild,
     LiveDiagnosticMatrixPlan,
     LiveDiagnosticResource,
@@ -817,12 +818,48 @@ def test_matrix_selection_validation_and_expired_preview(client, matrix_environm
         data={
             "submission_key": str(uuid.uuid4()),
             "selection": "fanout",
-            "case_ids": ["matrix.csv.postgres.append"],
+            "case_ids": ["matrix.csv.postgres.append", "matrix.csv.postgres.create"],
+            "startup": "true",
+            "provision": ["mss"],
             "csrf_token": csrf,
         },
     )
-    assert invalid.status_code == 409
+    assert invalid.status_code == 303
+    ref = invalid.headers["X-Support-Reference"]
+    correction = client.get(invalid.headers["location"])
+    assert correction.status_code == 200
+    assert "Some selected cases are not available for this coverage option." in correction.text
+    assert ref in correction.text
+    assert 'id="diagnostic-matrix-setup"' in correction.text
+    assert 'id="side-nav"' in correction.text
+    assert "/admin/diagnostics?matrix_draft=" in invalid.headers["location"]
+    from html.parser import HTMLParser
+
+    class CheckedInputs(HTMLParser):
+        checked: set[tuple[str | None, str | None]] = set()
+
+        def handle_starttag(self, tag, attrs):
+            data = dict(attrs)
+            if tag == "input" and "checked" in data:
+                self.checked.add((data.get("name"), data.get("value")))
+
+    parsed = CheckedInputs()
+    parsed.feed(correction.text)
+    assert ("case_ids", "matrix.csv.postgres.create") in parsed.checked
+    assert ("case_ids", "matrix.csv.postgres.append") not in parsed.checked
+    assert ("startup", "true") in parsed.checked
+    assert ("provision", "mss") in parsed.checked
     with SessionLocal() as db:
+        event = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == "error.diagnostic.matrix.preview_rejected"
+            )
+        )
+        assert event is not None
+        detail = json.loads(event.detail)
+        assert detail["error_code"] == "matrix_subset_invalid"
+        assert detail["reference_id"] == ref
+        assert detail["exception_type"] == "ValueError"
         plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
         assert plan is not None
         plan.expires_at = utcnow() - timedelta(minutes=1)
@@ -1202,3 +1239,81 @@ def test_matrix_uses_schema_discovered_from_multiple_foundry_files(
     csrf, _, url = _preview_plan(client, selection="remote", reference="postgres", case_ids=[key])
     suite_id = _launch(client, csrf, url)
     assert _complete(runtime, suite_id)[key]["code"] == "matrix_transfer_verified"
+
+
+def test_matrix_rejected_only_case_requires_explicit_coverage_choice(client, matrix_environment):
+    csrf, _, _ = _preview_plan(client, case_ids=["matrix.csv.postgres.create"])
+    with SessionLocal() as db:
+        before = db.query(LiveDiagnosticMatrixPlan).count()
+    url = "/admin/diagnostics/matrix/preview"
+
+    def submit(**fields):
+        return client.post(
+            url,
+            data={
+                "csrf_token": csrf,
+                "submission_key": str(uuid.uuid4()),
+                "selection": "fanout",
+                **fields,
+            },
+        )
+
+    invalid = submit(case_scope="subset", case_ids=["matrix.csv.postgres.append"])
+    assert invalid.status_code == 303
+    correction = client.get(invalid.headers["location"])
+    assert 'value="subset" selected' in correction.text
+    empty = submit(case_scope="subset")
+    assert empty.status_code == 303
+    assert "Choose at least one compatible case" in client.get(empty.headers["location"]).text
+    with SessionLocal() as db:
+        assert db.query(LiveDiagnosticMatrixPlan).count() == before
+    full = submit(case_scope="all")
+    assert full.status_code == 303
+    plan_id = parse_qs(urlsplit(full.headers["location"]).query)["matrix_plan_id"][0]
+    with SessionLocal() as db:
+        plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
+        assert plan is not None
+        cases = json.loads(plan.plan_json)["cases"]
+        assert (
+            sum(c["code"] != "matrix_case_unselected" if "code" in c else True for c in cases) == 4
+        )
+
+
+def test_matrix_correction_draft_is_bounded_owner_bound_and_expiring(monkeypatch):
+    from app.ui.diagnostic_matrix_draft import (
+        MAX_DRAFT_TOKEN_LENGTH,
+        MatrixDraft,
+        decode_matrix_draft,
+        encode_matrix_draft,
+        matrix_draft_path,
+    )
+
+    settings = get_settings()
+    monkeypatch.setattr("app.ui.diagnostic_matrix_draft.time.time", lambda: 1000)
+    draft = MatrixDraft(
+        selection="full",
+        case_scope="subset",
+        case_ids=tuple(SCENARIOS),
+        startup=True,
+        provision=("mss", "mcscop"),
+        error_code="matrix_selection_invalid",
+        support_reference="ref-1234567890abcdef",
+    )
+    token = encode_matrix_draft(draft, user_id="owner-a", settings=settings)
+    assert len(token) <= MAX_DRAFT_TOKEN_LENGTH
+    assert len(matrix_draft_path(token)) <= 2048
+    assert decode_matrix_draft(token, user_id="owner-a", settings=settings) == draft
+    for changed, owner in [
+        (token, "owner-b"),
+        (token[:-1] + "x", "owner-a"),
+        ("payload.☃", "owner-a"),
+    ]:
+        invalid = decode_matrix_draft(changed, user_id=owner, settings=settings)
+        assert invalid.error_code == "matrix_draft_unavailable"
+        assert invalid.case_scope == "subset"
+        assert not invalid.case_ids and not invalid.support_reference
+    monkeypatch.setattr("app.ui.diagnostic_matrix_draft.time.time", lambda: 2400)
+    assert (
+        decode_matrix_draft(token, user_id="owner-a", settings=settings).error_code
+        == "matrix_draft_unavailable"
+    )

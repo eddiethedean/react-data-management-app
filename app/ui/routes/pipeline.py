@@ -3791,6 +3791,7 @@ def _pipeline_body(
     run_status: str = "",
     demo_mode: bool = True,
     owner_id: str = "",
+    configure_route: bool = False,
     writer_policy: WriterPolicy,
 ):
     source_catalogs = _configured_catalogs(connections, role="source", writer_policy=writer_policy)
@@ -4045,16 +4046,18 @@ def _pipeline_body(
         indicator=INDICATOR,
         busy="region",
     )
+    new_route = configure_route and not pipeline_id
     setup_flow = html.div(
         _pipeline_workflow(
             ready_count=ready_count,
             connection_count=len(connections),
             pipeline_saved=bool(pipeline_id),
-            has_visible_run=run_monitor is not None,
-            run_status=run_status,
+            has_visible_run=run_monitor is not None and not new_route,
+            run_status="" if new_route else run_status,
             initial_run_ready=initial_run_ready,
         ),
         id="pipeline-workflow-status",
+        data={"new-route": "true"} if new_route else {},
     )
     return [
         PageHeader(
@@ -4675,6 +4678,7 @@ def _pipeline_body(
             active=(
                 "Route setup"
                 if notice == "saved"
+                or configure_route
                 or run_monitor is None
                 or (pipeline_id and not request.query_params.get("run_id"))
                 else "Live transfer"
@@ -4791,6 +4795,7 @@ def register_pipeline_routes(
                 run_status,
                 settings.is_demo_mode,
                 catalog_runner_factory(request),
+                configure,
             )
         else:
             body = _pipeline_landing_body(
@@ -4960,6 +4965,7 @@ def _pipeline_body_in_thread(
     run_status,
     demo_mode,
     catalog_runner: CatalogOperationRunner,
+    configure_route: bool,
 ):
     """Build the provider-backed pipeline body with a thread-owned session."""
 
@@ -4983,6 +4989,7 @@ def _pipeline_body_in_thread(
             demo_mode=demo_mode,
             writer_policy=lambda provider: writer_enabled(provider, settings=settings),
             owner_id=user_id,
+            configure_route=configure_route,
         ),
     )
 

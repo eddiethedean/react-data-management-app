@@ -4,19 +4,33 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from datetime import UTC
 from typing import Annotated, Literal
 
 from fastapi import Form as FormField
-from fastapi import HTTPException, Request, status
+from fastapi import HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse, RedirectResponse
-from hedron import Badge, Button, Form, Hedron, HedronRouter, Inline, OobUpdate, Stack, Text, html
+from hedron import (
+    Alert,
+    Badge,
+    Button,
+    Form,
+    Hedron,
+    HedronRouter,
+    Inline,
+    OobUpdate,
+    Stack,
+    Text,
+    html,
+)
 from hedron.htmx import is_htmx_request
 from hedron_core import NodeLike
 from starlette.responses import Response
 
 from app.dependencies import AdminAuth, DbSession, RequireCsrf, SettingsDep
+from app.logging_config import log_event
 from app.models import LiveDiagnosticPreview, LiveDiagnosticRun, utcnow
 from app.services.diagnostic_matrix import (
     accept_matrix_plan,
@@ -26,7 +40,7 @@ from app.services.diagnostic_matrix import (
     owned_plan,
     plan_manifest,
 )
-from app.services.diagnostic_matrix_catalog import DESTINATIONS, LABELS, SCENARIOS
+from app.services.diagnostic_matrix_catalog import DESTINATIONS, LABELS, SCENARIOS, selected_cases
 from app.services.diagnostic_reports import (
     REPORT_LABELS,
     REPORT_MESSAGES,
@@ -60,6 +74,14 @@ from app.services.live_diagnostics import (
 )
 from app.services.secrets import decrypt_user_credentials_for_run_with_revision
 from app.ui.design_system import surface_card
+from app.ui.diagnostic_matrix_draft import (
+    MAX_DRAFT_TOKEN_LENGTH,
+    MatrixDraft,
+    correction_draft,
+    decode_matrix_draft,
+    encode_matrix_draft,
+    matrix_draft_path,
+)
 from app.ui.forms import csrf_hidden
 from app.ui.http import render_authenticated_view
 from app.ui.layout import INDICATOR, page_heading
@@ -318,30 +340,49 @@ def _scratch_setup(request: Request, settings, preview, *, csrf_token: str):
     return surface_card(Stack(*children, gap="md"))
 
 
-def _matrix_setup(request: Request, db: DbSession, plan, *, csrf_token: str):
+def _matrix_setup(request: Request, db: DbSession, plan, *, csrf_token: str, draft: MatrixDraft):
     choices = [
-        html.option("CSV fan-out (one representative policy per writer)", value="fanout"),
-        html.option("Remote source verification (one reference sink)", value="remote"),
-        html.option("Full route and write mode coverage", value="full"),
+        ("fanout", "CSV fan-out (one representative policy per writer)"),
+        ("remote", "Remote source verification (one reference sink)"),
+        ("full", "Full route and write mode coverage"),
     ]
+    fanout = selected_cases("fanout")
+    remote = {provider: selected_cases("remote", provider) for provider in DESTINATIONS}
     subset = html.details(
-        html.summary("Optional: choose a smaller full-coverage case subset"),
-        Text("Leave all cases unchecked to use the whole selected coverage option."),
+        html.summary("Optional: choose a smaller case subset"),
+        html.p(
+            "For Only checked cases, select at least one compatible case. To include the entire coverage option, choose All compatible cases.",
+            id="diagnostic-matrix-case-hint",
+            role="status",
+        ),
         *[
             html.fieldset(
                 html.legend(LABELS[provider]),
                 *[
                     html.label(
-                        html.input(type="checkbox", name="case_ids", value=case.key),
+                        html.input(
+                            type="checkbox",
+                            name="case_ids",
+                            value=case.key,
+                            checked=case.key in draft.case_ids,
+                            data={
+                                "matrix-fanout": "true" if case.key in fanout else "false",
+                                "matrix-reference": provider
+                                if case.key in remote[provider]
+                                else "",
+                            },
+                        ),
                         " " + case.label,
                         class_="data-mover-matrix-choice",
                     )
                     for case in SCENARIOS.values()
                     if case.destination == provider
                 ],
+                data={"matrix-case-group": "true"},
             )
             for provider in DESTINATIONS
         ],
+        open=draft.case_scope == "subset" or bool(draft.error),
     )
     children: list[NodeLike] = [
         html.h2("Route and write mode diagnostics"),
@@ -349,38 +390,77 @@ def _matrix_setup(request: Request, db: DbSession, plan, *, csrf_token: str):
             "Test approved synthetic data through the normal pipeline. Preview and acceptance do not write or start compute. Each selected route has its own generated scratch destination; seeded policies run in sequence. The suite has a 30-minute deadline."
         ),
         Form(
+            Alert(draft.error, tone="danger") if draft.error else None,
+            html.p(f"Reference: {draft.support_reference}", role="caption")
+            if draft.support_reference
+            else None,
             csrf_hidden(csrf_token),
             html.input(type="hidden", name="submission_key", value=str(uuid.uuid4())),
             html.label("Coverage", for_="diagnostic-matrix-selection"),
-            html.select(*choices, name="selection", id="diagnostic-matrix-selection"),
-            html.label(
-                "Reference destination (remote source verification only)",
-                for_="diagnostic-matrix-reference",
-            ),
             html.select(
-                *[html.option(LABELS[p], value=p) for p in DESTINATIONS],
-                name="reference",
-                id="diagnostic-matrix-reference",
+                *[
+                    html.option(label, value=value, selected=value == draft.selection)
+                    for value, label in choices
+                ],
+                name="selection",
+                id="diagnostic-matrix-selection",
+            ),
+            html.div(
+                html.label(
+                    "Reference destination (remote source verification only)",
+                    for_="diagnostic-matrix-reference",
+                ),
+                html.select(
+                    *[
+                        html.option(LABELS[p], value=p, selected=p == draft.reference)
+                        for p in DESTINATIONS
+                    ],
+                    name="reference",
+                    id="diagnostic-matrix-reference",
+                ),
+                data={"matrix-reference-field": "true"},
             ),
             html.label(
-                html.input(type="checkbox", name="startup", value="true"),
+                html.input(type="checkbox", name="startup", value="true", checked=draft.startup),
                 " Allow starting approved stopped Databricks compute for this plan (may incur charges). Saved startup policy and deployment gates still apply.",
+            ),
+            html.label("Case scope", for_="diagnostic-matrix-case-scope"),
+            html.select(
+                html.option(
+                    "All compatible cases", value="all", selected=draft.case_scope == "all"
+                ),
+                html.option(
+                    "Only checked cases", value="subset", selected=draft.case_scope == "subset"
+                ),
+                name="case_scope",
+                id="diagnostic-matrix-case-scope",
             ),
             subset,
             html.fieldset(
                 html.legend("Optional, separately approved dataset creation"),
                 html.label(
-                    html.input(type="checkbox", name="provision", value="mss"),
+                    html.input(
+                        type="checkbox",
+                        name="provision",
+                        value="mss",
+                        checked="mss" in draft.provision,
+                    ),
                     " Create a scratch MSS dataset (manual cleanup).",
                 ),
                 html.label(
-                    html.input(type="checkbox", name="provision", value="mcscop"),
+                    html.input(
+                        type="checkbox",
+                        name="provision",
+                        value="mcscop",
+                        checked="mcscop" in draft.provision,
+                    ),
                     " Create a scratch MCS-COP dataset (manual cleanup).",
                 ),
             ),
             Button("Preview route matrix", type="submit", variant="secondary"),
             action=form_action(request, "/admin/diagnostics/matrix/preview"),
             method="post",
+            data={"diagnostic-matrix-form": "true"},
         ),
     ]
     if plan is not None:
@@ -578,8 +658,17 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
         preview_id: str = "",
         matrix_plan_id: str = "",
         notice: str = "",
+        matrix_draft: Annotated[str, Query(max_length=MAX_DRAFT_TOKEN_LENGTH)] = "",
     ) -> Response:
         request.state.hedron_authenticated = True
+        draft = (
+            decode_matrix_draft(matrix_draft, user_id=auth.user.id, settings=settings)
+            if matrix_draft
+            else MatrixDraft()
+        )
+        page_path = matrix_draft_path(matrix_draft) if matrix_draft else "/admin/diagnostics"
+        if matrix_draft:
+            request.state.theme_return_path = page_path
         reconcile_stale_diagnostic_runs(db, user_id=auth.user.id)
         active = active_diagnostic_run(db, user_id=auth.user.id)
         deployment_run = deployment_diagnostic_run(db)
@@ -649,7 +738,9 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                 )
             ),
             _scratch_setup(request, settings, preview, csrf_token=auth.session.csrf_token),
-            _matrix_setup(request, db, matrix_plan, csrf_token=auth.session.csrf_token),
+            _matrix_setup(
+                request, db, matrix_plan, csrf_token=auth.session.csrf_token, draft=draft
+            ),
             _run_overview(request, selected, db=db, csrf_token=auth.session.csrf_token),
             *(
                 [
@@ -683,7 +774,7 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
             settings=settings,
             page_title="Live connection diagnostics",
             csrf_token=auth.session.csrf_token,
-            push_path="/admin/diagnostics",
+            push_path=page_path,
             headers={"Cache-Control": "no-store"},
         )
 
@@ -861,11 +952,28 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
         submission_key: Annotated[str, FormField(max_length=36)],
         selection: Annotated[str, FormField(max_length=16)],
         reference: Annotated[str, FormField(max_length=16)] = "",
+        case_scope: Annotated[str, FormField(max_length=16)] = "",
         case_ids: Annotated[list[str] | None, FormField(max_length=55)] = None,
         startup: Annotated[bool, FormField()] = False,
         provision: Annotated[list[str] | None, FormField(max_length=2)] = None,
     ) -> Response:
+        requested_cases = tuple(case_ids or ())
+        error_code = "matrix_selection_invalid"
         try:
+            if case_scope not in {"", "all", "subset"}:
+                raise ValueError("Invalid case scope")
+            if case_scope == "subset" and not requested_cases:
+                error_code = "matrix_subset_empty"
+                raise ValueError("Empty subset")
+            try:
+                selected_cases(selection, reference, requested_cases)
+            except ValueError:
+                if requested_cases:
+                    error_code = "matrix_subset_invalid"
+                raise
+            if case_scope == "all" and requested_cases:
+                error_code = "matrix_scope_conflict"
+                raise ValueError("Conflicting case scope")
             plan = create_matrix_plan(
                 db,
                 user=auth.user,
@@ -873,14 +981,42 @@ def register_diagnostics_routes(app: Hedron, fragment_router: HedronRouter) -> N
                 submission_key=submission_key,
                 selection=selection,
                 reference=reference,
-                subset=tuple(case_ids or ()),
+                subset=requested_cases,
                 startup=startup,
                 provision=tuple(provision or ()),
             )
-        except (ValueError, PermissionError) as exc:
-            raise HTTPException(
-                status_code=409, detail="The matrix selection or scratch approval is unavailable."
-            ) from exc
+        except ValueError as exc:
+            db.rollback()
+            reference_id = getattr(request.state, "support_reference", "")
+            draft = correction_draft(
+                selection=selection,
+                reference=reference,
+                case_scope=case_scope,
+                case_ids=requested_cases,
+                startup=startup,
+                provision=tuple(provision or ()),
+                error_code=error_code,
+                support_reference=reference_id,
+            )
+            log_event(
+                logging.getLogger(__name__),
+                "diagnostic.matrix.preview_rejected",
+                outcome="rejected",
+                error_code=error_code,
+                exception_type=type(exc).__name__,
+                reference_id=reference_id,
+                operation="diagnostic_matrix_preview",
+                user_id=auth.user.id,
+                http_status=409,
+            )
+            token = encode_matrix_draft(draft, user_id=auth.user.id, settings=settings)
+            return RedirectResponse(
+                redirect_path(request, matrix_draft_path(token)),
+                status_code=303,
+                headers={"X-Support-Reference": reference_id},
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Administrator required") from exc
         return RedirectResponse(
             redirect_path(request, f"/admin/diagnostics?matrix_plan_id={plan.id}"), status_code=303
         )
