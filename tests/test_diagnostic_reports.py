@@ -31,7 +31,7 @@ from app.models import (
 from app.schema import head_revision
 from app.services.diagnostic_reports import safe_http_status, safe_sqlstate
 from app.services.live_diagnostics import format_readiness_report
-from tests.helpers import ADMIN_EMAIL, ADMIN_PASSWORD, USER_PASSWORD, web_login
+from tests.helpers import ADMIN_EMAIL, API, USER_PASSWORD, web_login
 
 
 class _PreviewText(HTMLParser):
@@ -388,182 +388,6 @@ def _seed_linked_evidence():
         return run.id, child_run.id, unrelated_run.id, canary
 
 
-def test_owned_report_preview_and_download_project_linked_evidence(client, monkeypatch, make_user):
-    suite_id, child_id, unrelated_id, canary = _seed_linked_evidence()
-    from app.connectors import registry
-    from app.services import secrets
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("Opening a report must not resolve a connector or decrypt credentials")
-
-    monkeypatch.setattr(secrets, "decrypt_user_credentials_for_run_with_revision", forbidden)
-    monkeypatch.setattr(registry, "connection_tester_for", forbidden)
-    monkeypatch.setattr(
-        "app.ui.routes.diagnostics.decrypt_user_credentials_for_run_with_revision", forbidden
-    )
-    monkeypatch.setattr(
-        "app.services.live_diagnostics.decrypt_user_credentials_for_run_with_revision", forbidden
-    )
-    web_login(client)
-    page = client.get(f"/admin/diagnostics?run_id={suite_id}")
-    assert page.status_code == 200
-    report = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
-    assert report.status_code == 200
-    assert report.headers["cache-control"] == "no-store"
-    assert report.headers["x-content-type-options"] == "nosniff"
-    assert report.headers["content-type"].startswith("text/plain")
-    assert report.content == preview_text(page.text).encode("utf-8")
-    assert f"Child run reference: {child_id}" in report.text
-    assert "verification: unverified" in report.text
-    assert "destination impact: uncertain" in report.text
-    assert "expected rows: 6; observed destination rows: 5" in report.text
-    assert "loaded rows: unavailable" in report.text
-    assert "Route: csv -> postgres; write mode: replace; stage: verifying" in report.text
-    assert (
-        "Failure code: destination_permission_denied; last safe stage: verify; retryable: false"
-        in report.text
-    )
-    assert "HTTP status: 403" in report.text
-    assert "SQLSTATE: 42501" in report.text
-    assert "Fixture: ld3-synthetic-v1 (version 1)" in report.text
-    assert "Scenario: csv-smoke-v1" in report.text
-    assert "Unreviewed child reconciliations: 1" in report.text
-    assert (
-        "unresolved holds: 1" in report.text
-        and "cleanup: needs_reconciliation; policy: automatic" in report.text
-    )
-    assert f"/pipeline?run_id={child_id}" in page.text
-    assert unrelated_id not in report.text and unrelated_id not in page.text
-    assert canary not in report.text
-    assert f"/pipeline?run_id={child_id}" not in report.text
-    assert client.get(f"/pipeline?run_id={child_id}").status_code == 200
-
-    # A later ledger update changes both surfaces, not previous exported bytes.
-    with SessionLocal() as db:
-        resource = db.scalar(
-            select(LiveDiagnosticResource).where(LiveDiagnosticResource.run_id == suite_id)
-        )
-        assert resource is not None
-        resource.state = "removed"
-        resource.cleanup_status = "removed"
-        db.commit()
-    refreshed = client.get(f"/admin/diagnostics?run_id={suite_id}")
-    downloaded = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
-    assert downloaded.content == preview_text(refreshed.text).encode()
-    assert "unresolved holds: 0" in downloaded.text
-    assert "cleanup: removed" in downloaded.text
-
-    for roles, email in [
-        (("administrator",), "report-other@example.gov"),
-        (("user",), "report-user@example.gov"),
-    ]:
-        other = make_user(email, roles=roles)
-        client.cookies.clear()
-        web_login(client, other.email, USER_PASSWORD)
-        denied = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
-        assert denied.status_code in {403, 404}
-        assert child_id not in denied.text and suite_id not in denied.text
-        assert client.get(f"/pipeline?run_id={child_id}").status_code == 404
-    client.cookies.clear()
-    denied = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
-    assert denied.status_code in {303, 401, 403}
-    assert child_id not in denied.text
-
-
-def test_report_child_link_is_revoked_with_administrator_role(client):
-    from app.models import Role
-
-    suite_id, child_id, _, _ = _seed_linked_evidence()
-    web_login(client)
-    with SessionLocal() as db:
-        owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
-        regular = db.scalar(select(Role).where(Role.name == "user"))
-        assert owner is not None and regular is not None
-        owner.roles = [regular]
-        db.commit()
-    client.cookies.clear()
-    web_login(client)
-    assert client.get(f"/pipeline?run_id={child_id}").status_code == 404
-    assert client.get(f"/admin/diagnostics/runs/{suite_id}/report").status_code == 403
-
-
-def test_report_preview_and_child_link_keep_connect_mount(access_app):
-    from fastapi.testclient import TestClient
-
-    from tests.helpers import login_csrf_from
-
-    suite_id, child_id, _, _ = _seed_linked_evidence()
-    mount = "/content/data-mover"
-    mounted = TestClient(
-        access_app, root_path=mount, follow_redirects=False, client=("127.0.0.1", 50000)
-    )
-    try:
-        login_page = mounted.get(f"{mount}/login")
-        login = mounted.post(
-            f"{mount}/login",
-            data={
-                "email": ADMIN_EMAIL,
-                "password": ADMIN_PASSWORD,
-                "next": "/profile",
-                "preauth_csrf_token": login_csrf_from(login_page.text),
-            },
-        )
-        assert login.status_code == 303
-        page = mounted.get(f"{mount}/admin/diagnostics?run_id={suite_id}")
-        assert page.status_code == 200
-        assert f'href="{mount}/pipeline?run_id={child_id}"' in page.text
-        assert f'href="{mount}/admin/diagnostics/runs/{suite_id}/report"' in page.text
-        report = mounted.get(f"{mount}/admin/diagnostics/runs/{suite_id}/report")
-        assert report.status_code == 200 and report.text == preview_text(page.text)
-        assert mount not in report.text
-    finally:
-        mounted.close()
-
-
-def test_report_rejects_unrelated_child_and_malformed_historical_records(client, make_user):
-    suite_id, child_id, unrelated_id, canary = _seed_linked_evidence()
-    other = make_user("unlinked-diagnostic-owner@example.gov", roles=("administrator",))
-    with SessionLocal() as db:
-        suite = db.get(LiveDiagnosticRun, suite_id)
-        linked = db.scalar(
-            select(LiveDiagnosticChild).where(LiveDiagnosticChild.run_id == suite_id)
-        )
-        assert suite is not None and linked is not None
-        # Records that no longer agree with the owning suite are unavailable, not links.
-        linked.user_id = other.id
-        suite.checks_json = json.dumps(
-            [
-                {
-                    "key": "deployment.schema",
-                    "status": [],
-                    "code": {},
-                    "label": canary,
-                    "details": {"current_revision": canary, "expected_revision": canary},
-                },
-                {
-                    "key": "diagnostic.transfer.synthetic",
-                    "status": "succeeded",
-                    "code": "transfer_completed_unverified",
-                    "details": {"pipeline_run_id": child_id, "verification": "verified"},
-                },
-                {"key": [canary], "status": {}},
-            ]
-        )
-        db.commit()
-    web_login(client)
-    page = client.get(f"/admin/diagnostics?run_id={suite_id}")
-    response = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
-    assert page.status_code == 200 and response.status_code == 200
-    assert preview_text(page.text) == response.text
-    for untrusted in (child_id, unrelated_id, canary):
-        assert untrusted not in response.text
-    assert f"/pipeline?run_id={child_id}" not in page.text
-    assert "Linked transfer evidence unavailable or incomplete." in response.text
-    assert "Unreviewed child reconciliations: unknown" in response.text
-    assert "Fixture: unavailable" in response.text
-    assert "Database revision: unavailable; expected: unavailable" in response.text
-
-
 @pytest.mark.parametrize("record_state", ["unlinked", "unavailable", "missing", "readiness_only"])
 def test_missing_child_and_cleanup_evidence_are_distinct_from_readiness(client, record_state):
     suite_id, _, _, _ = _seed_linked_evidence()
@@ -735,43 +559,195 @@ def test_pipeline_failure_records_validated_report_protocol_facts(client):
         assert canary not in report
 
 
-def test_active_child_progress_appears_on_page_and_polling_fragment(client):
-    suite_id, child_id, unrelated_id, _ = _seed_linked_evidence()
+def test_owned_report_preview_and_download_project_linked_evidence(client, monkeypatch, make_user):
+    suite_id, child_id, unrelated_id, canary = _seed_linked_evidence()
+    from app.connectors import registry
+    from app.services import secrets
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Opening a report must not resolve a connector or decrypt credentials")
+
+    monkeypatch.setattr(secrets, "decrypt_user_credentials_for_run_with_revision", forbidden)
+    monkeypatch.setattr(registry, "connection_tester_for", forbidden)
+    monkeypatch.setattr("app.api.decrypt_user_credentials_for_run_with_revision", forbidden)
+    monkeypatch.setattr(
+        "app.services.live_diagnostics.decrypt_user_credentials_for_run_with_revision", forbidden
+    )
+    web_login(client)
+    page = client.get(f"{API}/admin/diagnostics?run_id={suite_id}")
+    assert page.status_code == 200
+    report = client.get(f"{API}/admin/diagnostics/runs/{suite_id}/report")
+    assert report.status_code == 200
+    assert report.headers["cache-control"] == "no-store"
+    assert report.headers["x-content-type-options"] == "nosniff"
+    assert report.headers["content-type"].startswith("text/plain")
+    assert f"Child run reference: {child_id}" in report.text
+    assert "verification: unverified" in report.text
+    assert "destination impact: uncertain" in report.text
+    assert "expected rows: 6; observed destination rows: 5" in report.text
+    assert "loaded rows: unavailable" in report.text
+    assert "Route: csv -> postgres; write mode: replace; stage: verifying" in report.text
+    assert (
+        "Failure code: destination_permission_denied; last safe stage: verify; retryable: false"
+        in report.text
+    )
+    assert "HTTP status: 403" in report.text
+    assert "SQLSTATE: 42501" in report.text
+    assert "Fixture: ld3-synthetic-v1 (version 1)" in report.text
+    assert "Scenario: csv-smoke-v1" in report.text
+    assert "Unreviewed child reconciliations: 1" in report.text
+    assert (
+        "unresolved holds: 1" in report.text
+        and "cleanup: needs_reconciliation; policy: automatic" in report.text
+    )
+    assert [entry["id"] for entry in page.json()["child_runs"]] == [child_id]
+    assert unrelated_id not in report.text and unrelated_id not in page.text
+    assert canary not in report.text
+    assert f"{API}/runs/{child_id}" not in report.text
+    assert client.get(f"{API}/runs/{child_id}").status_code == 200
+
+    # A later ledger update changes both surfaces, not previous exported bytes.
+    with SessionLocal() as db:
+        resource = db.scalar(
+            select(LiveDiagnosticResource).where(LiveDiagnosticResource.run_id == suite_id)
+        )
+        assert resource is not None
+        resource.state = "removed"
+        resource.cleanup_status = "removed"
+        db.commit()
+    refreshed = client.get(f"{API}/admin/diagnostics?run_id={suite_id}")
+    downloaded = client.get(f"{API}/admin/diagnostics/runs/{suite_id}/report")
+    assert not refreshed.json()["resources"]
+    assert "unresolved holds: 0" in downloaded.text
+    assert "cleanup: removed" in downloaded.text
+
+    for roles, email in [
+        (("administrator",), "report-other@example.gov"),
+        (("user",), "report-user@example.gov"),
+    ]:
+        other = make_user(email, roles=roles)
+        client.cookies.clear()
+        web_login(client, other.email, USER_PASSWORD)
+        denied = client.get(f"{API}/admin/diagnostics/runs/{suite_id}/report")
+        assert denied.status_code in {403, 404}
+        assert child_id not in denied.text and suite_id not in denied.text
+        assert client.get(f"{API}/runs/{child_id}").status_code == 404
+    client.cookies.clear()
+    denied = client.get(f"{API}/admin/diagnostics/runs/{suite_id}/report")
+    assert denied.status_code in {303, 401, 403}
+    assert child_id not in denied.text
+
+
+def test_report_child_link_is_revoked_with_administrator_role(client):
+    from app.models import Role
+
+    suite_id, child_id, _, _ = _seed_linked_evidence()
+    web_login(client)
+    with SessionLocal() as db:
+        owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        regular = db.scalar(select(Role).where(Role.name == "user"))
+        assert owner is not None and regular is not None
+        owner.roles = [regular]
+        db.commit()
+    client.cookies.clear()
+    web_login(client)
+    assert client.get(f"{API}/runs/{child_id}").status_code == 404
+    assert client.get(f"{API}/admin/diagnostics/runs/{suite_id}/report").status_code == 403
+
+
+def test_report_rejects_unrelated_child_and_malformed_historical_records(client, make_user):
+    suite_id, child_id, unrelated_id, canary = _seed_linked_evidence()
+    other = make_user("unlinked-diagnostic-owner@example.gov", roles=("administrator",))
     with SessionLocal() as db:
         suite = db.get(LiveDiagnosticRun, suite_id)
         linked = db.scalar(
             select(LiveDiagnosticChild).where(LiveDiagnosticChild.run_id == suite_id)
         )
-        pipeline = db.get(PipelineRun, child_id)
-        assert suite is not None and linked is not None and pipeline is not None
-        suite.status = "waiting_child"
-        suite.finished_at = None
-        suite.deadline_at = utcnow() + timedelta(minutes=10)
-        linked.dispatch_state = "linked"
-        pipeline.status = "loading"
-        pipeline.stage = "transfer"
-        pipeline.started_at = utcnow()
-        pipeline.lease_token = str(uuid.uuid4())
-        pipeline.lease_expires_at = utcnow() + timedelta(minutes=5)
+        assert suite is not None and linked is not None
+        # Records that no longer agree with the owning suite are unavailable, not links.
+        linked.user_id = other.id
+        suite.checks_json = json.dumps(
+            [
+                {
+                    "key": "deployment.schema",
+                    "status": [],
+                    "code": {},
+                    "label": canary,
+                    "details": {"current_revision": canary, "expected_revision": canary},
+                },
+                {
+                    "key": "diagnostic.transfer.synthetic",
+                    "status": "succeeded",
+                    "code": "transfer_completed_unverified",
+                    "details": {"pipeline_run_id": child_id, "verification": "verified"},
+                },
+                {"key": [canary], "status": {}},
+            ]
+        )
         db.commit()
     web_login(client)
-    page = client.get(f"/admin/diagnostics?run_id={suite_id}")
-    assert page.status_code == 200
-    assert f"Pipeline run {child_id} · loading · stage: transfer" in page.text
-    assert "verification: pending" in page.text
-    assert unrelated_id not in page.text
-    assert 'id="diagnostic-report-fallback"' not in page.text
+    page = client.get(f"{API}/admin/diagnostics?run_id={suite_id}")
+    response = client.get(f"{API}/admin/diagnostics/runs/{suite_id}/report")
+    assert page.status_code == 200 and response.status_code == 200
+    for untrusted in (child_id, unrelated_id, canary):
+        assert untrusted not in response.text
+    assert not page.json()["child_runs"]
+    assert "Linked transfer evidence unavailable or incomplete." in response.text
+    assert "Unreviewed child reconciliations: unknown" in response.text
+    assert "Fixture: unavailable" in response.text
+    assert "Database revision: unavailable; expected: unavailable" in response.text
 
-    with SessionLocal() as db:
-        pipeline = db.get(PipelineRun, child_id)
-        assert pipeline is not None
-        pipeline.status = "verifying"
-        pipeline.stage = "verify"
-        db.commit()
-    fragment = client.get(
-        f"/admin/diagnostics/runs/{suite_id}",
-        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run"},
+
+@pytest.mark.parametrize("app_version", ["321226.0", "021226.01", 20261202])
+def test_report_never_uses_invalid_version_fields(app_version):
+    assert "Application version: unavailable" in format_readiness_report(
+        _run([], app_version=app_version)
     )
-    assert fragment.status_code == 200
-    assert f"Pipeline run {child_id} · verifying · stage: verify" in fragment.text
-    assert "verification: pending" in fragment.text
+
+
+@pytest.mark.parametrize(
+    ("raw_status", "sqlstate", "expected_http", "expected_sql"),
+    [("403", "42501", True, True), ("599", None, True, False), ("999", "bad", False, False)],
+)
+def test_report_includes_only_allowlisted_matrix_preflight_evidence(
+    raw_status,
+    sqlstate,
+    expected_http,
+    expected_sql,
+):
+    run = _run(
+        [
+            {
+                "key": "matrix.csv.postgres.create",
+                "status": "failed",
+                "code": "matrix_target_preflight_failed",
+                "details": {
+                    "matrix_preflight_stage": "write_permission",
+                    "matrix_preflight_reason": "scratch_schema_create_denied",
+                    "matrix_preflight_http": raw_status,
+                    "matrix_preflight_sqlstate": sqlstate,
+                    "provider_failure": "synthetic unsafe provider detail",
+                },
+            }
+        ]
+    )
+    report = format_readiness_report(run)
+    assert "Preflight stage: write_permission; reason: scratch_schema_create_denied" in report
+    assert (f"; HTTP status: {raw_status}" in report) is expected_http
+    assert ("; SQLSTATE: 42501" in report) is expected_sql
+    assert "synthetic unsafe provider detail" not in report
+
+
+def test_report_handles_corrupt_or_unverified_matrix_plan_evidence():
+    run = _run(
+        [
+            {
+                "key": "matrix.csv.postgres.create",
+                "status": "failed",
+                "code": "matrix_target_preflight_failed",
+                "details": {"matrix_preflight_stage": "raw"},
+            }
+        ],
+        credential_bindings_json="[1]",
+    )
+    assert "Preflight stage:" not in format_readiness_report(run)

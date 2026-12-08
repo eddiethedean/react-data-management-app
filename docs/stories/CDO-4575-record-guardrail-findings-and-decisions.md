@@ -66,12 +66,12 @@ The audit event is separate from the detailed guardrail review in the first two 
 - Run-level guardrail data includes findings, selected actions, scan totals, removed/hashed columns, and completion outcome in [transfer_engine.py](../../app/services/transfer_engine.py).
 - The run service redacts and persists review data in [pipeline_runs.py](../../app/services/pipeline_runs.py); the schema fields are added in [migration 0021](../../migrations/versions/0021_sensitive_data_guardrails.py).
 - The source manifest captures the pre-transform source schema; the destination manifest captures the projected result.
-- The run review displays counts and actions without cell values in [pipeline.py](../../app/ui/routes/pipeline.py).
+- The run review displays counts and actions without cell values in [pipeline.py](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py).
 - The audit event associates the completed run with the pipeline and run identifiers; detailed guardrail findings remain on the run review.
 
 ## Related implementation
 
-[Pipeline run service](../../app/services/pipeline_runs.py) · [Transfer engine](../../app/services/transfer_engine.py) · [Run review UI](../../app/ui/routes/pipeline.py) · [Models](../../app/models.py) · [Migration 0021](../../migrations/versions/0021_sensitive_data_guardrails.py)
+[Pipeline run service](../../app/services/pipeline_runs.py) · [Transfer engine](../../app/services/transfer_engine.py) · [Run review UI](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py) · [Models](../../app/models.py) · [Migration 0021](../../migrations/versions/0021_sensitive_data_guardrails.py)
 
 
 ## Related Jira tasks

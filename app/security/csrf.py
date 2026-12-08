@@ -69,6 +69,14 @@ def validate_preauth_csrf(
     return hmac.compare_digest(signature.encode("utf-8"), expected.encode("utf-8"))
 
 
+def preauth_csrf_for_request(request: Request, settings: Settings) -> str:
+    """Reuse a valid proof so concurrent forms can use the same browser cookie."""
+    for value in request_cookie_values(request, PREAUTH_CSRF_COOKIE):
+        if validate_preauth_csrf(value, value, settings):
+            return value
+    return issue_preauth_csrf(settings)
+
+
 def require_preauth_csrf(request: Request, submitted: str, settings: Settings) -> None:
     cookie_values = request_cookie_values(request, PREAUTH_CSRF_COOKIE)
     matching_index = next(

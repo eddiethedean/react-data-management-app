@@ -55,12 +55,12 @@ This is a preview scan of a synthetic CSV, not an applied transformation. The wo
 
 - SSN checks count matches without retaining source text in [guardrails.py](../../app/domain/pipelines/guardrails.py).
 - The catalog scan reads the selected source in bounded batches and returns counts only in [catalogs.py](../../app/services/catalogs.py).
-- The review identifies the content detector and affected column in [pipeline.py](../../app/ui/routes/pipeline.py).
+- The review identifies the content detector and affected column in [pipeline.py](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py).
 - The actual run repeats the scan across extracted batches before destination staging in [transfer_engine.py](../../app/services/transfer_engine.py).
 
 ## Related implementation
 
-[Guardrail domain](../../app/domain/pipelines/guardrails.py) · [Catalog scan](../../app/services/catalogs.py) · [Preview scan route](../../app/ui/routes/pipeline_preview.py) · [Transfer engine](../../app/services/transfer_engine.py)
+[Guardrail domain](../../app/domain/pipelines/guardrails.py) · [Catalog scan](../../app/services/catalogs.py) · [Preview scan route](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline_preview.py) · [Transfer engine](../../app/services/transfer_engine.py)
 
 
 ## Related Jira tasks

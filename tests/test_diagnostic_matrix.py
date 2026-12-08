@@ -2,7 +2,6 @@
 
 import json
 import uuid
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from sqlalchemy import select
@@ -11,7 +10,6 @@ from app.config import get_settings
 from app.connectors.postgres import PostgresConnector, connect
 from app.database import SessionLocal
 from app.models import (
-    AuditEvent,
     LiveDiagnosticChild,
     LiveDiagnosticMatrixPlan,
     LiveDiagnosticResource,
@@ -26,7 +24,7 @@ from app.services.pipeline_tasks import (
     process_pending_pipeline_run_background,
 )
 from app.services.secrets import store_user_credentials
-from tests.helpers import ADMIN_EMAIL, csrf_from, web_login
+from tests.helpers import ADMIN_EMAIL, API, csrf_headers, web_login
 from tests.test_diagnostic_scratch import tls_postgres_credentials  # noqa: F401
 
 
@@ -39,137 +37,6 @@ def test_matrix_catalog():
     assert SCENARIOS["matrix.csv.postgres.upsert-ignore"].expected()[0][1] == "seed-one"
     with pytest.raises(ValueError):
         selected_cases("fanout", subset=("matrix.csv.postgres.append",))
-
-
-@pytest.mark.parametrize("backend", ["demo", pytest.param("postgres", marks=pytest.mark.postgres)])
-def test_postgres_matrix_all_policies(
-    client, access_app, request_settings_override, monkeypatch, tmp_path, backend, request
-):
-    credentials = {
-        "host": "warehouse.example.invalid",
-        "port": "5432",
-        "database": "demo",
-        "username": "matrix",
-        "password": "synthetic-only",
-        "sslmode": "require",
-    }
-    schema = "public"
-    if backend == "postgres":
-        credentials = request.getfixturevalue("tls_postgres_credentials")
-        schema = "scratch"
-    approval = ScratchApproval(
-        approval_id="pg-matrix",
-        provider="postgres",
-        endpoint_fingerprint=endpoint_fingerprint("postgres", credentials),
-        namespace={"schema": schema},
-        cleanup="automatic",
-        write_modes=["create", "append", "upsert", "replace"],
-        matrix=MatrixApproval(allow_recreate=True),
-    )
-    settings = get_settings().model_copy(
-        update={
-            "diagnostic_scratch_approvals": json.dumps([approval.model_dump(mode="json")]),
-            "pipeline_spool_root": str(tmp_path / "spool"),
-        }
-    )
-    (tmp_path / "spool").mkdir()
-    request_settings_override(settings)
-    runtime = access_app.state.execution
-    monkeypatch.setattr(runtime, "execution_settings", settings)
-    if backend == "postgres":
-        from app.connectors.registry import ConnectorRegistry, load_builtin_connectors
-
-        registry = ConnectorRegistry()
-        load_builtin_connectors(demo=True, registry=registry, settings=settings)
-        registry.register(lambda: PostgresConnector(settings))
-        monkeypatch.setattr(runtime, "connectors", registry.snapshot(settings))
-        with connect(credentials, settings) as remote:
-            remote.execute("CREATE SCHEMA scratch")
-    with SessionLocal() as db:
-        owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
-        assert owner is not None
-        store_user_credentials(
-            db, settings, user=owner, provider="postgres", credentials=credentials
-        )
-    web_login(client)
-    page = client.get("/admin/diagnostics")
-    assert page.status_code == 200
-    assert "Route and write mode diagnostics" in page.text
-    csrf = csrf_from(page.text)
-    selected = [
-        case.key
-        for case in SCENARIOS.values()
-        if case.source == "csv" and case.destination == "postgres"
-    ]
-    response = client.post(
-        "/admin/diagnostics/matrix/preview",
-        data={
-            "submission_key": str(uuid.uuid4()),
-            "selection": "full",
-            "case_ids": selected,
-            "csrf_token": csrf,
-        },
-    )
-    assert response.status_code == 303, response.text
-    plan_id = parse_qs(urlsplit(response.headers["location"]).query)["matrix_plan_id"][0]
-    plan_url = f"/admin/diagnostics/matrix/plans/{plan_id}"
-    preview_page = client.get(response.headers["location"])
-    assert "6 bound" in preview_page.text
-    assert client.post(plan_url + "/run", data={"csrf_token": csrf}).status_code == 409
-    assert client.post(plan_url + "/accept", data={"csrf_token": csrf}).status_code == 303
-    launched = client.post(plan_url + "/run", data={"csrf_token": csrf})
-    assert launched.status_code == 303, launched.text
-    suite_id = parse_qs(urlsplit(launched.headers["location"]).query)["run_id"][0]
-    assert (
-        client.post(plan_url + "/run", data={"csrf_token": csrf}).headers["location"]
-        == launched.headers["location"]
-    )
-    for _ in range(30):
-        process_pending_diagnostic_run_background(runtime)
-        process_pending_pipeline_run_background(runtime)
-        with SessionLocal() as db:
-            suite = db.get(LiveDiagnosticRun, suite_id)
-            assert suite
-            if suite.status not in {"queued", "running", "waiting_child"}:
-                break
-    with SessionLocal() as db:
-        suite = db.get(LiveDiagnosticRun, suite_id)
-        assert suite is not None
-        checks = json.loads(suite.checks_json)
-        failures = [
-            item
-            for item in checks
-            if item["key"] in selected or item["key"].removesuffix(".seed") in selected
-        ]
-        assert suite.status == "succeeded", (suite.status, failures)
-        assert len(failures) == 11
-        assert all(item["status"] == "succeeded" for item in failures)
-        children = list(
-            db.scalars(select(LiveDiagnosticChild).where(LiveDiagnosticChild.run_id == suite_id))
-        )
-        assert len(children) == 11
-        for child in children:
-            run = db.get(PipelineRun, child.pipeline_run_id)
-            assert (
-                run
-                and json.loads(run.verification_json or "{}")["diagnostic_readback_verified"]
-                is True
-            )
-        resources = list(
-            db.scalars(
-                select(LiveDiagnosticResource).where(LiveDiagnosticResource.run_id == suite_id)
-            )
-        )
-        assert len(resources) == 6
-        assert all(item.state == "removed" for item in resources)
-        plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
-        assert plan is not None and plan.accepted_suite_id == suite_id
-    report = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
-    assert report.status_code == 200
-    assert "route-matrix-v1" in report.text
-    assert "matrix.csv.postgres.upsert-ignore" in report.text
-    assert "Diagnostic readback: verified" in report.text
-    assert "dm_diag_" not in report.text
 
 
 @pytest.fixture()
@@ -374,108 +241,35 @@ def matrix_environment(access_app, request_settings_override, monkeypatch, tmp_p
     return runtime, settings, creds, sources, namespaces
 
 
-def test_full_demo_matrix_all_routes_and_optional_provision(client, matrix_environment):
-    from app.models import FoundryDataset
-
-    runtime, _, _, _, _ = matrix_environment
-    web_login(client)
-    csrf = csrf_from(client.get("/admin/diagnostics").text)
-    response = client.post(
-        "/admin/diagnostics/matrix/preview",
-        data={
-            "selection": "full",
-            "submission_key": str(uuid.uuid4()),
-            "csrf_token": csrf,
-            "provision": ["mss", "mcscop"],
-        },
-    )
-    assert response.status_code == 303, response.text
-    plan_id = parse_qs(urlsplit(response.headers["location"]).query)["matrix_plan_id"][0]
-    with SessionLocal() as db:
-        plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
-        assert plan is not None
-        manifest = json.loads(plan.plan_json)
-        blocked = [
-            item
-            for item in manifest["cases"] + manifest["provision"]
-            if item["status"] != "pending"
-        ]
-        assert not blocked, blocked
-    page = client.get(response.headers["location"])
-    assert page.status_code == 200
-    assert "55 bound · 0 unavailable · 0 not selected" in page.text
-    assert "Generated dataset:" in page.text
-    assert "Source fixture:" in page.text and "matrix-source.parquet" in page.text
-    assert "demo.analytics.matrix_source" in page.text
-    url = f"/admin/diagnostics/matrix/plans/{plan_id}"
-    assert client.post(url + "/accept", data={"csrf_token": csrf}).status_code == 303
-    launch = client.post(url + "/run", data={"csrf_token": csrf})
-    assert launch.status_code == 303
-    suite_id = parse_qs(urlsplit(launch.headers["location"]).query)["run_id"][0]
-    for _ in range(120):
-        process_pending_diagnostic_run_background(runtime)
-        process_pending_pipeline_run_background(runtime)
-        with SessionLocal() as db:
-            run = db.get(LiveDiagnosticRun, suite_id)
-            assert run is not None
-            if run.status not in {"queued", "running", "waiting_child"}:
-                break
-    with SessionLocal() as db:
-        run = db.get(LiveDiagnosticRun, suite_id)
-        assert run is not None
-        unexpected = [
-            item
-            for item in json.loads(run.checks_json)
-            if item["status"] not in {"passed", "succeeded"}
-        ]
-        assert run.status == "succeeded", (run.status, unexpected)
-        count = db.query(LiveDiagnosticResource).filter_by(run_id=suite_id).count()
-        assert count == 57
-        assert db.query(FoundryDataset).count() == 0
-    page = client.get(launch.headers["location"])
-    assert page.status_code == 200
-    assert "Route coverage: 55 verified / 55 selected" in page.text
-    assert "Dataset:" in page.text and "manual cleanup" in page.text
-    report = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
-    assert report.status_code == 200
-    assert "Fixture: ld3-synthetic-v1" in report.text
-    assert "Route cases: 55 selected; 55 verified; 0 outside selection" in report.text
-    assert "Sibling unchanged: true" in report.text
-    assert "Staging cleanup: confirmed" in report.text
-    assert "Parent receipt: confirmed" in report.text
-    assert "dm_diag_" not in report.text
-
-
 def _preview_plan(
     client, *, selection="full", case_ids=None, reference="", startup=False, provision=None
 ):
-    page = client.get("/admin/diagnostics")
-    if page.status_code != 200:
+    if not client.get(f"{API}/session").json()["authenticated"]:
         web_login(client)
-        page = client.get("/admin/diagnostics")
-    csrf = csrf_from(page.text)
+    headers = csrf_headers(client)
     response = client.post(
-        "/admin/diagnostics/matrix/preview",
-        data={
+        f"{API}/admin/diagnostics/matrix/previews",
+        headers=headers,
+        json={
             "selection": selection,
             "reference": reference,
+            "case_scope": "subset" if case_ids else "all",
             "case_ids": case_ids or [],
-            "startup": str(startup).lower(),
+            "startup": startup,
             "provision": provision or [],
             "submission_key": str(uuid.uuid4()),
-            "csrf_token": csrf,
         },
     )
-    assert response.status_code == 303, response.text
-    plan_id = parse_qs(urlsplit(response.headers["location"]).query)["matrix_plan_id"][0]
-    return csrf, plan_id, f"/admin/diagnostics/matrix/plans/{plan_id}"
+    assert response.status_code == 200, response.text
+    plan_id = response.json()["id"]
+    return headers, plan_id, f"{API}/admin/diagnostics/matrix/plans/{plan_id}"
 
 
-def _launch(client, csrf, url):
-    assert client.post(url + "/accept", data={"csrf_token": csrf}).status_code == 303
-    response = client.post(url + "/run", data={"csrf_token": csrf})
-    assert response.status_code == 303, response.text
-    return parse_qs(urlsplit(response.headers["location"]).query)["run_id"][0]
+def _launch(client, headers, url):
+    assert client.post(url + "/accept", headers=headers).status_code == 200
+    response = client.post(url + "/run", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()["run"]["id"]
 
 
 def _complete(runtime, suite_id):
@@ -512,7 +306,7 @@ def test_matrix_source_only_and_independent_revision(
     csrf, plan_id, url = _preview_plan(
         client, selection="remote", reference="postgres", case_ids=[key]
     )
-    assert client.post(url + "/accept", data={"csrf_token": csrf}).status_code == 303
+    assert client.post(url + "/accept", headers=csrf).status_code == 200
     with SessionLocal() as db:
         owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
         assert owner is not None
@@ -523,7 +317,7 @@ def test_matrix_source_only_and_independent_revision(
             provider="mss",
             credentials={**creds["mss"], "token": "new-synthetic-token"},
         )
-    assert client.post(url + "/run", data={"csrf_token": csrf}).status_code == 409
+    assert client.post(url + "/run", headers=csrf).status_code == 409
     with SessionLocal() as db:
         plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
         assert plan is not None and plan.accepted_suite_id is None
@@ -700,7 +494,7 @@ def test_matrix_uncertain_dataset_provision_never_replays(client, matrix_environ
     assert len(calls) == 1
     assert checks["matrix.provision.mss"]["code"] == "matrix_provision_uncertain"
     assert checks["matrix.provision.mcscop"]["status"] == "blocked"
-    assert client.post(url + "/run", data={"csrf_token": csrf}).status_code == 303
+    assert client.post(url + "/run", headers=csrf).status_code == 200
     process_pending_diagnostic_run_background(runtime)
     assert len(calls) == 1
     with SessionLocal() as db:
@@ -711,78 +505,6 @@ def test_matrix_uncertain_dataset_provision_never_replays(client, matrix_environ
             )
         )
         assert resource is not None and resource.state == "reconciliation_required"
-
-
-def test_mounted_matrix_plan_is_owner_scoped_and_requires_csrf(
-    access_app, matrix_environment, make_user
-):
-    from contextlib import closing
-
-    from fastapi.testclient import TestClient
-
-    from tests.helpers import ADMIN_PASSWORD, USER_PASSWORD, login_csrf_from
-
-    runtime, _, _, _, _ = matrix_environment
-    other = make_user("matrix-other@example.gov", roles=("administrator",))
-    regular = make_user("matrix-regular@example.gov", roles=("user",))
-    mount = "/content/data-mover"
-
-    def login(client, email, password):
-        page = client.get(f"{mount}/login")
-        response = client.post(
-            f"{mount}/login",
-            data={
-                "email": email,
-                "password": password,
-                "next": "/profile",
-                "preauth_csrf_token": login_csrf_from(page.text),
-            },
-        )
-        assert response.status_code == 303
-
-    def mounted():
-        return TestClient(
-            access_app, root_path=mount, follow_redirects=False, client=("127.0.0.1", 50001)
-        )
-
-    with closing(mounted()) as owner:
-        login(owner, ADMIN_EMAIL, ADMIN_PASSWORD)
-        csrf = csrf_from(owner.get(f"{mount}/admin/diagnostics").text)
-        response = owner.post(
-            f"{mount}/admin/diagnostics/matrix/preview",
-            data={
-                "selection": "full",
-                "case_ids": ["matrix.csv.postgres.create"],
-                "submission_key": str(uuid.uuid4()),
-                "csrf_token": csrf,
-            },
-        )
-        assert response.status_code == 303 and response.headers["location"].startswith(mount)
-        plan_id = parse_qs(urlsplit(response.headers["location"]).query)["matrix_plan_id"][0]
-        url = f"{mount}/admin/diagnostics/matrix/plans/{plan_id}"
-        assert owner.post(url + "/accept", data={"csrf_token": "bad"}).status_code in {403, 422}
-        assert owner.post(url + "/accept", data={"csrf_token": csrf}).status_code == 303
-        assert f'action="{url}/run"' in owner.get(response.headers["location"]).text
-        for user in (other, regular):
-            with closing(mounted()) as denied:
-                login(denied, user.email, USER_PASSWORD)
-                own_csrf = csrf_from(denied.get(f"{mount}/profile").text)
-                assert denied.get(response.headers["location"]).status_code in {403, 404}
-                assert denied.post(url + "/run", data={"csrf_token": own_csrf}).status_code in {
-                    403,
-                    404,
-                }
-        launched = owner.post(url + "/run", data={"csrf_token": csrf})
-        assert launched.status_code == 303 and launched.headers["location"].startswith(mount)
-        suite_id = parse_qs(urlsplit(launched.headers["location"]).query)["run_id"][0]
-        assert owner.get(f"{mount}/admin/diagnostics/runs/{suite_id}/report").status_code == 409
-        _complete(runtime, suite_id)
-        assert owner.get(f"{mount}/admin/diagnostics/runs/{suite_id}/report").status_code == 200
-        with closing(mounted()) as denied:
-            login(denied, other.email, USER_PASSWORD)
-            assert (
-                denied.get(f"{mount}/admin/diagnostics/runs/{suite_id}/report").status_code == 404
-            )
 
 
 def test_remote_fixture_artifacts_match_catalog() -> None:
@@ -796,119 +518,6 @@ def test_remote_fixture_artifacts_match_catalog() -> None:
     fixture = Path(__file__).resolve().parents[1] / "artifacts" / "diagnostics"
     assert (fixture / "ld6-synthetic-v1.csv").read_bytes() == CONTENT
     assert rows_match(pl.read_parquet(fixture / "ld6-synthetic-v1.parquet").rows(), EXPECTED)
-
-
-def test_matrix_selection_validation_and_expired_preview(client, matrix_environment):
-    from datetime import timedelta
-
-    from app.models import utcnow
-
-    csrf, plan_id, url = _preview_plan(
-        client,
-        selection="remote",
-        reference="databricks",
-        case_ids=["matrix.mss.databricks.create"],
-    )
-    page = client.get(f"/admin/diagnostics?matrix_plan_id={plan_id}")
-    assert page.status_code == 200
-    assert "Remote source verification" in page.text
-    assert "matrix-source.parquet" in page.text
-    invalid = client.post(
-        "/admin/diagnostics/matrix/preview",
-        data={
-            "submission_key": str(uuid.uuid4()),
-            "selection": "fanout",
-            "case_ids": ["matrix.csv.postgres.append", "matrix.csv.postgres.create"],
-            "startup": "true",
-            "provision": ["mss"],
-            "csrf_token": csrf,
-        },
-    )
-    assert invalid.status_code == 303
-    ref = invalid.headers["X-Support-Reference"]
-    correction = client.get(invalid.headers["location"])
-    assert correction.status_code == 200
-    assert "Some selected cases are not available for this coverage option." in correction.text
-    assert ref in correction.text
-    assert 'id="diagnostic-matrix-setup"' in correction.text
-    assert 'id="side-nav"' in correction.text
-    assert "/admin/diagnostics?matrix_draft=" in invalid.headers["location"]
-    from html.parser import HTMLParser
-
-    class CheckedInputs(HTMLParser):
-        checked: set[tuple[str | None, str | None]] = set()
-
-        def handle_starttag(self, tag, attrs):
-            data = dict(attrs)
-            if tag == "input" and "checked" in data:
-                self.checked.add((data.get("name"), data.get("value")))
-
-    parsed = CheckedInputs()
-    parsed.feed(correction.text)
-    assert ("case_ids", "matrix.csv.postgres.create") in parsed.checked
-    assert ("case_ids", "matrix.csv.postgres.append") not in parsed.checked
-    assert ("startup", "true") in parsed.checked
-    assert ("provision", "mss") in parsed.checked
-    with SessionLocal() as db:
-        event = db.scalar(
-            select(AuditEvent).where(
-                AuditEvent.event_type == "error.diagnostic.matrix.preview_rejected"
-            )
-        )
-        assert event is not None
-        detail = json.loads(event.detail)
-        assert detail["error_code"] == "matrix_subset_invalid"
-        assert detail["reference_id"] == ref
-        assert detail["exception_type"] == "ValueError"
-        plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
-        assert plan is not None
-        plan.expires_at = utcnow() - timedelta(minutes=1)
-        db.commit()
-    expired = client.get(f"/admin/diagnostics?matrix_plan_id={plan_id}")
-    assert "This plan has expired" in expired.text
-    assert client.post(url + "/accept", data={"csrf_token": csrf}).status_code == 409
-    assert client.get("/admin/diagnostics?matrix_plan_id=unknown").status_code == 404
-
-
-def test_matrix_cancellation_between_seed_and_operation_preserves_hold(client, matrix_environment):
-    runtime, _, _, _, _ = matrix_environment
-    key = "matrix.csv.postgres.append"
-    csrf, _, url = _preview_plan(client, case_ids=[key])
-    suite_id = _launch(client, csrf, url)
-    assert process_pending_diagnostic_run_background(runtime)
-    assert process_pending_pipeline_run_background(runtime)
-    # Settle just the seed before requesting cancellation of remaining work.
-    with runtime.context(), SessionLocal() as db:
-        from app.services.live_diagnostics import reconcile_diagnostic_children
-
-        assert reconcile_diagnostic_children(db, runtime.execution_settings)
-        seed = db.scalar(
-            select(LiveDiagnosticResource).where(
-                LiveDiagnosticResource.run_id == suite_id, LiveDiagnosticResource.check_key == key
-            )
-        )
-        assert seed is not None and seed.state == "created" and seed.remote_identity
-        resource_id = seed.id
-    response = client.post(f"/admin/diagnostics/runs/{suite_id}/cancel", data={"csrf_token": csrf})
-    assert response.status_code in {200, 303}
-    checks = _complete(runtime, suite_id)
-    assert checks[key + ".seed"]["code"] == "matrix_seed_verified"
-    assert checks[key]["status"] in {"skipped", "blocked"}
-    with SessionLocal() as db:
-        resource = db.get(LiveDiagnosticResource, resource_id)
-        assert resource is not None and resource.state in {
-            "created",
-            "cleanup_due",
-            "manual_cleanup",
-        }
-        assert db.query(LiveDiagnosticChild).filter_by(run_id=suite_id).count() == 1
-    cleanup = client.post(
-        f"/admin/diagnostics/resources/{resource_id}/cleanup", data={"csrf_token": csrf}
-    )
-    assert cleanup.status_code == 303
-    with SessionLocal() as db:
-        resource = db.get(LiveDiagnosticResource, resource_id)
-        assert resource is not None and resource.state == "removed"
 
 
 def test_matrix_foundry_target_hold_covers_provider_and_publication_aliases(
@@ -943,27 +552,6 @@ def test_matrix_foundry_target_hold_covers_provider_and_publication_aliases(
                 legacy_resource_identity=other_slot_identity,
                 destination_locator=locator,
             )
-
-
-def test_matrix_readback_remains_verified_when_cleanup_requires_review(
-    client, matrix_environment, monkeypatch
-):
-    from app.connectors.fake import FakePostgresConnector
-
-    runtime, _, _, _, _ = matrix_environment
-    monkeypatch.setattr(
-        FakePostgresConnector, "delete_diagnostic_target", lambda *args, **kwargs: False
-    )
-    csrf, _, url = _preview_plan(client, case_ids=["matrix.csv.postgres.create"])
-    suite_id = _launch(client, csrf, url)
-    checks = _complete(runtime, suite_id)
-    assert checks["matrix.csv.postgres.create"]["status"] == "failed"
-    report = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
-    assert "Route cases: 1 selected; 1 verified" in report.text
-    assert "Diagnostic readback: verified" in report.text
-    assert "resource state: reconciliation_required" in report.text
-    page = client.get(f"/admin/diagnostics?run_id={suite_id}")
-    assert "Route coverage: 1 verified / 1 selected" in page.text
 
 
 def test_matrix_approval_accounts_for_combined_typed_output():
@@ -1052,65 +640,6 @@ def test_matrix_stale_provision_is_terminal_even_when_check_was_failed(
         )
 
 
-def test_matrix_cancel_before_settlement_does_not_read_provider(
-    client, matrix_environment, monkeypatch
-):
-    from app.connectors.fake import FakePostgresConnector
-
-    runtime, _, _, _, _ = matrix_environment
-    key = "matrix.csv.postgres.create"
-    csrf, _, url = _preview_plan(client, case_ids=[key])
-    suite_id = _launch(client, csrf, url)
-    assert process_pending_diagnostic_run_background(runtime)
-    assert process_pending_pipeline_run_background(runtime)
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("Cancellation must prevent new diagnostic readback requests")
-
-    monkeypatch.setattr(FakePostgresConnector, "read_matrix_fixture", unexpected)
-    monkeypatch.setattr(FakePostgresConnector, "identify_diagnostic_target", unexpected)
-    response = client.post(f"/admin/diagnostics/runs/{suite_id}/cancel", data={"csrf_token": csrf})
-    assert response.status_code in {200, 303}
-    _complete(runtime, suite_id)
-    with SessionLocal() as db:
-        child = db.scalar(
-            select(LiveDiagnosticChild).where(
-                LiveDiagnosticChild.run_id == suite_id, LiveDiagnosticChild.check_key == key
-            )
-        )
-        assert child is not None
-        pipeline = db.get(PipelineRun, child.pipeline_run_id)
-        assert pipeline is not None
-        facts = json.loads(pipeline.verification_json or "{}")
-        assert facts["diagnostic_readback_reason"] == "diagnostic_cancelled"
-        resource = db.scalar(
-            select(LiveDiagnosticResource).where(LiveDiagnosticResource.run_id == suite_id)
-        )
-        assert resource is not None and resource.state == "reconciliation_required"
-
-
-def test_matrix_reports_safe_target_preflight_reason(client, matrix_environment, monkeypatch):
-    from app.connectors.errors import ConnectorError, TransferErrorCode
-    from app.connectors.fake import FakePostgresConnector
-
-    runtime, _, _, _, _ = matrix_environment
-    key = "matrix.csv.postgres.create"
-    csrf, _, url = _preview_plan(client, case_ids=[key])
-    suite_id = _launch(client, csrf, url)
-
-    def denied(*args, **kwargs):
-        raise ConnectorError(TransferErrorCode.PERMISSION_DENIED, "RAW_SECRET", sqlstate="42501")
-
-    monkeypatch.setattr(FakePostgresConnector, "preflight_diagnostic_target", denied)
-    checks = _complete(runtime, suite_id)
-    assert checks[key]["code"] == "matrix_target_preflight_failed"
-    report = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
-    assert "Preflight stage: namespace; reason: permission_denied; SQLSTATE: 42501" in report.text
-    assert "RAW_SECRET" not in report.text
-    page = client.get(f"/admin/diagnostics?run_id={suite_id}")
-    assert "Preflight stage: namespace; reason: permission_denied" in page.text
-
-
 def test_matrix_report_projects_latest_databricks_staging_recovery(client, matrix_environment):
     from app.domain.locators import parse_snapshot
     from app.models import DatabricksPublication
@@ -1147,7 +676,7 @@ def test_matrix_report_projects_latest_databricks_staging_recovery(client, matri
         publication.state = "cleanup_pending"
         pipeline_id = pipeline.id
         db.commit()
-    report_url = f"/admin/diagnostics/runs/{suite_id}/report"
+    report_url = f"{API}/admin/diagnostics/runs/{suite_id}/report"
     assert "Staging cleanup: pending" in client.get(report_url).text
     with SessionLocal() as db:
         publication = db.get(DatabricksPublication, pipeline_id)
@@ -1245,31 +774,25 @@ def test_matrix_rejected_only_case_requires_explicit_coverage_choice(client, mat
     csrf, _, _ = _preview_plan(client, case_ids=["matrix.csv.postgres.create"])
     with SessionLocal() as db:
         before = db.query(LiveDiagnosticMatrixPlan).count()
-    url = "/admin/diagnostics/matrix/preview"
+    url = f"{API}/admin/diagnostics/matrix/previews"
 
     def submit(**fields):
         return client.post(
             url,
-            data={
-                "csrf_token": csrf,
-                "submission_key": str(uuid.uuid4()),
-                "selection": "fanout",
-                **fields,
-            },
+            headers=csrf,
+            json={"submission_key": str(uuid.uuid4()), "selection": "fanout", **fields},
         )
 
     invalid = submit(case_scope="subset", case_ids=["matrix.csv.postgres.append"])
-    assert invalid.status_code == 303
-    correction = client.get(invalid.headers["location"])
-    assert 'value="subset" selected' in correction.text
+    assert invalid.status_code == 422
     empty = submit(case_scope="subset")
-    assert empty.status_code == 303
-    assert "Choose at least one compatible case" in client.get(empty.headers["location"]).text
+    assert empty.status_code == 422
+    assert "Choose at least one case" in empty.json()["detail"]
     with SessionLocal() as db:
         assert db.query(LiveDiagnosticMatrixPlan).count() == before
     full = submit(case_scope="all")
-    assert full.status_code == 303
-    plan_id = parse_qs(urlsplit(full.headers["location"]).query)["matrix_plan_id"][0]
+    assert full.status_code == 200
+    plan_id = full.json()["id"]
     with SessionLocal() as db:
         plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
         assert plan is not None
@@ -1317,3 +840,279 @@ def test_matrix_correction_draft_is_bounded_owner_bound_and_expiring(monkeypatch
         decode_matrix_draft(token, user_id="owner-a", settings=settings).error_code
         == "matrix_draft_unavailable"
     )
+
+
+@pytest.mark.parametrize("backend", ["demo", pytest.param("postgres", marks=pytest.mark.postgres)])
+def test_postgres_matrix_all_policies(
+    client, access_app, request_settings_override, monkeypatch, tmp_path, backend, request
+):
+    credentials = {
+        "host": "warehouse.example.invalid",
+        "port": "5432",
+        "database": "demo",
+        "username": "matrix",
+        "password": "synthetic-only",
+        "sslmode": "require",
+    }
+    schema = "public"
+    if backend == "postgres":
+        credentials = request.getfixturevalue("tls_postgres_credentials")
+        schema = "scratch"
+    approval = ScratchApproval(
+        approval_id="pg-matrix",
+        provider="postgres",
+        endpoint_fingerprint=endpoint_fingerprint("postgres", credentials),
+        namespace={"schema": schema},
+        cleanup="automatic",
+        write_modes=["create", "append", "upsert", "replace"],
+        matrix=MatrixApproval(allow_recreate=True),
+    )
+    settings = get_settings().model_copy(
+        update={
+            "diagnostic_scratch_approvals": json.dumps([approval.model_dump(mode="json")]),
+            "pipeline_spool_root": str(tmp_path / "spool"),
+        }
+    )
+    (tmp_path / "spool").mkdir()
+    request_settings_override(settings)
+    runtime = access_app.state.execution
+    monkeypatch.setattr(runtime, "execution_settings", settings)
+    if backend == "postgres":
+        from app.connectors.registry import ConnectorRegistry, load_builtin_connectors
+
+        registry = ConnectorRegistry()
+        load_builtin_connectors(demo=True, registry=registry, settings=settings)
+        registry.register(lambda: PostgresConnector(settings))
+        monkeypatch.setattr(runtime, "connectors", registry.snapshot(settings))
+        with connect(credentials, settings) as remote:
+            remote.execute("CREATE SCHEMA scratch")
+    with SessionLocal() as db:
+        owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert owner is not None
+        store_user_credentials(
+            db, settings, user=owner, provider="postgres", credentials=credentials
+        )
+    selected = [
+        case.key
+        for case in SCENARIOS.values()
+        if case.source == "csv" and case.destination == "postgres"
+    ]
+    headers, plan_id, plan_url = _preview_plan(client, case_ids=selected)
+    assert client.post(plan_url + "/run", headers=headers).status_code == 409
+    suite_id = _launch(client, headers, plan_url)
+    replay = client.post(plan_url + "/run", headers=headers).json()
+    assert replay["replayed"] and replay["run"]["id"] == suite_id
+    for _ in range(30):
+        process_pending_diagnostic_run_background(runtime)
+        process_pending_pipeline_run_background(runtime)
+        with SessionLocal() as db:
+            suite = db.get(LiveDiagnosticRun, suite_id)
+            assert suite
+            if suite.status not in {"queued", "running", "waiting_child"}:
+                break
+    with SessionLocal() as db:
+        suite = db.get(LiveDiagnosticRun, suite_id)
+        assert suite is not None
+        checks = json.loads(suite.checks_json)
+        failures = [
+            item
+            for item in checks
+            if item["key"] in selected or item["key"].removesuffix(".seed") in selected
+        ]
+        assert suite.status == "succeeded", (suite.status, failures)
+        assert len(failures) == 11
+        assert all(item["status"] == "succeeded" for item in failures)
+        children = list(
+            db.scalars(select(LiveDiagnosticChild).where(LiveDiagnosticChild.run_id == suite_id))
+        )
+        assert len(children) == 11
+        for child in children:
+            run = db.get(PipelineRun, child.pipeline_run_id)
+            assert (
+                run
+                and json.loads(run.verification_json or "{}")["diagnostic_readback_verified"]
+                is True
+            )
+        resources = list(
+            db.scalars(
+                select(LiveDiagnosticResource).where(LiveDiagnosticResource.run_id == suite_id)
+            )
+        )
+        assert len(resources) == 6
+        assert all(item.state == "removed" for item in resources)
+        plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
+        assert plan is not None and plan.accepted_suite_id == suite_id
+    report = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
+    assert report.status_code == 200
+    assert "route-matrix-v1" in report.text
+    assert "matrix.csv.postgres.upsert-ignore" in report.text
+    assert "Diagnostic readback: verified" in report.text
+    assert "dm_diag_" not in report.text
+
+
+def test_full_demo_matrix_all_routes_and_optional_provision(client, matrix_environment):
+    from app.models import FoundryDataset
+
+    runtime, _, _, _, _ = matrix_environment
+    headers, plan_id, plan_url = _preview_plan(client, provision=["mss", "mcscop"])
+    with SessionLocal() as db:
+        plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
+        assert plan is not None
+        manifest = json.loads(plan.plan_json)
+        blocked = [
+            item
+            for item in manifest["cases"] + manifest["provision"]
+            if item["status"] != "pending"
+        ]
+        assert not blocked, blocked
+    suite_id = _launch(client, headers, plan_url)
+    for _ in range(120):
+        process_pending_diagnostic_run_background(runtime)
+        process_pending_pipeline_run_background(runtime)
+        with SessionLocal() as db:
+            run = db.get(LiveDiagnosticRun, suite_id)
+            assert run is not None
+            if run.status not in {"queued", "running", "waiting_child"}:
+                break
+    with SessionLocal() as db:
+        run = db.get(LiveDiagnosticRun, suite_id)
+        assert run is not None
+        unexpected = [
+            item
+            for item in json.loads(run.checks_json)
+            if item["status"] not in {"passed", "succeeded"}
+        ]
+        assert run.status == "succeeded", (run.status, unexpected)
+        count = db.query(LiveDiagnosticResource).filter_by(run_id=suite_id).count()
+        assert count == 57
+        assert db.query(FoundryDataset).count() == 0
+    report = client.get(f"/admin/diagnostics/runs/{suite_id}/report")
+    assert report.status_code == 200
+    assert "Fixture: ld3-synthetic-v1" in report.text
+    assert "Route cases: 55 selected; 55 verified; 0 outside selection" in report.text
+    assert "Sibling unchanged: true" in report.text
+    assert "Staging cleanup: confirmed" in report.text
+    assert "Parent receipt: confirmed" in report.text
+    assert "dm_diag_" not in report.text
+
+
+def test_matrix_cancellation_between_seed_and_operation_preserves_hold(client, matrix_environment):
+    runtime, _, _, _, _ = matrix_environment
+    key = "matrix.csv.postgres.append"
+    csrf, _, url = _preview_plan(client, case_ids=[key])
+    suite_id = _launch(client, csrf, url)
+    assert process_pending_diagnostic_run_background(runtime)
+    assert process_pending_pipeline_run_background(runtime)
+    # Settle just the seed before requesting cancellation of remaining work.
+    with runtime.context(), SessionLocal() as db:
+        from app.services.live_diagnostics import reconcile_diagnostic_children
+
+        assert reconcile_diagnostic_children(db, runtime.execution_settings)
+        seed = db.scalar(
+            select(LiveDiagnosticResource).where(
+                LiveDiagnosticResource.run_id == suite_id, LiveDiagnosticResource.check_key == key
+            )
+        )
+        assert seed is not None and seed.state == "created" and seed.remote_identity
+        resource_id = seed.id
+    response = client.post(f"{API}/admin/diagnostics/{suite_id}/cancel", headers=csrf)
+    assert response.status_code == 200, response.text
+    checks = _complete(runtime, suite_id)
+    assert checks[key + ".seed"]["code"] == "matrix_seed_verified"
+    assert checks[key]["status"] in {"skipped", "blocked"}
+    with SessionLocal() as db:
+        resource = db.get(LiveDiagnosticResource, resource_id)
+        assert resource is not None and resource.state in {
+            "created",
+            "cleanup_due",
+            "manual_cleanup",
+        }
+        assert db.query(LiveDiagnosticChild).filter_by(run_id=suite_id).count() == 1
+    cleanup = client.post(f"{API}/admin/diagnostics/resources/{resource_id}/cleanup", headers=csrf)
+    assert cleanup.status_code == 200, cleanup.text
+    with SessionLocal() as db:
+        resource = db.get(LiveDiagnosticResource, resource_id)
+        assert resource is not None and resource.state == "removed"
+
+
+def test_matrix_readback_remains_verified_when_cleanup_requires_review(
+    client, matrix_environment, monkeypatch
+):
+    from app.connectors.fake import FakePostgresConnector
+
+    runtime, _, _, _, _ = matrix_environment
+    monkeypatch.setattr(
+        FakePostgresConnector, "delete_diagnostic_target", lambda *args, **kwargs: False
+    )
+    csrf, _, url = _preview_plan(client, case_ids=["matrix.csv.postgres.create"])
+    suite_id = _launch(client, csrf, url)
+    checks = _complete(runtime, suite_id)
+    assert checks["matrix.csv.postgres.create"]["status"] == "failed"
+    report = client.get(f"{API}/admin/diagnostics/runs/{suite_id}/report")
+    assert "Route cases: 1 selected; 1 verified" in report.text
+    assert "Diagnostic readback: verified" in report.text
+    assert "resource state: reconciliation_required" in report.text
+    page = client.get(f"{API}/admin/diagnostics?run_id={suite_id}")
+    assert (
+        page.status_code == 200
+        and page.json()["resources"][0]["state"] == "reconciliation_required"
+    )
+
+
+def test_matrix_cancel_before_settlement_does_not_read_provider(
+    client, matrix_environment, monkeypatch
+):
+    from app.connectors.fake import FakePostgresConnector
+
+    runtime, _, _, _, _ = matrix_environment
+    key = "matrix.csv.postgres.create"
+    csrf, _, url = _preview_plan(client, case_ids=[key])
+    suite_id = _launch(client, csrf, url)
+    assert process_pending_diagnostic_run_background(runtime)
+    assert process_pending_pipeline_run_background(runtime)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Cancellation must prevent new diagnostic readback requests")
+
+    monkeypatch.setattr(FakePostgresConnector, "read_matrix_fixture", unexpected)
+    monkeypatch.setattr(FakePostgresConnector, "identify_diagnostic_target", unexpected)
+    response = client.post(f"{API}/admin/diagnostics/{suite_id}/cancel", headers=csrf)
+    assert response.status_code == 200, response.text
+    _complete(runtime, suite_id)
+    with SessionLocal() as db:
+        child = db.scalar(
+            select(LiveDiagnosticChild).where(
+                LiveDiagnosticChild.run_id == suite_id, LiveDiagnosticChild.check_key == key
+            )
+        )
+        assert child is not None
+        pipeline = db.get(PipelineRun, child.pipeline_run_id)
+        assert pipeline is not None
+        facts = json.loads(pipeline.verification_json or "{}")
+        assert facts["diagnostic_readback_reason"] == "diagnostic_cancelled"
+        resource = db.scalar(
+            select(LiveDiagnosticResource).where(LiveDiagnosticResource.run_id == suite_id)
+        )
+        assert resource is not None and resource.state == "reconciliation_required"
+
+
+def test_matrix_reports_safe_target_preflight_reason(client, matrix_environment, monkeypatch):
+    from app.connectors.errors import ConnectorError, TransferErrorCode
+    from app.connectors.fake import FakePostgresConnector
+
+    runtime, _, _, _, _ = matrix_environment
+    key = "matrix.csv.postgres.create"
+    csrf, _, url = _preview_plan(client, case_ids=[key])
+    suite_id = _launch(client, csrf, url)
+
+    def denied(*args, **kwargs):
+        raise ConnectorError(TransferErrorCode.PERMISSION_DENIED, "RAW_SECRET", sqlstate="42501")
+
+    monkeypatch.setattr(FakePostgresConnector, "preflight_diagnostic_target", denied)
+    checks = _complete(runtime, suite_id)
+    assert checks[key]["code"] == "matrix_target_preflight_failed"
+    report = client.get(f"{API}/admin/diagnostics/runs/{suite_id}/report")
+    assert "Preflight stage: namespace; reason: permission_denied; SQLSTATE: 42501" in report.text
+    assert "RAW_SECRET" not in report.text
+    page = client.get(f"{API}/admin/diagnostics?run_id={suite_id}")
+    assert page.status_code == 200 and "RAW_SECRET" not in page.text

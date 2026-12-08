@@ -1,4 +1,4 @@
-"""Durable pipeline execution used by the Hedron app runtime."""
+"""Durable pipeline execution used by the FastAPI app runtime."""
 
 from __future__ import annotations
 
@@ -112,7 +112,7 @@ class LeaseKeeper:
 
 
 def worker_id(settings: Settings) -> str:
-    """Return the lease owner identifier for this Hedron app process."""
+    """Return the lease owner identifier for this FastAPI app process."""
     import os
     import socket
 

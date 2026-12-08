@@ -1,18 +1,16 @@
-"""Unit security coverage for Hedron Data Mover (no HTTP)."""
+"""Unit security coverage for Data Mover (no HTTP)."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, cast
 
 import jwt
 import pytest
 from fastapi import HTTPException, Request
-from hedron_posit import browser_mount_from_request, local_href
 
 from app.config import Settings
+from app.infrastructure.http_mount import browser_mount, mounted_path
 from app.models import Role, User
 from app.security.client import client_ip
 from app.security.csrf import assert_csrf, issue_preauth_csrf, validate_preauth_csrf
@@ -26,10 +24,6 @@ from app.security.tokens import (
     random_token,
 )
 from app.services.audit import client_ip as audit_client_ip
-
-HEDRON_APP = SimpleNamespace(
-    state=SimpleNamespace(hedron_mount_path="", hedron_mount_was_configured=False)
-)
 
 
 def settings(**updates) -> Settings:
@@ -217,7 +211,7 @@ def test_jwt_rejects_tampering_wrong_audience_and_malformed_subject() -> None:
         decode_access_token(malformed, token_settings)
 
 
-def test_hedron_posit_mount_drives_app_paths_and_root_cookie_emission() -> None:
+def test_asgi_mount_drives_app_paths() -> None:
     mount = "/s/e886e3c9ab5a7de8990d1/p/679ea2ac"
     request = Request(
         {
@@ -231,28 +225,20 @@ def test_hedron_posit_mount_drives_app_paths_and_root_cookie_emission() -> None:
             "query_string": b"",
             "headers": [],
             "client": ("127.0.0.1", 1),
-            "app": HEDRON_APP,
         }
     )
 
-    assert browser_mount_from_request(request) == mount
-    assert local_href("/login", mount=browser_mount_from_request(request)) == f"{mount}/login"
+    assert browser_mount(request) == mount
+    assert mounted_path(request, "/login") == f"{mount}/login"
     assert settings().cookie_path == "auto"
 
 
-def test_application_cookies_use_hedron_posit_mount_registry() -> None:
-    from hedron_posit import CookieRegistry, CookieSpec
+def test_application_cookies_use_asgi_mount() -> None:
     from starlette.responses import Response
 
     from app.security.cookies import set_application_cookie
 
     mount = "/s/session/p/8765"
-    registry_app = SimpleNamespace(
-        state=SimpleNamespace(hedron_mount_path=mount),
-        _owned_cookie_names=lambda: (),
-    )
-    cookies = CookieRegistry(cast(Any, registry_app))
-    cookies.register(CookieSpec("data-mover-test", secure=False))
     request = Request(
         {
             "type": "http",
@@ -265,7 +251,6 @@ def test_application_cookies_use_hedron_posit_mount_registry() -> None:
             "query_string": b"",
             "headers": [],
             "client": ("127.0.0.1", 1),
-            "app": SimpleNamespace(cookies=cookies),
         }
     )
     response = Response()
@@ -346,16 +331,15 @@ def test_connect_mount_comes_from_asgi_scope_and_cookies_remain_root_scoped() ->
                 )
             ],
             "client": ("127.0.0.1", 1),
-            "app": HEDRON_APP,
         }
     )
 
-    assert browser_mount_from_request(request) == mount
-    assert local_href("/login", mount=browser_mount_from_request(request)) == f"{mount}/login"
+    assert browser_mount(request) == mount
+    assert mounted_path(request, "/login") == f"{mount}/login"
     assert settings().cookie_path == "auto"
 
 
-def test_hedron_posit_path_and_cookie_path_defaults(monkeypatch) -> None:
+def test_path_and_cookie_path_defaults(monkeypatch) -> None:
     monkeypatch.delenv("POSIT_PRODUCT", raising=False)
     monkeypatch.delenv("UVICORN_ROOT_PATH", raising=False)
     monkeypatch.delenv("RS_SERVER_URL", raising=False)
@@ -370,10 +354,32 @@ def test_hedron_posit_path_and_cookie_path_defaults(monkeypatch) -> None:
             "query_string": b"",
             "headers": [],
             "client": ("127.0.0.1", 50000),
-            "app": HEDRON_APP,
         }
     )
-    assert browser_mount_from_request(bare) == ""
-    assert local_href("/profile", mount=browser_mount_from_request(bare)) == "/profile"
+    assert browser_mount(bare) == ""
+    assert mounted_path(bare, "/profile") == "/profile"
     assert settings().cookie_path == "auto"
     assert settings(cookie_path="/explicit").cookie_path == "/explicit"
+
+
+@pytest.mark.parametrize(
+    "base",
+    ["https://example.gov/content/?q=bad", "https://example.gov/content/../wrong"],
+)
+def test_external_base_requires_a_valid_mount(base):
+    from app.infrastructure.http_mount import external_base_parts
+
+    with pytest.raises(ValueError):
+        external_base_parts(base)
+
+
+def test_mount_helpers_preserve_local_queries_and_reject_external_paths():
+    from app.infrastructure.http_mount import redirect_path, safe_next_path
+
+    request = request_with_client("127.0.0.1")
+    request.scope["root_path"] = "/s/test/p/8000"
+    assert redirect_path(request, "/profile?tab=active#sessions") == "profile?tab=active#sessions"
+    for build in (mounted_path, redirect_path):
+        with pytest.raises(ValueError, match="local"):
+            build(request, "https://example.net/outside")
+    assert safe_next_path("/pipeline?q=https://example.gov") == "/pipeline?q=https://example.gov"

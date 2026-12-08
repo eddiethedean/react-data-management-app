@@ -1,11 +1,10 @@
 # Runtime dependencies for Posit Connect. Keep synchronized with [project].dependencies.
-# Floors are the broad Python 3.11 baseline; Hedron stays on its tested feature line.
+# Floors are the broad Python 3.11 baseline; fastapi-workbench is bounded to its compatible major release.
 alembic>=1.13.1
 cryptography>=42.0.8
 email-validator>=2.0.0
 fastapi>=0.133.0
-hedron>=1.1.1,<2
-hedron-posit>=1.0.10,<2
+fastapi-workbench>=1.0.11,<2
 httpx2>=2.9.1
 pyjwt>=2.8
 pydantic-settings>=2.0.0

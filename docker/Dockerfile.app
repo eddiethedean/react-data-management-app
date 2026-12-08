@@ -1,3 +1,12 @@
+# Build fingerprinted React assets; the runtime image contains no Node.js.
+FROM node:24-slim AS frontend-build
+
+WORKDIR /src
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY frontend ./frontend
+RUN npm run build
+
 # Data Mover app image for Workbench integration tests.
 FROM python:3.11-slim-bookworm
 
@@ -13,6 +22,7 @@ RUN apt-get update \
 
 COPY requirements.txt pyproject.toml ./
 COPY app ./app
+COPY --from=frontend-build /src/app/static/react ./app/static/react
 COPY migrations ./migrations
 COPY alembic.ini ./
 COPY docker/entrypoint-app.sh /entrypoint-app.sh

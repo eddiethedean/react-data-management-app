@@ -31,6 +31,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
@@ -51,6 +55,3 @@ jobs:
         run: uv run --locked --extra dev make check
         env:
           PYTEST_MONGO_NOPROC: "1"
-      - name: Build Hedron production manifest
-        if: matrix.python-version == '3.11'
-        run: uv run --locked --extra dev make hedron-build

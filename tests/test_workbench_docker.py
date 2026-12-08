@@ -12,31 +12,22 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import httpx2
 import pytest
+from playwright.sync_api import expect, sync_playwright
 
-from app import APP_VERSION
-from app.ui.layout import UI_SHELL_STYLES_VERSION
 from tests.workbench_docker_support import (
     COMPOSE_PROJECT,
-    DEFAULT_USER_PASSWORD,
-    app_exec,
-    app_login,
+    SESSION_MOUNT,
     client,
     compose,
-    csrf_from,
     docker_exec,
     follow_redirects,
-    latest_outbox_token,
-    preauth_post,
     redact_license_text,
     session_mount_from_home_redirect,
-    short_id,
     stack_urls,
-    unique_email,
-    user_id_for_email,
     workbench_login,
 )
 
@@ -157,23 +148,6 @@ def workbench_session(workbench_stack):
     http.close()
 
 
-@pytest.fixture(scope="module")
-def app_session(workbench_stack):
-    """Authenticated Data Mover client using seeded ADMIN_EMAIL credentials."""
-    http = client(workbench_stack["app"])
-    response = app_login(
-        http,
-        email=workbench_stack["app_email"],
-        password=workbench_stack["app_password"],
-        next_path="/profile",
-    )
-    assert response.status_code in {303, 302, 307}, response.text[:500]
-    location = response.headers.get("location", "")
-    assert location.rstrip("/").endswith("profile"), location
-    yield http
-    http.close()
-
-
 def test_posit_workbench_health_check_reports_activated_license(workbench_stack) -> None:
     response = httpx2.get(
         f"{workbench_stack['workbench']}/health-check",
@@ -277,86 +251,36 @@ def test_app_ready_beside_workbench(workbench_stack) -> None:
     assert response.json()["status"] == "ready"
 
 
-def test_app_login_page_under_session_mount(workbench_stack) -> None:
-    response = httpx2.get(
-        f"{workbench_stack['app']}/login",
-        follow_redirects=False,
-        timeout=20.0,
-        trust_env=False,
-    )
-    assert response.status_code == 200
-    assert "Sign in" in response.text
-    assert (
-        f'href="/s/docker-session/p/8000/app-assets/hedron-desktop.css'
-        f'?v={APP_VERSION}&amp;shell={UI_SHELL_STYLES_VERSION}"' in response.text
-    )
-    assert (
-        'src="/s/docker-session/p/8000/assets/brand/data-mover-mark-dark.png?v=1"' in response.text
-    )
-    assert 'src="/s/docker-session/p/8000/assets/brand/csio-mark.png?v=1"' in response.text
-    assert "/s/docker-session/p/8000/hedron-static/" in response.text
-    cookie = response.headers.get("set-cookie", "")
-    assert "Path=/s/docker-session/p/8000" in cookie
+@pytest.mark.parametrize("entry", ["session", "proxy"])
+def test_react_sign_in_and_reload_through_workbench_mount(workbench_stack, entry: str) -> None:
+    origin = workbench_stack["app" if entry == "session" else "rewrite"]
+    entry_mount = SESSION_MOUNT if entry == "session" else "/proxy/8000"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.goto(f"{origin}{entry_mount}/login?next=/profile")
+            expect(page.get_by_role("heading", name="Welcome back")).to_be_visible()
+            expect(page).to_have_url(f"{origin}{SESSION_MOUNT}/login?next=/profile")
 
+            page.get_by_label("Email address").fill(workbench_stack["app_email"])
+            page.get_by_label("Password", exact=True).fill(workbench_stack["app_password"])
+            page.get_by_role("button", name="Sign in").click()
+            expect(page).to_have_url(f"{origin}{SESSION_MOUNT}/profile")
+            page.reload()
+            expect(page.get_by_role("heading", name="Account", exact=True)).to_be_visible()
+            session = page.request.get(f"{origin}{SESSION_MOUNT}/api/ui/v1/session")
+            assert session.ok
+            assert session.json()["api_base"] == f"{SESSION_MOUNT}/api/ui/v1"
+            account = page.request.get(f"{origin}{SESSION_MOUNT}/api/ui/v1/account")
+            assert account.ok
+            assert account.json()["user"]["email"] == workbench_stack["app_email"]
 
-def test_app_mounted_assets_include_brand_images(workbench_stack) -> None:
-    css = httpx2.get(
-        f"{workbench_stack['app']}/app-assets/hedron-desktop.css",
-        timeout=15.0,
-        trust_env=False,
-    )
-    js = httpx2.get(
-        f"{workbench_stack['app']}/assets/app.js",
-        timeout=15.0,
-        trust_env=False,
-    )
-    assert css.status_code == 200
-    assert "text/css" in css.headers.get("content-type", "")
-    assert js.status_code == 200
-    assert "javascript" in js.headers.get("content-type", "") or js.headers.get(
-        "content-type", ""
-    ).startswith("text/")
-    for asset_name in (
-        "data-mover-mark.png",
-        "data-mover-mark-light.png",
-        "data-mover-mark-dark.png",
-        "csio-mark.png",
-    ):
-        image = httpx2.get(
-            f"{workbench_stack['app']}/s/docker-session/p/8000/assets/brand/{asset_name}?v=1",
-            timeout=15.0,
-            trust_env=False,
-        )
-        assert image.status_code == 200
-        assert image.headers.get("content-type", "") == "image/png"
-        assert image.content.startswith(b"\x89PNG\r\n\x1a\n")
-
-
-def test_app_direct_redirect_uses_session_mount(workbench_stack) -> None:
-    response = httpx2.get(
-        f"{workbench_stack['app']}/",
-        follow_redirects=False,
-        timeout=20.0,
-        trust_env=False,
-    )
-    assert response.status_code in {303, 302, 307}
-    location = response.headers.get("location", "")
-    assert location == "login"
-
-
-def test_workbench_location_rewrite_preserves_path_redirect(
-    workbench_stack,
-) -> None:
-    """The compatibility proxy may prefix path redirects with its own mount."""
-    response = httpx2.get(
-        f"{workbench_stack['rewrite']}/",
-        follow_redirects=False,
-        timeout=20.0,
-        trust_env=False,
-    )
-    assert response.status_code in {303, 302, 307}
-    location = response.headers.get("location", "")
-    assert location == "login"
+            page.get_by_role("button", name="Sign out").click()
+            expect(page.get_by_role("heading", name="Welcome back")).to_be_visible()
+            assert page.request.get(f"{origin}{SESSION_MOUNT}/api/ui/v1/account").status == 401
+        finally:
+            browser.close()
 
 
 def test_rewrite_proxy_prefixes_path_absolute_locations(workbench_stack) -> None:
@@ -371,358 +295,3 @@ def test_rewrite_proxy_prefixes_path_absolute_locations(workbench_stack) -> None
         rewrite_location_rule("http://127.0.0.1:8787/s/docker-session/p/8000/login")
         == "http://127.0.0.1:8787/s/docker-session/p/8000/login"
     )
-
-
-def test_app_login_with_real_admin_credentials(workbench_stack) -> None:
-    http = client(workbench_stack["app"])
-    response = app_login(
-        http,
-        email=workbench_stack["app_email"],
-        password=workbench_stack["app_password"],
-        next_path="/profile",
-    )
-    assert response.status_code in {303, 302, 307}, response.text[:500]
-    location = response.headers.get("location", "")
-    assert location == "profile"
-
-
-def test_app_login_rejects_wrong_password(workbench_stack) -> None:
-    http = client(workbench_stack["app"])
-    response = app_login(
-        http,
-        email=workbench_stack["app_email"],
-        password="Definitely-Wrong-Password-99!",
-        next_path="/profile",
-    )
-    if response.status_code in {303, 302, 307}:
-        assert "/profile" not in response.headers.get("location", "")
-        assert "login" in response.headers.get("location", "").casefold()
-    else:
-        assert response.status_code in {200, 400}
-        body = response.text.casefold()
-        assert "sign in" in body
-        assert "/profile" not in response.headers.get("location", "")
-
-
-def test_app_authenticated_profile_and_security(app_session, workbench_stack) -> None:
-    profile = app_session.get("/profile", follow_redirects=False)
-    assert profile.status_code == 200, profile.text[:300]
-    body = profile.text.casefold()
-    assert workbench_stack["app_email"].casefold() in body or "profile" in body
-    assert 'name="preauth_csrf_token"' not in body
-
-    security = app_session.get("/security", follow_redirects=False)
-    assert security.status_code == 200, security.text[:300]
-    assert "session" in security.text.casefold() or "security" in security.text.casefold()
-
-
-def test_app_logout_returns_to_login(workbench_stack) -> None:
-    http = client(workbench_stack["app"])
-    assert app_login(
-        http,
-        email=workbench_stack["app_email"],
-        password=workbench_stack["app_password"],
-    ).status_code in {303, 302, 307}
-    page = http.get("/profile", follow_redirects=False)
-    assert page.status_code == 200
-    response = http.post(
-        "/logout",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    assert response.status_code in {303, 302, 307}
-    location = response.headers.get("location", "")
-    assert "login" in location.casefold()
-
-    blocked = http.get("/profile", follow_redirects=False)
-    assert blocked.status_code in {303, 302, 307, 401}
-    if blocked.status_code != 401:
-        assert "login" in blocked.headers.get("location", "").casefold()
-
-
-def test_app_login_through_location_rewrite_proxy(workbench_stack) -> None:
-    """Login via the SOCOM-style rewrite proxy using the same real admin credentials."""
-    http = client(workbench_stack["rewrite"])
-    response = app_login(
-        http,
-        email=workbench_stack["app_email"],
-        password=workbench_stack["app_password"],
-        next_path="/profile",
-    )
-    assert response.status_code in {303, 302, 307}, response.text[:500]
-    location = response.headers.get("location", "")
-    assert location == "profile"
-    assert any(name.startswith("access_registry_") for name in http.cookies.keys())
-    profile = http.get("/profile", follow_redirects=False)
-    assert profile.status_code == 200, profile.text[:300]
-    assert 'name="preauth_csrf_token"' not in profile.text.casefold()
-
-
-def test_app_admin_pages_require_auth(workbench_stack) -> None:
-    http = client(workbench_stack["app"])
-    for path in ("/admin/users", "/admin/audit"):
-        response = http.get(path, follow_redirects=False)
-        assert response.status_code in {303, 302, 307, 401}, path
-        if response.status_code != 401:
-            assert "login" in response.headers.get("location", "").casefold()
-
-
-def test_app_admin_users_and_audit_pages(app_session, workbench_stack) -> None:
-    users = app_session.get("/admin/users", follow_redirects=False)
-    assert users.status_code == 200, users.text[:300]
-    body = users.text.casefold()
-    assert workbench_stack["app_email"].casefold() in body
-    assert "sign in" not in body
-    assert "admin" in body or "directory" in body or "invitation" in body
-
-    audit = app_session.get("/admin/audit", follow_redirects=False)
-    assert audit.status_code == 200, audit.text[:300]
-    assert "audit" in audit.text.casefold()
-    filtered = app_session.get("/admin/audit?event_type=auth.login", follow_redirects=False)
-    assert filtered.status_code == 200
-
-
-def test_app_public_register_and_forgot_pages(workbench_stack) -> None:
-    http = client(workbench_stack["app"])
-    register = http.get("/register", follow_redirects=False)
-    assert register.status_code == 200
-    assert "register" in register.text.casefold() or "email" in register.text.casefold()
-    assert 'name="preauth_csrf_token"' in register.text
-
-    forgot = http.get("/password/forgot", follow_redirects=False)
-    assert forgot.status_code == 200
-    assert "password" in forgot.text.casefold() or "email" in forgot.text.casefold()
-    assert 'name="preauth_csrf_token"' in forgot.text
-
-
-def test_app_profile_update(app_session, workbench_stack) -> None:
-    page = app_session.get("/profile", follow_redirects=False)
-    assert page.status_code == 200
-    marker = f"Workbench Docker Admin {short_id()}"
-    response = app_session.post(
-        "/profile",
-        data={
-            "csrf_token": csrf_from(page.text),
-            "full_name": marker,
-            "organization": "Workbench QA",
-            "job_title": "Administrator",
-            "phone": "",
-        },
-        follow_redirects=False,
-    )
-    assert response.status_code in {303, 302, 307}
-    assert "updated=true" in response.headers.get("location", "")
-    updated = app_session.get("/profile", follow_redirects=False)
-    assert updated.status_code == 200
-    assert marker in updated.text
-
-
-def test_app_pipeline_save_redirect_lands_without_a_slash_hop(app_session, workbench_stack) -> None:
-    seeded = app_exec(
-        "python",
-        "-m",
-        "app",
-        "seed-demo-connections",
-        "--email",
-        workbench_stack["app_email"],
-    )
-    assert seeded.returncode == 0, seeded.stderr
-    page = app_session.get("/pipeline", follow_redirects=False)
-    assert page.status_code == 200
-    saved = app_session.post(
-        "/pipeline/save",
-        data={
-            "csrf_token": csrf_from(page.text),
-            "pipeline_id": "",
-            "pipeline_name": f"Workbench redirect {short_id()}",
-            "source_provider": "mss",
-            "source_schema": "ri.foundry.main.dataset.demo-operations",
-            "source_table": "mission_orders.parquet",
-            "destination_provider": "postgres",
-            "destination_schema": "public",
-            "destination_table": "mission_orders",
-            "write_mode": "append",
-        },
-        follow_redirects=False,
-    )
-    assert saved.status_code == 303
-    resolved = urljoin(str(saved.request.url), saved.headers["location"])
-    request_origin = urlsplit(str(saved.request.url))
-    resolved_origin = urlsplit(resolved)
-    assert (resolved_origin.scheme, resolved_origin.netloc) == (
-        request_origin.scheme,
-        request_origin.netloc,
-    )
-    assert resolved_origin.path == "/pipeline"
-    landed = app_session.get(  # skylos: ignore[SKY-D216] Resolved origin is asserted equal to the local test client origin.
-        resolved, follow_redirects=False
-    )
-    assert landed.status_code == 200, landed.text[:300]
-
-
-def test_app_security_secret_save_and_delete(app_session) -> None:
-    security = app_session.get("/security", follow_redirects=False)
-    assert security.status_code == 200
-    token_value = f"workbench-mss-token-{short_id()}"
-    saved = app_session.post(
-        "/security/secrets/mss",
-        data={
-            "csrf_token": csrf_from(security.text),
-            "endpoint": "https://mss.example",
-            "token": token_value,
-        },
-        follow_redirects=False,
-    )
-    assert saved.status_code in {303, 302, 307}
-    assert "secret-saved" in saved.headers.get("location", "")
-    after_save = app_session.get("/security", follow_redirects=False)
-    assert after_save.status_code == 200
-    assert token_value not in after_save.text
-
-    deleted = app_session.post(
-        "/security/secrets/mss/delete",
-        data={"csrf_token": csrf_from(after_save.text)},
-        follow_redirects=False,
-    )
-    assert deleted.status_code in {303, 302, 307}
-    assert "secret-deleted" in deleted.headers.get("location", "")
-
-
-def test_app_invite_accept_and_login(app_session, workbench_stack) -> None:
-    email = unique_email("invite")
-    users = app_session.get("/admin/users", follow_redirects=False)
-    assert users.status_code == 200
-    invited = app_session.post(
-        "/admin/invitations",
-        data={"csrf_token": csrf_from(users.text), "email": email, "role": "user"},
-        follow_redirects=False,
-    )
-    assert invited.status_code in {303, 302, 307}
-    assert "invitation-queued" in invited.headers.get("location", "")
-
-    token = latest_outbox_token(email, subject_like="%invitation%")
-    guest = client(workbench_stack["app"])
-    accepted = guest.post(
-        "/invitations/accept",
-        data={
-            "token": token,
-            "full_name": "Invited Workbench User",
-            "password": DEFAULT_USER_PASSWORD,
-            "password_confirm": DEFAULT_USER_PASSWORD,
-        },
-        follow_redirects=False,
-    )
-    assert accepted.status_code in {200, 303, 302, 307}, accepted.text[:400]
-    if accepted.status_code in {303, 302, 307}:
-        assert "login" in accepted.headers.get("location", "").casefold()
-
-    signed_in = app_login(guest, email=email, password=DEFAULT_USER_PASSWORD)
-    assert signed_in.status_code in {303, 302, 307}, signed_in.text[:400]
-    assert signed_in.headers.get("location", "").rstrip("/").endswith("profile")
-    profile = guest.get("/profile", follow_redirects=False)
-    assert profile.status_code == 200
-    assert email.casefold() in profile.text.casefold()
-
-
-def test_app_register_verify_approve_and_login(app_session, workbench_stack) -> None:
-    email = unique_email("register")
-    password = DEFAULT_USER_PASSWORD
-    public = client(workbench_stack["app"])
-    submitted = preauth_post(
-        public,
-        "/register",
-        {"email": email, "full_name": "Self Registered Workbench"},
-    )
-    assert submitted.status_code == 202, submitted.text[:400]
-
-    token = latest_outbox_token(email, subject_like="Verify your%registration")
-    verified = public.post(
-        "/registration/verify",
-        data={
-            "token": token,
-            "password": password,
-            "password_confirm": password,
-        },
-        follow_redirects=False,
-    )
-    assert verified.status_code == 200, verified.text[:400]
-    assert "awaiting administrator" in verified.text.casefold()
-
-    user_id = user_id_for_email(email)
-    approved = app_session.post(
-        f"/admin/users/{user_id}/approve",
-        data={"csrf_token": csrf_from(app_session.get("/admin/users").text)},
-        follow_redirects=False,
-    )
-    assert approved.status_code in {303, 302, 307}
-    assert "registration-approved" in approved.headers.get("location", "")
-
-    signed_in = app_login(public, email=email, password=password)
-    assert signed_in.status_code in {303, 302, 307}, signed_in.text[:400]
-    profile = public.get("/profile", follow_redirects=False)
-    assert profile.status_code == 200
-    assert email.casefold() in profile.text.casefold()
-
-
-def test_app_admin_can_disable_user(app_session, workbench_stack) -> None:
-    email = unique_email("toggle")
-    users = app_session.get("/admin/users", follow_redirects=False)
-    invited = app_session.post(
-        "/admin/invitations",
-        data={"csrf_token": csrf_from(users.text), "email": email, "role": "user"},
-        follow_redirects=False,
-    )
-    assert "invitation-queued" in invited.headers.get("location", "")
-    token = latest_outbox_token(email, subject_like="%invitation%")
-    guest = client(workbench_stack["app"])
-    guest.post(
-        "/invitations/accept",
-        data={
-            "token": token,
-            "full_name": "Toggle Target",
-            "password": DEFAULT_USER_PASSWORD,
-            "password_confirm": DEFAULT_USER_PASSWORD,
-        },
-        follow_redirects=False,
-    )
-    user_id = user_id_for_email(email)
-    disabled = app_session.post(
-        f"/admin/users/{user_id}/toggle",
-        data={"csrf_token": csrf_from(app_session.get("/admin/users").text)},
-        follow_redirects=False,
-    )
-    assert disabled.status_code in {303, 302, 307}
-
-    rejected = app_login(guest, email=email, password=DEFAULT_USER_PASSWORD)
-    if rejected.status_code in {303, 302, 307}:
-        assert "/profile" not in rejected.headers.get("location", "")
-    else:
-        assert rejected.status_code in {200, 400}
-        assert "sign in" in rejected.text.casefold() or "unable" in rejected.text.casefold()
-
-
-def test_app_password_forgot_queues_reset_email(workbench_stack) -> None:
-    http = client(workbench_stack["app"])
-    response = preauth_post(
-        http,
-        "/password/forgot",
-        {"email": workbench_stack["app_email"]},
-    )
-    assert response.status_code in {200, 202, 303, 302, 307}, response.text[:300]
-    token = latest_outbox_token(workbench_stack["app_email"], subject_like="%password%")
-    assert token
-
-
-def test_app_admin_invitation_rejects_disallowed_domain(app_session) -> None:
-    users = app_session.get("/admin/users", follow_redirects=False)
-    response = app_session.post(
-        "/admin/invitations",
-        data={
-            "csrf_token": csrf_from(users.text),
-            "email": "bad@example.com",
-            "role": "user",
-        },
-        follow_redirects=False,
-    )
-    assert response.status_code == 400
-    assert "domain" in response.text.casefold() or "approved" in response.text.casefold()

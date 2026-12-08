@@ -40,7 +40,7 @@ from app.connectors.locators import (
 from app.domain.pipelines.guardrails import GuardrailAction
 from app.models import PipelineRun
 from app.services import transfer_engine
-from app.ui.routes.pipeline_runs import _project_guardrail_schema, _read_only_pipeline_preflight
+from app.services.pipeline_preflight import project_guardrail_schema, read_only_pipeline_preflight
 
 
 @pytest.mark.parametrize(
@@ -91,7 +91,7 @@ def test_run_readiness_projects_saved_hash_and_remove_actions() -> None:
             ColumnSchema(name="email", data_type="Int64"),
         ),
     )
-    projected = _project_guardrail_schema(
+    projected = project_guardrail_schema(
         schema,
         [
             GuardrailAction(detector="ssn", column="ssn", action="remove"),
@@ -138,7 +138,7 @@ def test_run_readiness_honors_saved_actions_without_a_current_match(detector, ac
             )
 
     catalog.preflight_destination.side_effect = accept_only_transformed_schema
-    _read_only_pipeline_preflight(catalog, snapshot, None)
+    read_only_pipeline_preflight(catalog, snapshot, None)
     catalog.preflight_destination.assert_called_once()
     # Full content scanning belongs to the worker's encrypted pre-write stage.
     catalog.scan_sensitive_content.assert_not_called()
@@ -1386,7 +1386,7 @@ def test_read_only_preflight_stops_before_destination_on_source_failure(code, re
     catalog = Mock()
     catalog.preflight_source.side_effect = ConnectorError(code, "synthetic detail not for UI")
     with pytest.raises(PipelineReadinessError) as rejected:
-        _read_only_pipeline_preflight(catalog, _snapshot_with_policy(PostgresAppendPolicy()), None)
+        read_only_pipeline_preflight(catalog, _snapshot_with_policy(PostgresAppendPolicy()), None)
     assert rejected.value.reason_code == reason
     assert "synthetic detail" not in str(rejected.value.field_errors)
     assert any("Foundry MSS source" in key for key in rejected.value.field_errors)
@@ -1414,9 +1414,7 @@ def test_read_only_preflight_returns_destination_failure_for_review(code, detail
     )
     catalog.preflight_destination.side_effect = ConnectorError(code, detail)
     with pytest.raises(PipelineReadinessError) as rejected:
-        _read_only_pipeline_preflight(
-            catalog, _snapshot_with_policy(PostgresAppendPolicy()), schema
-        )
+        read_only_pipeline_preflight(catalog, _snapshot_with_policy(PostgresAppendPolicy()), schema)
     assert rejected.value.reason_code == reason
     assert "PostgreSQL destination public.events" in rejected.value.field_errors
     catalog.preflight_source.assert_not_called()

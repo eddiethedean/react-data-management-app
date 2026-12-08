@@ -1,0 +1,28 @@
+{
+  "name": "react-data-management-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Data Mover React frontend build toolchain",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eddiethedean/react-data-management-app.git"
+  },
+  "scripts": {
+    "dev": "vite --config frontend/vite.config.ts --host 127.0.0.1",
+    "build": "tsc -p frontend/tsconfig.json && vite build --config frontend/vite.config.ts",
+    "preview": "vite preview --config frontend/vite.config.ts --host 127.0.0.1"
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.7"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

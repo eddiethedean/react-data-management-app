@@ -86,7 +86,7 @@ Tracked in [GitHub bug #135](https://github.com/eddiethedean/user-token-manageme
 
 ### F5 — P1: Run submission validates the original schema and can reject a valid Remove route
 
-Location: [pipeline_runs.py:503](../../app/ui/routes/pipeline_runs.py#L503) and the destination preflight call at line 524. Worker transformation: [transfer_engine.py:930](../../app/services/transfer_engine.py#L930).
+Location: [pipeline_runs.py:503](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline_runs.py#L503) and the destination preflight call at line 524. Worker transformation: [transfer_engine.py:930](../../app/services/transfer_engine.py#L930).
 
 Run submission applies column casts but ignores saved guardrail actions when preparing the schema for destination validation. For a numeric source SSN column selected for Remove and a PostgreSQL target containing only the remaining id column, PostgreSQL rejects the raw preflight because the removed column is missing from the target. The same target accepted the transformed schema in the temporary PostgreSQL reproduction. The UI cannot enqueue this otherwise valid transfer.
 

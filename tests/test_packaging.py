@@ -47,22 +47,13 @@ def test_connect_requirements_exclude_development_tools() -> None:
     )
 
 
-def test_project_requirements_only_bound_hedron_to_its_tested_feature_line() -> None:
-    configuration = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text())
-    requirements = [
-        *configuration["project"]["dependencies"],
-        *configuration["project"]["optional-dependencies"]["dev"],
-    ]
-
-    for requirement in requirements:
-        if requirement.startswith(("hedron", "setuptools")):
-            continue
-        assert "<" not in requirement
-
-    assert [requirement for requirement in requirements if requirement.startswith("hedron")] == [
-        "hedron>=1.1.1,<2",
-        "hedron-posit>=1.0.10,<2",
-    ]
+def test_main_runtime_and_lockfile_have_no_hedron_dependencies() -> None:
+    requirements = _requirements(PROJECT_ROOT / "requirements.txt")
+    assert not any(requirement.startswith("hedron") for requirement in requirements)
+    lock = tomllib.loads((PROJECT_ROOT / "uv.lock").read_text())
+    names = {package["name"] for package in lock["package"]}
+    assert "fastapi-workbench" in names
+    assert names.isdisjoint({"hedron", "hedron-core", "hedron-posit"})
 
 
 def test_workbench_compose_requires_generated_passwords() -> None:

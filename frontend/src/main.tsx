@@ -1,0 +1,1367 @@
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { api, apiBasePath, ApiError, del, patch, post, preauthPost, put, setApiSession, type SessionBootstrap } from './api';
+import { RunPublicationDetails, RunSchemaDetails } from './runEvidence';
+import './style.css';
+
+const appMount = document.querySelector<HTMLMetaElement>('meta[name="app-mount"]')?.content || '';
+
+type SessionState = { value: SessionBootstrap | null; loading: boolean; refresh: () => Promise<SessionBootstrap> };
+const SessionContext = createContext<SessionState>({ value: null, loading: true, refresh: async () => { throw new Error('Session context unavailable'); } });
+const useSession = () => useContext(SessionContext);
+
+function App() {
+  const [value, setValue] = useState<SessionBootstrap | null>(null);
+  const [loading, setLoading] = useState(true);
+  const refresh = async () => {
+    const session = await api<SessionBootstrap>('/session');
+    setApiSession(session);
+    setValue(session);
+    setLoading(false);
+    return session;
+  };
+  useEffect(() => { void refresh().catch(() => setLoading(false)); }, []);
+  const context = useMemo(() => ({ value, loading, refresh }), [value, loading]);
+  return <SessionContext.Provider value={context}>
+    <BrowserRouter basename={appMount || undefined}>
+      {loading ? <div className="boot-screen"><span className="spinner" />Loading Data Mover</div> : <AppRoutes />}
+    </BrowserRouter>
+  </SessionContext.Provider>;
+}
+
+function AppRoutes() {
+  const session = useSession();
+  return <Routes>
+    <Route path="/" element={<Navigate replace to={session.value?.authenticated ? '/pipeline' : '/login'} />} />
+    <Route path="/login" element={<LoginPage />} />
+    <Route path="/register" element={<RegisterPage />} />
+    <Route path="/password/forgot" element={<ForgotPage />} />
+    <Route path="/password/reset" element={<ResetPage />} />
+    <Route path="/registration/verify" element={<VerifyPage />} />
+    <Route path="/invitations/accept" element={<InviteAcceptPage />} />
+    <Route element={<RequireAuth />}>
+      <Route element={<AppShell />}>
+        <Route path="/pipeline" element={<PipelinePage />} />
+        <Route path="/profile" element={<ProfilePage />} />
+        <Route path="/security" element={<ConnectionsPage />} />
+        <Route element={<RequireAdmin />}>
+          <Route path="/admin/users" element={<AdminUsersPage />} />
+          <Route path="/admin/audit" element={<AuditPage />} />
+          <Route path="/admin/diagnostics" element={<DiagnosticsPage />} />
+        </Route>
+      </Route>
+    </Route>
+    <Route path="*" element={<NotFound />} />
+  </Routes>;
+}
+
+function RequireAuth() {
+  const session = useSession();
+  const location = useLocation();
+  if (!session.value?.authenticated) return <Navigate to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`} replace />;
+  return <Outlet />;
+}
+
+function RequireAdmin() {
+  const { value } = useSession();
+  if (value?.user?.roles.includes('administrator')) return <Outlet />;
+  return <>
+    <PageTitle title="Administrator access required" />
+    <Link to="/pipeline">Return to pipelines</Link>
+  </>;
+}
+
+function Notice({ children, tone = 'info' }: { children: React.ReactNode; tone?: 'info' | 'success' | 'danger' }) {
+  return <div className={`notice notice-${tone}`} role={tone === 'danger' ? 'alert' : 'status'}>{children}</div>;
+}
+function ErrorText({ error }: { error: unknown }) {
+  if (!error) return null;
+  const e = error instanceof ApiError ? error : new ApiError('Something went wrong.', 500);
+  return <Notice tone="danger">{e.message}{e.reference ? <span className="reference">Reference: {e.reference}</span> : null}</Notice>;
+}
+function PageTitle({ eyebrow, title, description, actions }: { eyebrow?: string; title: string; description?: string; actions?: React.ReactNode }) {
+  return <header className="page-heading"><div>{eyebrow && <div className="eyebrow">{eyebrow}</div>}<h1>{title}</h1>{description && <p>{description}</p>}</div>{actions && <div className="page-actions">{actions}</div>}</header>;
+}
+function Spinner() { return <span className="spinner" aria-label="Loading" />; }
+function Empty({ title, detail }: { title: string; detail: string }) { return <div className="empty-state"><span className="empty-mark">◇</span><h3>{title}</h3><p>{detail}</p></div>; }
+function LoadingState() { return <div className="loading-state"><Spinner /> Loading…</div>; }
+function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) { return <label className="field"><span className="field-label">{label}</span>{children}{hint && <small>{hint}</small>}</label>; }
+function TextInput(props: React.ComponentPropsWithRef<'input'>) { return <input className="input" {...props} />; }
+function SelectInput(props: React.SelectHTMLAttributes<HTMLSelectElement>) { return <select className="input" {...props} />; }
+function Button({ kind = 'primary', ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { kind?: 'primary' | 'secondary' | 'ghost' | 'danger' }) { return <button className={`button button-${kind}`} {...props} />; }
+function safeLoginTarget(value: string): string {
+  const path = value.split(/[?#]/, 1)[0];
+  const safe = value.startsWith('/') && !value.startsWith('//') &&
+    !value.includes('\\') && !/[\u0000-\u001f]/.test(value) &&
+    path.replace(/\/$/, '') !== '/login';
+  return safe ? value : '/pipeline';
+}
+
+function LoginPage() {
+  const session = useSession();
+  const [params] = useSearchParams();
+  const acceptedNext = useRef<string | null>(null);
+  const [email, setEmail] = useState(''); const [password, setPassword] = useState(''); const [busy, setBusy] = useState(false); const [error, setError] = useState<unknown>(null);
+  const next = safeLoginTarget(params.get('next') || '/pipeline');
+  if (session.value?.authenticated) return <Navigate to={acceptedNext.current || next} replace />;
+  async function submit(event: React.FormEvent) {
+    event.preventDefault(); setBusy(true); setError(null);
+    try {
+      const result = await preauthPost<{ next: string }>('/auth/login', { email, password, next });
+      acceptedNext.current = safeLoginTarget(result.next);
+      await session.refresh();
+    } catch (e) { setError(e); } finally { setBusy(false); }
+  }
+  async function federated() {
+    setBusy(true); setError(null);
+    try {
+      const result = await preauthPost<{ next: string }>('/auth/federated', { next });
+      acceptedNext.current = safeLoginTarget(result.next);
+      await session.refresh();
+    }
+    catch (e) { setError(e); } finally { setBusy(false); }
+  }
+  return <AuthFrame title="Welcome back" subtitle="Sign in to continue to your data workspace">
+    <ErrorText error={error} />
+    {session.value?.authentication_mode === 'trusted_header' ? <div className="form-stack"><p className="muted">Sign in with your organization’s trusted identity.</p><Button disabled={busy} onClick={() => void federated()}>{busy ? 'Verifying…' : 'Continue with organization sign-in'}</Button><Link to="/register">Request an account</Link></div> : <form className="form-stack" onSubmit={submit}>
+      <Field label="Email address"><TextInput autoComplete="username" type="email" required value={email} onChange={e => setEmail(e.target.value)} /></Field>
+      <Field label="Password"><TextInput autoComplete="current-password" type="password" required value={password} onChange={e => setPassword(e.target.value)} /></Field>
+      <Button disabled={busy}>{busy ? 'Signing in…' : 'Sign in'} <span aria-hidden="true">→</span></Button>
+      <div className="form-links"><Link to="/password/forgot">Forgot password?</Link>{session.value?.features.registration && <Link to="/register">Request an account</Link>}</div>
+    </form>}
+    <div className="auth-foot"><span className="secure-dot" /> Protected by your organization’s sign-in policy</div>
+  </AuthFrame>;
+}
+function AuthFrame({ title, subtitle, children }: { title: string; subtitle: string; children: React.ReactNode }) {
+  return <main className="auth-layout"><div className="auth-brand"><div className="brand-mark"><span>DM</span></div><span>DATA MOVER</span></div><section className="auth-card"><div className="auth-kicker">SECURE DATA TRANSFER</div><h1>{title}</h1><p className="muted">{subtitle}</p>{children}</section><div className="auth-footer">Encrypted connections · Auditable runs · Owner-scoped access</div></main>;
+}
+function RegisterPage() {
+  const session = useSession(); const [email, setEmail] = useState(''); const [fullName, setFullName] = useState(''); const [done, setDone] = useState(false); const [error, setError] = useState<unknown>(null); const [busy, setBusy] = useState(false);
+  async function submit(event: React.FormEvent) { event.preventDefault(); setBusy(true); setError(null); try { await preauthPost('/auth/register', { email, full_name: fullName }); setDone(true); } catch (e) { setError(e); } finally { setBusy(false); } }
+  if (!session.value?.features.registration) return <Navigate to="/login" replace />;
+  return <AuthFrame title={done ? 'Check your inbox' : 'Request an account'} subtitle={done ? 'If the address is eligible, we sent verification instructions.' : 'Use your approved organization email to request access.'}>
+    {done ? <><Notice tone="success">Your request has been received. Follow the verification link in your email.</Notice><Link to="/login" className="button button-secondary">Back to sign in</Link></> : <><ErrorText error={error} /><form className="form-stack" onSubmit={submit}><Field label="Full name"><TextInput autoComplete="name" value={fullName} onChange={e => setFullName(e.target.value)} /></Field><Field label="Organization email"><TextInput type="email" required value={email} onChange={e => setEmail(e.target.value)} /></Field><Button disabled={busy}>{busy ? 'Submitting…' : 'Request access'}</Button></form><div className="form-links"><Link to="/login">Back to sign in</Link></div></>}
+  </AuthFrame>;
+}
+function ForgotPage() {
+  const [email, setEmail] = useState(''); const [done, setDone] = useState(false); const [error, setError] = useState<unknown>(null); const [busy, setBusy] = useState(false);
+  async function submit(event: React.FormEvent) { event.preventDefault(); setBusy(true); setError(null); try { await preauthPost('/auth/password/forgot', { email }); setDone(true); } catch (e) { setError(e); } finally { setBusy(false); } }
+  return <AuthFrame title="Reset your password" subtitle="We’ll send a secure reset link if your account is eligible.">{done ? <><Notice tone="success">If the account exists and can sign in with a password, a reset link was sent.</Notice><Link to="/login" className="button button-secondary">Return to sign in</Link></> : <><ErrorText error={error} /><form className="form-stack" onSubmit={submit}><Field label="Email address"><TextInput type="email" required value={email} onChange={e => setEmail(e.target.value)} /></Field><Button disabled={busy}>{busy ? 'Sending…' : 'Send reset link'}</Button></form><div className="form-links"><Link to="/login">Back to sign in</Link></div></>}</AuthFrame>;
+}
+function ResetPage() {
+  const [params] = useSearchParams();
+  const token = params.get('token') || '';
+  const [password, setPassword] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [showMismatch, setShowMismatch] = useState(false);
+  const confirmInput = useRef<HTMLInputElement>(null);
+  const [done, setDone] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  const mismatch = showMismatch && password !== confirm;
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setError(null);
+    if (password !== confirm) {
+      setShowMismatch(true);
+      confirmInput.current?.focus();
+      return;
+    }
+    setShowMismatch(false);
+    setBusy(true);
+    try { await preauthPost('/auth/password/reset', { token, password, password_confirm: confirm }); setDone(true); }
+    catch (e) { setError(e); } finally { setBusy(false); }
+  }
+
+  return <AuthFrame title="Choose a new password" subtitle="Reset links are single use and expire automatically.">
+    {done ? <>
+      <Notice tone="success">Password updated. Existing sessions were revoked.</Notice>
+      <Link to="/login" className="button button-secondary">Sign in</Link>
+    </> : <>
+      <ErrorText error={error} />
+      <form className="form-stack" onSubmit={submit}>
+        <Field label="New password">
+          <TextInput type="password" autoComplete="new-password" required value={password} onChange={e => setPassword(e.target.value)} />
+        </Field>
+        <Field label="Confirm password">
+          <TextInput ref={confirmInput} type="password" autoComplete="new-password" required value={confirm}
+            onChange={e => setConfirm(e.target.value)} aria-invalid={mismatch || undefined}
+            aria-describedby={mismatch ? 'reset-password-mismatch' : undefined} />
+        </Field>
+        {mismatch && <p className="field-error" id="reset-password-mismatch" role="alert">Passwords do not match.</p>}
+        <Button disabled={busy || !token}>{busy ? 'Updating…' : 'Update password'}</Button>
+      </form>
+    </>}
+  </AuthFrame>;
+}
+function VerifyPage() {
+  const session = useSession();
+  const [params] = useSearchParams();
+  const token = params.get('token') || '';
+  const [password, setPassword] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [done, setDone] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await preauthPost('/auth/verify', { token, password, password_confirm: confirm });
+      setDone(true);
+    } catch (error) {
+      setError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <AuthFrame title="Verify your email" subtitle="Confirm your address to finish your access request.">
+    {done ? <>
+      <Notice tone="success">Your email is verified. An administrator will review your request.</Notice>
+      <Link to="/login" className="button button-secondary">Continue</Link>
+    </> : <>
+      <ErrorText error={error} />
+      <form className="form-stack" onSubmit={submit}>
+        {session.value?.features.local_password && <>
+          <Field label="Choose a password"><TextInput type="password" autoComplete="new-password" required value={password} onChange={event => setPassword(event.target.value)} /></Field>
+          <Field label="Confirm password"><TextInput type="password" autoComplete="new-password" required value={confirm} onChange={event => setConfirm(event.target.value)} /></Field>
+        </>}
+        <Button disabled={busy || !token}>{busy ? 'Verifying…' : 'Verify email'}</Button>
+      </form>
+    </>}
+  </AuthFrame>;
+}
+function InviteAcceptPage() {
+  const session = useSession(); const [params] = useSearchParams(); const token = params.get('token') || ''; const [fullName, setFullName] = useState(''); const [password, setPassword] = useState(''); const [confirm, setConfirm] = useState(''); const [done, setDone] = useState(false); const [error, setError] = useState<unknown>(null); const [busy, setBusy] = useState(false);
+  async function submit(event: React.FormEvent) { event.preventDefault(); setBusy(true); setError(null); try { await preauthPost('/auth/invitations/accept', { token, full_name: fullName, password, password_confirm: confirm }); setDone(true); } catch (e) { setError(e); } finally { setBusy(false); } }
+  return <AuthFrame title="Accept your invitation" subtitle="Complete your account setup to join Data Mover.">{done ? <><Notice tone="success">Invitation accepted. You can now sign in.</Notice><Link to="/login" className="button button-secondary">Go to sign in</Link></> : <><ErrorText error={error} /><form className="form-stack" onSubmit={submit}><Field label="Full name"><TextInput autoComplete="name" value={fullName} onChange={e => setFullName(e.target.value)} /></Field>{session.value?.features.local_password && <><Field label="Password"><TextInput type="password" autoComplete="new-password" required value={password} onChange={e => setPassword(e.target.value)} /></Field><Field label="Confirm password"><TextInput type="password" autoComplete="new-password" required value={confirm} onChange={e => setConfirm(e.target.value)} /></Field></>}<Button disabled={busy || !token}>{busy ? 'Accepting…' : 'Accept invitation'}</Button></form></>}</AuthFrame>;
+}
+
+function AppShell() {
+  const { value, refresh } = useSession(); const navigate = useNavigate(); const [logoutError, setLogoutError] = useState<unknown>(null);
+  const user = value!.user!; const isAdmin = user.roles.includes('administrator');
+  useEffect(() => { document.documentElement.dataset.theme = user.preferred_color_mode; }, [user.preferred_color_mode]);
+  async function toggleTheme() {
+    const color_mode = user.preferred_color_mode === 'dark' ? 'light' : 'dark';
+    try { await put('/account/theme', { color_mode }); await refresh(); }
+    catch (error) { setLogoutError(error); }
+  }
+  async function logout() {
+    try { await post('/auth/logout', {}); await refresh(); navigate('/login', { replace: true }); }
+    catch (error) { setLogoutError(error); }
+  }
+  return <div className="app-frame"><header className="topbar"><Link className="brand" to="/pipeline"><span className="brand-symbol">DM</span><span>Data Mover<small>Workspace</small></span></Link><div className="topbar-right"><span className="environment-tag">{value?.features.demo ? 'DEMO' : 'SECURE WORKSPACE'}</span><button className="icon-button" onClick={() => void toggleTheme()} aria-label="Toggle color theme">{user.preferred_color_mode === 'dark' ? '☼' : '◐'}</button><div className="user-chip"><span className="avatar">{(user.full_name || user.email).slice(0, 1).toUpperCase()}</span><span className="user-name">{user.full_name || user.email}<small>{isAdmin ? 'Administrator' : 'Member'}</small></span></div><Button kind="ghost" onClick={() => void logout()}>Sign out</Button></div></header>
+    <div className="workspace"><aside className="sidebar"><div className="nav-label">WORKSPACE</div><NavLink to="/pipeline" icon="↗" label="Pipelines" /><NavLink to="/security" icon="◈" label="Connections" /><NavLink to="/profile" icon="◎" label="Account" />{isAdmin && <><div className="nav-label nav-spaced">ADMINISTRATION</div><NavLink to="/admin/users" icon="♙" label="Team" /><NavLink to="/admin/audit" icon="≋" label="Audit log" /><NavLink to="/admin/diagnostics" icon="⌁" label="Diagnostics" /></>}<div className="sidebar-foot"><span className="status-light" /> Runtime healthy</div></aside><main className="main-content"><ErrorText error={logoutError} /><Outlet /></main></div>
+  </div>;
+}
+function NavLink({ to, icon, label }: { to: string; icon: string; label: string }) {
+  const location = useLocation(); const active = location.pathname === to || (to === '/pipeline' && location.pathname.startsWith('/pipeline'));
+  return <Link className={`nav-link ${active ? 'active' : ''}`} to={to}><span className="nav-icon">{icon}</span>{label}{active && <span className="nav-active" />}</Link>;
+}
+
+type RouteSide = 'source' | 'destination';
+
+const emptySourceSelection = {
+  source_object: '', source_locator: null, source_branch: '', source_upload_id: '',
+  guardrail_source_key: '', column_type_overrides: {}, primary_key_columns: '',
+};
+
+function PipelinePage() {
+  const [providers, setProviders] = useState<any[]>([]);
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [historySelection, setHistorySelection] = useState({ pipelineId: '', page: 1 });
+  const [run, setRun] = useState<any | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [draft, setDraft] = useState<any>({
+    name: '', source_provider: '', destination_provider: '', write_mode: 'append',
+    source_namespace: '', source_object: '', destination_namespace: '', destination_object: '',
+    source_branch: '', destination_branch: '', destination_table_new: '',
+    conflict_columns: '', primary_key_columns: '', auto_increment_primary_key: '',
+    upsert_action: 'ignore', column_type_overrides: {},
+  });
+  const [sourceNamespaces, setSourceNamespaces] = useState<any[]>([]);
+  const [sourceObjects, setSourceObjects] = useState<any[]>([]);
+  const [destinationNamespaces, setDestinationNamespaces] = useState<any[]>([]);
+  const [destinationObjects, setDestinationObjects] = useState<any[]>([]);
+  const [upload, setUpload] = useState<any | null>(null);
+  const [sourceTask, setSourceTask] = useState<'uploading' | 'reviewing' | null>(null);
+  const selectionVersion = useRef({ source: 0, destination: 0 });
+  const [review, setReview] = useState<any | null>(null);
+  const [decisions, setDecisions] = useState<Record<string, string>>({});
+  const [destinationReview, setDestinationReview] = useState<any | null>(null);
+  const [showDatasetCreate, setShowDatasetCreate] = useState(false);
+  const [datasetParentRid, setDatasetParentRid] = useState('');
+  const [datasetName, setDatasetName] = useState('');
+  const [datasetNotice, setDatasetNotice] = useState('');
+  const [historyResult, setHistoryResult] = useState<{
+    pipelineId: string;
+    page: number;
+    data?: any;
+    error?: unknown;
+  } | null>(null);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const runSequence = useRef(0);
+  const runSubmissionKeys = useRef<Record<string, string>>({});
+  const retrySubmissionKeys = useRef<Record<string, string>>({});
+  const sourceProviders = providers.filter(provider => provider.source);
+  const destinationProviders = providers.filter(provider => provider.destination && provider.writer_enabled);
+  const selectedDestination = destinationProviders.find(provider => provider.provider === draft.destination_provider);
+  const modes = (selectedDestination?.write_modes || []).filter((mode: string) => {
+    if (draft.destination_provider === 'databricks') return (mode === 'create') === (draft.destination_object === '__new__');
+    if (draft.destination_provider === 'postgres' && draft.destination_object === '__new__') return mode !== 'upsert';
+    return true;
+  });
+  const queryRunId = searchParams.get('run_id') || '';
+  const queryPipelineId = searchParams.get('pipeline_id') || '';
+  const terminalRun = ['succeeded', 'failed', 'failed_needs_reconciliation', 'cancelled', 'blocked'].includes(run?.status || '');
+  const selected = items.find(item => item.id === historySelection.pipelineId);
+  const selectedId = selected?.id as string | undefined;
+  const historyPage = historySelection.page;
+  const historyRunId = run?.pipeline_id === selectedId ? run?.id : undefined;
+  const historyRunFinished = Boolean(historyRunId && terminalRun);
+  const currentHistory = historyResult?.pipelineId === selectedId && historyResult?.page === historyPage ? historyResult : null;
+  const history = currentHistory?.data;
+  const publicationPending = Boolean(run?.publication?.recovery_pending);
+  const reviewFindings = review?.findings || [];
+  const actionableFindings = reviewFindings.filter((finding: any) => !finding.table_level);
+  const reviewComplete = Boolean(review?.complete && !review?.blocked && actionableFindings.every((finding: any) => decisions[findingKey(finding)]));
+
+  async function load() {
+    setLoading(true); setError(null);
+    try {
+      const [providersResult, pipelinesResult] = await Promise.all([
+        api<{ items: any[] }>('/providers'), api<{ items: any[] }>('/pipelines'),
+      ]);
+      setProviders(providersResult.items); setItems(pipelinesResult.items);
+    } catch (e) { setError(e); } finally { setLoading(false); }
+  }
+  useEffect(() => { void load(); }, []);
+
+  useEffect(() => {
+    if (!queryRunId) { setRun(null); runSequence.current = 0; return; }
+    let alive = true;
+    setRun(null); runSequence.current = 0;
+    void api<{ run: any }>(`/runs/${encodeURIComponent(queryRunId)}?after_sequence=0&limit=200`)
+      .then(result => {
+        if (!alive) return;
+        runSequence.current = maxSequence(result.run.events || []);
+        setRun(result.run);
+        selectPipeline(result.run.pipeline_id);
+      })
+      .catch(e => { if (alive) setError(e); });
+    return () => { alive = false; };
+  }, [queryRunId]);
+
+  useEffect(() => {
+    if (!queryRunId && queryPipelineId) selectPipeline(queryPipelineId);
+  }, [queryPipelineId, queryRunId]);
+
+  useEffect(() => {
+    if (!run || (terminalRun && !publicationPending)) return;
+    const activeId = run.id;
+    let alive = true;
+    let timer = 0;
+    const interval = terminalRun ? 5000 : 1800;
+    let delay = interval;
+    const poll = async () => {
+      try {
+        const result = await api<{ run: any }>(`/runs/${encodeURIComponent(activeId)}?after_sequence=${runSequence.current}&limit=200`);
+        if (!alive) return;
+        const updates = result.run.events || [];
+        runSequence.current = Math.max(runSequence.current, maxSequence(updates));
+        setRun((current: any) => current?.id === activeId
+          ? { ...result.run, events: mergeRunEvents(current.events || [], updates) }
+          : current);
+        delay = interval;
+      } catch {
+        delay = Math.min(Math.round(delay * 1.8), 15000);
+      }
+      if (alive) timer = window.setTimeout(() => void poll(), delay);
+    };
+    timer = window.setTimeout(() => void poll(), 1200);
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [run?.id, run?.status, terminalRun, publicationPending]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    let current = true;
+    const url = `/pipelines/${encodeURIComponent(selectedId)}/runs?page=${historyPage}&limit=25`;
+    void api<any>(url)
+      .then(data => { if (current) setHistoryResult({ pipelineId: selectedId, page: historyPage, data }); })
+      .catch(error => { if (current) setHistoryResult({ pipelineId: selectedId, page: historyPage, error }); });
+    return () => { current = false; };
+  }, [selectedId, historyPage, historyRefresh, historyRunId, historyRunFinished]);
+
+  function selectPipeline(id: string | null, resetPage = false) {
+    const pipelineId = id || '';
+    setHistorySelection(current => current.pipelineId === pipelineId && !resetPage
+      ? current
+      : { pipelineId, page: 1 });
+  }
+  function setHistoryPage(page: number) {
+    setHistorySelection(current => ({ ...current, page }));
+  }
+  function setRunInUrl(id: string | null) {
+    const params = new URLSearchParams(searchParams);
+    if (id) params.set('run_id', id); else params.delete('run_id');
+    setSearchParams(params, { replace: true });
+  }
+  function showRun(value: any) {
+    runSequence.current = maxSequence(value.events || []);
+    setRun(value);
+    selectPipeline(value.pipeline_id);
+    setRunInUrl(value.id);
+  }
+  function invalidateSelection(side: RouteSide) {
+    const version = ++selectionVersion.current[side];
+    if (side === 'source') {
+      setSourceTask(null);
+      setReview(null);
+      setDecisions({});
+    }
+    setDestinationReview(null);
+    return version;
+  }
+  function choose(side: RouteSide, provider: string) {
+    invalidateSelection(side);
+    if (side === 'source') {
+      setSourceNamespaces([]);
+      setSourceObjects([]);
+      setUpload(null);
+      setDraft((prev: any) => ({
+        ...prev, ...emptySourceSelection, source_provider: provider, source_namespace: '',
+      }));
+    } else {
+      setDestinationNamespaces([]);
+      setDestinationObjects([]);
+      setShowDatasetCreate(false);
+      setDatasetNotice('');
+      setDraft((prev: any) => ({
+        ...prev, destination_provider: provider, destination_namespace: '', destination_object: '',
+        destination_locator: null, destination_branch: '', destination_table_new: '',
+        conflict_columns: '', write_mode: providers.find(item => item.provider === provider)?.write_modes?.[0] || 'append',
+      }));
+    }
+  }
+  async function loadNamespaces(side: RouteSide) {
+    const provider = draft[`${side}_provider`];
+    if (!provider || provider === 'csv') return;
+    const version = selectionVersion.current[side];
+    setError(null);
+    try {
+      const result = await api<{ items: any[] }>(`/catalog/${encodeURIComponent(provider)}/namespaces`);
+      if (version !== selectionVersion.current[side]) return;
+      if (side === 'source') setSourceNamespaces(result.items); else setDestinationNamespaces(result.items);
+    } catch (e) { if (version === selectionVersion.current[side]) setError(e); }
+  }
+  async function loadObjects(side: RouteSide, namespace: string) {
+    const provider = draft[`${side}_provider`];
+    const version = invalidateSelection(side);
+    if (side === 'source') {
+      setSourceObjects([]);
+      setDraft((prev: any) => ({ ...prev, ...emptySourceSelection, source_namespace: namespace }));
+    } else {
+      setDestinationObjects([]);
+      setDraft((prev: any) => ({
+        ...prev, destination_namespace: namespace, destination_object: '', destination_locator: null,
+        destination_branch: '', destination_table_new: '', conflict_columns: '',
+      }));
+    }
+    setError(null);
+    if (!namespace) return;
+    try {
+      const result = await api<{ items: any[] }>(`/catalog/${encodeURIComponent(provider)}/objects?namespace=${encodeURIComponent(namespace)}`);
+      if (version !== selectionVersion.current[side]) return;
+      if (side === 'source') setSourceObjects(result.items); else setDestinationObjects(result.items);
+    } catch (e) { if (version === selectionVersion.current[side]) setError(e); }
+  }
+  function setObject(side: RouteSide, object?: { name: string; locator?: any }) {
+    invalidateSelection(side);
+    const name = object?.name || '';
+    const locator = object?.locator || null;
+    if (side === 'source') {
+      setDraft((prev: any) => ({
+        ...prev, ...emptySourceSelection, source_object: name, source_locator: locator, source_branch: locator?.branch || '',
+      }));
+      return;
+    }
+    setDraft((prev: any) => {
+      const creating = name === '__new__';
+      let mode = prev.write_mode;
+      if (prev.destination_provider === 'databricks') {
+        if (creating) mode = 'create';
+        else if (mode === 'create') mode = 'append';
+      } else if (creating && mode === 'upsert') mode = 'append';
+      return {
+        ...prev, destination_object: name, destination_locator: locator, destination_table_new: '',
+        destination_branch: creating ? prev.destination_branch : locator?.branch || '',
+        conflict_columns: '', write_mode: mode,
+      };
+    });
+  }
+  function changeSourceBranch(branch: string) {
+    invalidateSelection('source');
+    setDraft((prev: any) => ({
+      ...prev, source_branch: branch, source_locator: prev.source_locator ? { ...prev.source_locator, branch } : null,
+      guardrail_source_key: '', column_type_overrides: {}, primary_key_columns: '',
+    }));
+  }
+  async function onCsv(file: File | undefined) {
+    if (!file) return;
+    const version = invalidateSelection('source');
+    setSourceTask('uploading'); setError(null); setUpload(null);
+    setDraft((prev: any) => ({ ...prev, ...emptySourceSelection, source_namespace: '' }));
+    try {
+      const data = new FormData(); data.append('file', file);
+      const result = await post<any>('/uploads/csv', data);
+      if (version !== selectionVersion.current.source) return;
+      setUpload(result);
+      setDraft((prev: any) => ({ ...prev, source_namespace: 'uploaded', source_object: result.filename, source_upload_id: result.id, source_locator: result.locator }));
+    } catch (e) { if (version === selectionVersion.current.source) setError(e); }
+    finally { if (version === selectionVersion.current.source) setSourceTask(null); }
+  }
+  async function reviewSource() {
+    const version = ++selectionVersion.current.source;
+    setSourceTask('reviewing'); setError(null); setReview(null);
+    try {
+      const provider = draft.source_provider;
+      let schema: any;
+      let uploaded: any = null;
+      let sourceKey = '';
+      let locator = draft.source_locator;
+      if (provider === 'csv') {
+        uploaded = upload || (draft.source_upload_id ? await api<any>(`/uploads/csv/${encodeURIComponent(draft.source_upload_id)}`) : null);
+        if (!uploaded) throw new Error('Upload a CSV file before reviewing the source.');
+        locator = uploaded.locator;
+        sourceKey = uploaded.guardrail_source_key;
+        schema = { columns: uploaded.columns.map((column: any) => ({ name: column.name, data_type: column.inferred_type || 'unknown', nullable: column.nullable ?? true, sensitivity_markers: [] })), sensitivity_markers: [], column_sensitivity_markers: [], metadata_coverage: 'verified' };
+      } else {
+        if (!locator) throw new Error('Choose a source object before reviewing its schema.');
+        schema = await post<any>(`/catalog/${encodeURIComponent(provider)}/inspect`, { locator });
+        locator = schema.locator;
+        sourceKey = schema.guardrail_source_key;
+      }
+      if (version !== selectionVersion.current.source) return;
+      const metadataFindings: any[] = [];
+      const metadataDetector = provider === 'databricks' ? 'databricks_metadata' : ['mss', 'mcscop'].includes(provider) ? 'foundry_metadata' : '';
+      if (metadataDetector) {
+        const markersByColumn = new Map<string, string[]>();
+        for (const column of schema.columns || []) if (column.sensitivity_markers?.length) markersByColumn.set(column.name, column.sensitivity_markers);
+        for (const item of schema.column_sensitivity_markers || []) if (item.markers?.length) markersByColumn.set(item.column, item.markers);
+        for (const [column, markers] of markersByColumn) metadataFindings.push({ detector: metadataDetector, source: 'Provider metadata', column, count: null, markers });
+      }
+      const tableMarkers = schema.sensitivity_markers || [];
+      const tableFinding = tableMarkers.length ? [{ detector: metadataDetector || 'provider_metadata', source: 'Provider metadata', column: 'Table-level sensitivity', count: null, markers: tableMarkers, table_level: true }] : [];
+      const blockers: string[] = [];
+      if (tableMarkers.length) blockers.push('A table-level sensitivity marking blocks this source. Resolve it in the provider first.');
+      if (provider === 'databricks' && schema.metadata_coverage !== 'verified') blockers.push('Databricks sensitivity metadata coverage is incomplete. Verify access and review the source again.');
+      const scanFindings = blockers.length ? [] : (await post<{ items: any[] }>(
+        `/catalog/${encodeURIComponent(provider)}/scan`, { locator, source_upload_id: uploaded?.id || '' },
+      )).items;
+      if (version !== selectionVersion.current.source) return;
+
+      const unique = new Map<string, any>();
+      for (const finding of [...tableFinding, ...metadataFindings, ...scanFindings]) {
+        const key = finding.table_level ? `table:${finding.detector}` : findingKey(finding);
+        const previous = unique.get(key);
+        unique.set(key, previous ? { ...previous, count: previous.count == null ? finding.count : finding.count == null ? previous.count : (BigInt(previous.count) + BigInt(finding.count)).toString(), markers: [...(previous.markers || []), ...(finding.markers || [])] } : finding);
+      }
+      if (uploaded && !upload) setUpload(uploaded);
+      if (draft.guardrail_source_key && draft.guardrail_source_key !== sourceKey) setDecisions({});
+      setDraft((prev: any) => ({ ...prev, source_locator: locator, guardrail_source_key: sourceKey }));
+      setReview({ schema, findings: [...unique.values()], complete: blockers.length === 0, blocked: blockers.length > 0, blockers, sourceKey });
+    } catch (e) { if (version === selectionVersion.current.source) setError(e); }
+    finally { if (version === selectionVersion.current.source) setSourceTask(null); }
+  }
+  async function createFoundryDataset() {
+    const version = invalidateSelection('destination');
+    setBusy(true); setError(null); setDatasetNotice('');
+    try {
+      const created = await post<any>('/foundry/datasets', { provider: draft.destination_provider, parent_folder_rid: datasetParentRid, name: datasetName });
+      if (version !== selectionVersion.current.destination) return;
+      const namespace = { name: created.dataset_rid, display_name: created.name };
+      setDestinationNamespaces(current => [namespace, ...current.filter(item => item.name !== created.dataset_rid)]);
+      setDestinationObjects([]);
+      setDraft((current: any) => ({ ...current, destination_namespace: created.dataset_rid, destination_object: '__new__', destination_table_new: '', destination_locator: null, destination_branch: created.branch || 'master', write_mode: 'replace' }));
+      setDatasetNotice(`Created dataset ${created.name}. Choose a new output file name below.`);
+      setShowDatasetCreate(false); setDatasetParentRid(''); setDatasetName('');
+    } catch (e) { setError(e); }
+    finally { setBusy(false); }
+  }
+  async function inspectDestination() {
+    if (draft.destination_provider !== 'postgres' || !draft.destination_locator) return;
+    const version = selectionVersion.current.destination;
+    setBusy(true); setError(null); setDestinationReview(null);
+    try {
+      const schema = await post<any>('/catalog/postgres/inspect', { locator: draft.destination_locator });
+      if (version !== selectionVersion.current.destination) return;
+      const keys = [schema.primary_key || [], ...(schema.unique_constraints || [])].filter((key: string[]) => key.length);
+      setDestinationReview({ keys, schema });
+      if (keys.length && !keys.some((key: string[]) => key.join(',') === draft.conflict_columns)) setDraft((prev: any) => ({ ...prev, conflict_columns: keys[0].join(',') }));
+    } catch (e) { if (version === selectionVersion.current.destination) setError(e); }
+    finally { setBusy(false); }
+  }
+  async function save(event: React.FormEvent) {
+    event.preventDefault(); setBusy(true); setError(null);
+    try {
+      const actions = actionableFindings.filter((finding: any) => decisions[findingKey(finding)]).map((finding: any) => ({ detector: finding.detector, column: finding.column, action: decisions[findingKey(finding)] }));
+      const body = {
+        ...draft, source_upload_id: upload?.id || draft.source_upload_id || '',
+        guardrail_source_key: review?.sourceKey || draft.guardrail_source_key || '',
+        guardrail_actions: actions,
+        id: draft.id || '',
+      };
+      const result = await post<{ pipeline: any }>('/pipelines', body);
+      selectPipeline(result.pipeline.id, true); setFormOpen(false); await load();
+    } catch (e) { setError(e); } finally { setBusy(false); }
+  }
+  async function start(pipeline: any) {
+    setBusy(true); setError(null);
+    try {
+      const idempotency_key = runSubmissionKeys.current[pipeline.id] || crypto.randomUUID().replaceAll('-', '');
+      runSubmissionKeys.current[pipeline.id] = idempotency_key;
+      const result = await post<{ run: any }>(`/pipelines/${encodeURIComponent(pipeline.id)}/runs`, { idempotency_key });
+      delete runSubmissionKeys.current[pipeline.id];
+      selectPipeline(pipeline.id, true); showRun(result.run);
+    } catch (e) { setError(e); } finally { setBusy(false); }
+  }
+  async function cancel() {
+    if (!run) return;
+    try { const result = await post<{ run: any }>(`/runs/${encodeURIComponent(run.id)}/cancel`, {}); showRun({ ...result.run, events: mergeRunEvents(run.events || [], result.run.events || []) }); }
+    catch (e) { setError(e); }
+  }
+  async function reconcile() {
+    if (!run) return;
+    try { const result = await post<{ run: any }>(`/runs/${encodeURIComponent(run.id)}/reconcile`, {}); showRun({ ...result.run, events: mergeRunEvents(run.events || [], result.run.events || []) }); }
+    catch (e) { setError(e); }
+  }
+  async function retry() {
+    if (!run) return;
+    try {
+      const idempotency_key = retrySubmissionKeys.current[run.id] || crypto.randomUUID().replaceAll('-', '');
+      retrySubmissionKeys.current[run.id] = idempotency_key;
+      const result = await post<{ run: any }>(`/runs/${encodeURIComponent(run.id)}/retry`, { idempotency_key });
+      delete retrySubmissionKeys.current[run.id]; showRun(result.run);
+    }
+    catch (e) { setError(e); }
+  }
+  async function remove(item: any) {
+    if (!window.confirm(`Delete “${item.name}”? This will not delete prior run history.`)) return;
+    try { await del(`/pipelines/${encodeURIComponent(item.id)}`); if (historySelection.pipelineId === item.id) selectPipeline(null); await load(); }
+    catch (e) { setError(e); }
+  }
+  async function edit(item: any) {
+    const sourceVersion = invalidateSelection('source');
+    const destinationVersion = invalidateSelection('destination');
+    setBusy(true); setError(null); setUpload(null);
+    setSourceNamespaces([]); setSourceObjects([]); setDestinationNamespaces([]); setDestinationObjects([]);
+    setShowDatasetCreate(false); setDatasetNotice('');
+    const policy = item.write_policy || {};
+    const newTarget = Boolean(item.destination_create);
+    const locator = item.source_locator || {};
+    const destinationLocator = item.destination_locator || {};
+    const nextDraft = {
+      id: item.id, name: item.name, source_provider: item.source_provider, source_namespace: item.source_namespace,
+      source_object: item.source_object, source_locator: locator, source_upload_id: item.source_upload_id || '',
+      source_branch: locator.branch || '', destination_provider: item.destination_provider,
+      destination_namespace: item.destination_namespace, destination_object: newTarget ? '__new__' : item.destination_object,
+      destination_table_new: newTarget ? item.destination_object : '', destination_locator: destinationLocator,
+      destination_branch: destinationLocator.branch || '', write_mode: item.write_mode,
+      conflict_columns: (policy.conflict_columns || []).join(','), primary_key_columns: (policy.primary_key_columns || []).join(','),
+      auto_increment_primary_key: policy.auto_increment_primary_key || '', upsert_action: policy.action || 'ignore',
+      column_type_overrides: policy.column_type_overrides || {}, guardrail_source_key: (item.guardrail_actions || []).find((action: any) => action.source_key)?.source_key || '',
+    };
+    setDraft(nextDraft); setDecisions(Object.fromEntries((item.guardrail_actions || []).map((action: any) => [findingKey(action), action.action]))); selectPipeline(item.id); setFormOpen(true); setDestinationReview(null);
+    try {
+      if (item.source_provider === 'csv' && item.source_upload_id) {
+        const uploaded = await api<any>(`/uploads/csv/${encodeURIComponent(item.source_upload_id)}`);
+        if (sourceVersion === selectionVersion.current.source) setUpload(uploaded);
+      } else if (item.source_provider) {
+        const [namespaces, objects] = await Promise.all([
+          api<{ items: any[] }>(`/catalog/${encodeURIComponent(item.source_provider)}/namespaces`),
+          api<{ items: any[] }>(`/catalog/${encodeURIComponent(item.source_provider)}/objects?namespace=${encodeURIComponent(item.source_namespace)}`),
+        ]);
+        if (sourceVersion === selectionVersion.current.source) {
+          setSourceNamespaces(namespaces.items); setSourceObjects(objects.items);
+        }
+      }
+      if (item.destination_provider && destinationVersion === selectionVersion.current.destination) {
+        const [namespaces, objects] = await Promise.all([
+          api<{ items: any[] }>(`/catalog/${encodeURIComponent(item.destination_provider)}/namespaces`),
+          api<{ items: any[] }>(`/catalog/${encodeURIComponent(item.destination_provider)}/objects?namespace=${encodeURIComponent(item.destination_namespace)}`),
+        ]);
+        if (destinationVersion === selectionVersion.current.destination) {
+          setDestinationNamespaces(namespaces.items); setDestinationObjects(objects.items);
+        }
+      }
+    } catch (e) {
+      if (sourceVersion === selectionVersion.current.source && destinationVersion === selectionVersion.current.destination) setError(e);
+    } finally { setBusy(false); }
+  }
+  function closeDesigner() {
+    invalidateSelection('source');
+    invalidateSelection('destination');
+    setFormOpen(false);
+  }
+  function newPipeline() {
+    invalidateSelection('source');
+    invalidateSelection('destination');
+    setShowDatasetCreate(false); setDatasetNotice(''); setError(null);
+    setDraft({ name: '', source_provider: '', destination_provider: '', write_mode: 'append', source_namespace: '', source_object: '', destination_namespace: '', destination_object: '', source_branch: '', destination_branch: '', destination_table_new: '', conflict_columns: '', primary_key_columns: '', auto_increment_primary_key: '', upsert_action: 'ignore', column_type_overrides: {} });
+    setUpload(null); selectPipeline(null); setFormOpen(true);
+    setSourceNamespaces([]); setSourceObjects([]); setDestinationNamespaces([]); setDestinationObjects([]);
+  }
+  function swapRoute() {
+    if (draft.source_provider === 'csv' || draft.destination_object === '__new__') return;
+    invalidateSelection('source');
+    invalidateSelection('destination');
+    setDraft((prev: any) => ({ ...prev, ...emptySourceSelection, source_provider: prev.destination_provider, destination_provider: prev.source_provider, source_namespace: prev.destination_namespace, destination_namespace: prev.source_namespace, source_object: prev.destination_object, destination_object: prev.source_object, source_locator: prev.destination_locator, destination_locator: prev.source_locator, source_branch: prev.destination_branch, destination_branch: prev.source_branch, destination_table_new: '', conflict_columns: '' }));
+    setSourceNamespaces(destinationNamespaces); setSourceObjects(destinationObjects); setDestinationNamespaces(sourceNamespaces); setDestinationObjects(sourceObjects);
+  }
+
+  const selectedModes = modes.length ? modes : selectedDestination?.write_modes || [];
+  const canCreate = draft.destination_provider === 'postgres' || Boolean(selectedDestination?.dataset_creation) || (draft.destination_provider === 'databricks' && Boolean(draft.destination_namespace));
+  const destinationObjectOptions = destinationObjects.filter(item => !(['mss', 'mcscop'].includes(draft.destination_provider) && !String(item.name).toLowerCase().endsWith('.parquet')));
+  const destinationKeys = destinationReview?.keys || [];
+  return <>
+    <PageTitle eyebrow="DATA OPERATIONS" title="Pipelines" description="Configure routes, review their data policies, and monitor durable transfers." actions={<div className="page-actions"><Link className="button button-secondary" to="/security">Manage connections</Link><Button disabled={busy} onClick={newPipeline}>＋ New pipeline</Button></div>} />
+    <ErrorText error={error} />
+    {run && <section className="panel run-panel">
+      <div className="panel-heading"><div><div className="eyebrow">LIVE TRANSFER · {run.id.slice(0, 8)}</div><h2>{run.status.replaceAll('_', ' ')}</h2></div><StatusPill status={run.status} /><Button kind="ghost" onClick={() => { setRun(null); runSequence.current = 0; setRunInUrl(null); }}>Close</Button></div>
+      {(!terminalRun || run.status === 'succeeded') && <TransferStages status={run.status} />}
+      <div className="run-metrics">
+        <Metric label="Stage" value={run.stage?.replaceAll('_', ' ') || '—'} />
+        <Metric label="Source rows" value={run.source_rows_measured ? run.source_rows : terminalRun ? 'Not measured' : 'Awaiting measurement'} />
+        <Metric label="Loaded rows" value={run.loaded_rows_measured ? run.loaded_rows : terminalRun ? 'Not measured' : 'Awaiting measurement'} />
+        <Metric label="Impact" value={run.data_impact?.replaceAll('_', ' ') || 'No destination effect recorded'} />
+      </div>
+      <div className="run-metrics run-secondary-metrics">
+        <Metric label="Queued" value={run.queued_at ? new Date(run.queued_at).toLocaleString() : '—'} />
+        <Metric label="Started" value={run.started_at ? new Date(run.started_at).toLocaleString() : '—'} />
+        <Metric label="Attempt" value={String(run.attempt || 1)} />
+        <Metric label="Verification" value={verificationLabel(run.status, run.verification?.verification_level, terminalRun)} />
+      </div>
+      {run.error_summary && <Notice tone={run.status === 'failed' || run.status === 'failed_needs_reconciliation' ? 'danger' : 'info'}>{run.error_summary}</Notice>}
+      {run.reconciliation_required && <Notice tone="danger">Destination state needs review. Inspect the target before recording reconciliation.</Notice>}
+      <div className="run-actions">{!terminalRun && <Button kind="secondary" onClick={() => void cancel()}>Request cancellation</Button>}{run.reconciliation_required && !run.reconciliation_reviewed_at && <Button kind="secondary" onClick={() => void reconcile()}>I reviewed destination state</Button>}{run.retryable && <Button disabled={run.publication?.target_protected} onClick={() => void retry()}>Retry with new run</Button>}</div>
+      {run.publication && <RunPublicationDetails publication={run.publication} />}
+      {(terminalRun || run.schema_evidence) && <RunSchemaDetails evidence={run.schema_evidence ?? null} />}
+      {run.guardrail?.findings?.length > 0 && <section className="run-evidence"><h3>Sensitive-data decisions</h3>{run.guardrail.findings.map((finding: any, index: number) => <div className="finding-row" key={`${finding.detector}-${finding.column}-${index}`}><b>{finding.column}</b><span>{finding.source || finding.detector}</span><span>{finding.action ? `${finding.action} · ${finding.outcome || 'selected'}` : finding.outcome || 'review required'}</span></div>)}</section>}
+      <div className="event-list">{(run.events || []).slice(-8).map((event: any) => <div className="event-row" key={event.sequence}><span className="event-dot" /><span>{event.message}</span><time>{new Date(event.occurred_at).toLocaleTimeString()}</time></div>)}</div>
+    </section>}
+
+    {formOpen && <section className="panel">
+      <div className="panel-heading"><div><div className="eyebrow">ROUTE DESIGNER</div><h2>{draft.id ? 'Edit pipeline' : 'New pipeline'}</h2></div><Button kind="ghost" onClick={closeDesigner}>Close</Button></div>
+      <form onSubmit={save} className="form-stack">
+        <Field label="Pipeline name"><TextInput required maxLength={120} value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} placeholder="Daily customer export" /></Field>
+        <div className="two-col">
+          <div className="route-card"><div className="route-header"><span className="step-number">01</span><div><b>Source</b><small>Where data starts</small></div></div>
+            <Field label="Provider"><SelectInput required value={draft.source_provider} onChange={event => choose('source', event.target.value)}><option value="">Choose source</option>{sourceProviders.map(provider => <option key={provider.provider} value={provider.provider}>{provider.label}</option>)}</SelectInput></Field>
+            {draft.source_provider === 'csv' ? <Field label="CSV file" hint={upload ? `${upload.row_count} rows · ${upload.column_count || upload.columns?.length || 0} columns` : 'UTF-8 CSV, up to 5 MiB'}><TextInput type="file" accept=".csv,text/csv" onChange={event => void onCsv(event.target.files?.[0])} /></Field> : draft.source_provider && <>
+              <div className="catalog-controls"><Button type="button" kind="secondary" onClick={() => void loadNamespaces('source')}>Load {sourceProviders.find(provider => provider.provider === draft.source_provider)?.namespaces_label || 'namespaces'}</Button></div>
+              {sourceNamespaces.length > 0 && <Field label={sourceProviders.find(provider => provider.provider === draft.source_provider)?.namespaces_label || 'Namespace'}><SelectInput value={draft.source_namespace} onChange={event => void loadObjects('source', event.target.value)}><option value="">Choose namespace</option>{sourceNamespaces.map(namespace => <option key={namespace.name} value={namespace.name}>{namespace.display_name || namespace.name}</option>)}</SelectInput></Field>}
+              {draft.source_namespace && <Field label={sourceProviders.find(provider => provider.provider === draft.source_provider)?.objects_label || 'Object'}><SelectInput value={draft.source_object} onChange={event => setObject('source', sourceObjects.find(item => item.name === event.target.value))}><option value="">Choose object</option>{sourceObjects.map(object => <option key={object.name} value={object.name}>{object.display_name || object.name}</option>)}</SelectInput></Field>}
+              {sourceObjects.length === 0 && draft.source_namespace && <Button type="button" kind="secondary" onClick={() => void loadObjects('source', draft.source_namespace)}>Load objects</Button>}
+            </>}
+            {['mss', 'mcscop'].includes(draft.source_provider) && <Field label="Source branch"><TextInput value={draft.source_branch || ''} onChange={event => changeSourceBranch(event.target.value)} /></Field>}
+            <Button type="button" kind="secondary" disabled={busy || !!sourceTask || (draft.source_provider === 'csv' ? !draft.source_upload_id : !draft.source_object || !draft.source_locator)} onClick={() => void reviewSource()}>{sourceTask === 'uploading' ? 'Uploading…' : sourceTask === 'reviewing' ? 'Reviewing…' : review?.complete ? 'Review source again' : 'Review source schema'}</Button>
+          </div>
+          <div className="route-connector"><span>→</span></div>
+          <div className="route-card"><div className="route-header"><span className="step-number step-destination">02</span><div><b>Destination</b><small>Where data lands</small></div></div>
+            <Field label="Provider"><SelectInput required value={draft.destination_provider} onChange={event => choose('destination', event.target.value)}><option value="">Choose destination</option>{destinationProviders.map(provider => <option key={provider.provider} value={provider.provider}>{provider.label}</option>)}</SelectInput></Field>
+            {draft.destination_provider && <><Button type="button" kind="secondary" onClick={() => void loadNamespaces('destination')}>Load {selectedDestination?.namespaces_label || 'namespaces'}</Button>
+              {destinationNamespaces.length > 0 && <Field label={selectedDestination?.namespaces_label || 'Namespace'}><SelectInput value={draft.destination_namespace} onChange={event => void loadObjects('destination', event.target.value)}><option value="">Choose namespace</option>{destinationNamespaces.map(namespace => <option key={namespace.name} value={namespace.name}>{namespace.display_name || namespace.name}</option>)}</SelectInput></Field>}
+              {draft.destination_namespace && <Field label={selectedDestination?.objects_label || 'Object'}><SelectInput value={draft.destination_object} onChange={event => { const object = event.target.value === '__new__' ? { name: '__new__' } : destinationObjects.find(item => item.name === event.target.value); setObject('destination', object); }}><option value="">Choose destination object</option>{destinationObjectOptions.map(object => <option key={object.name} value={object.name}>{object.display_name || object.name}</option>)}{canCreate && <option value="__new__">＋ Create a new destination…</option>}</SelectInput></Field>}
+              {destinationObjects.length === 0 && draft.destination_namespace && <Button type="button" kind="secondary" onClick={() => void loadObjects('destination', draft.destination_namespace)}>Load objects</Button>}
+              {selectedDestination?.dataset_creation && <div className="dataset-create-box"><Button type="button" kind="secondary" onClick={() => setShowDatasetCreate(value => !value)}>{showDatasetCreate ? 'Close dataset setup' : 'Create a Foundry dataset'}</Button>{showDatasetCreate && <><Field label="Parent folder RID"><TextInput value={datasetParentRid} onChange={event => setDatasetParentRid(event.target.value)} placeholder="ri.foundry.main.folder.…" /></Field><Field label="Dataset name"><TextInput maxLength={160} value={datasetName} onChange={event => setDatasetName(event.target.value)} placeholder="Operational exports" /></Field><Button type="button" disabled={busy || !datasetParentRid.trim() || !datasetName.trim()} onClick={() => void createFoundryDataset()}>{busy ? 'Creating…' : 'Create dataset'}</Button></>}{datasetNotice && <Notice tone="success">{datasetNotice}</Notice>}</div>}
+              {draft.destination_object === '__new__' && <Field label={['mss', 'mcscop'].includes(draft.destination_provider) ? 'New Parquet file name' : 'New table name'} hint={draft.destination_provider === 'mcscop' ? 'The published output uses Snappy Parquet.' : 'Use letters, numbers, or underscores.'}><TextInput required maxLength={draft.destination_provider === 'databricks' ? 256 : draft.destination_provider === 'mcscop' ? 240 : 63} value={draft.destination_table_new || ''} onChange={event => setDraft((prev: any) => ({ ...prev, destination_table_new: event.target.value }))} /></Field>}
+              {['mss', 'mcscop'].includes(draft.destination_provider) && <Field label="Destination branch"><TextInput value={draft.destination_branch || ''} onChange={event => { const branch = event.target.value; invalidateSelection('destination'); setDraft((prev: any) => ({ ...prev, destination_branch: branch, destination_locator: prev.destination_locator ? { ...prev.destination_locator, branch } : null })); }} /></Field>}
+            </>}
+          </div>
+        </div>
+        {draft.source_provider && draft.destination_provider && <div className="route-swap"><Button type="button" kind="ghost" disabled={draft.source_provider === 'csv' || draft.destination_object === '__new__'} onClick={swapRoute}>↔ Swap source and destination</Button></div>}
+        {draft.destination_provider && <Field label="Write mode"><SelectInput value={draft.write_mode} onChange={event => { const mode = event.target.value; invalidateSelection('destination'); setDraft((prev: any) => ({ ...prev, write_mode: mode, conflict_columns: '' })); }}>{selectedModes.map((mode: string) => <option value={mode} key={mode}>{mode.replaceAll('_', ' ')}</option>)}</SelectInput></Field>}
+        {draft.destination_provider === 'postgres' && draft.write_mode === 'upsert' && draft.destination_object !== '__new__' && <section className="policy-editor"><h3>Upsert key</h3><p className="muted">Select a primary or unique key already present on the PostgreSQL destination.</p><Button type="button" kind="secondary" disabled={!draft.destination_locator || busy} onClick={() => void inspectDestination()}>Review destination keys</Button>{destinationReview && (destinationKeys.length ? <><Field label="Conflict columns"><SelectInput required value={draft.conflict_columns} onChange={event => setDraft({ ...draft, conflict_columns: event.target.value })}><option value="">Choose a unique key</option>{destinationKeys.map((key: string[]) => <option value={key.join(',')} key={key.join(',')}>{key.join(', ')}</option>)}</SelectInput></Field><Field label="When a conflict occurs"><SelectInput value={draft.upsert_action || 'ignore'} onChange={event => setDraft({ ...draft, upsert_action: event.target.value })}><option value="ignore">Keep existing row</option><option value="update">Update existing row</option></SelectInput></Field></> : <Notice tone="danger">The selected table has no primary or unique key for upsert.</Notice>)}</section>}
+        {draft.destination_provider === 'postgres' && draft.destination_object === '__new__' && ['append', 'replace'].includes(draft.write_mode) && <section className="policy-editor"><h3>New table key</h3><Field label="Primary key source columns" hint="Comma-separated source columns; leave blank to keep the source key when available."><TextInput value={draft.primary_key_columns || ''} onChange={event => setDraft({ ...draft, primary_key_columns: event.target.value })} /></Field><Field label="Auto-increment key name" hint="Choose this instead of source primary-key columns."><TextInput value={draft.auto_increment_primary_key || ''} onChange={event => setDraft({ ...draft, auto_increment_primary_key: event.target.value })} /></Field></section>}
+        {review && <section className="source-review"><div className="panel-heading"><div><div className="eyebrow">SOURCE REVIEW</div><h3>Schema and sensitive-data findings</h3></div><span className="count-badge">{review.schema.columns?.length || 0} columns</span></div>
+          {review.blockers?.map((message: string) => <Notice key={message} tone="danger">{message}</Notice>)}
+          <p className="muted">The scan reports counts and column names only. Choose an action for every finding before saving.</p>
+          {reviewFindings.length > 0 ? <div className="finding-list">{reviewFindings.map((finding: any, index: number) => <div className="finding-row" key={`${findingKey(finding)}-${index}`}><div><b>{finding.column}</b><small>{finding.source || finding.detector}{finding.markers?.length ? ` · ${finding.markers.join(', ')}` : ''}</small></div><span>{finding.count == null ? 'Marked' : `${finding.count} matches`}</span>{finding.table_level ? <StatusPill status="blocked" /> : <Field label="Action"><SelectInput value={decisions[findingKey(finding)] || ''} onChange={event => setDecisions({ ...decisions, [findingKey(finding)]: event.target.value })}><option value="">Choose action</option><option value="hash">Hash values</option><option value="remove">Remove column</option></SelectInput></Field>}</div>)}</div> : <Notice tone="success">Review complete. No sensitive-data findings were detected.</Notice>}
+          {review.schema.columns?.length > 0 && <div className="table-wrap schema-preview"><table><thead><tr><th>Source column</th><th>Detected type</th><th>Destination type</th><th>Nullable</th></tr></thead><tbody>{review.schema.columns.map((column: any) => <tr key={column.name}><td>{column.name}</td><td>{column.data_type || 'Unknown'}</td><td><SelectInput aria-label={`Destination type for ${column.name}`} value={draft.column_type_overrides?.[column.name] || 'auto'} onChange={event => { const overrides = { ...(draft.column_type_overrides || {}) }; if (event.target.value === 'auto') delete overrides[column.name]; else overrides[column.name] = event.target.value; setDraft({ ...draft, column_type_overrides: overrides }); }}><option value="auto">Use detected type</option><option value="text">Text</option><option value="boolean">Boolean</option><option value="smallint">Small integer</option><option value="integer">Integer</option><option value="bigint">Big integer</option><option value="real">Float (32-bit)</option><option value="double">Float (64-bit)</option><option value="decimal">Decimal</option><option value="date">Date</option><option value="timestamp">Timestamp</option><option value="time">Time</option><option value="interval">Interval / duration</option><option value="binary">Binary</option></SelectInput></td><td>{column.nullable ? 'Yes' : 'No'}</td></tr>)}</tbody></table></div>}
+        </section>}
+        <div className="form-actions"><Button type="button" kind="ghost" onClick={closeDesigner}>Cancel</Button><Button disabled={busy || !!sourceTask || !reviewComplete || !draft.source_object || !draft.destination_provider || !draft.destination_namespace || !draft.destination_object || (draft.destination_object === '__new__' && !draft.destination_table_new) || (draft.destination_provider === 'postgres' && draft.write_mode === 'upsert' && (!destinationReview || !draft.conflict_columns))}>{busy ? 'Saving…' : 'Save pipeline'}</Button></div>
+      </form>
+    </section>}
+
+    {loading ? <LoadingState /> : items.length === 0 ? <Empty title="No pipelines yet" detail="Create a route between a configured source and destination to begin." /> : <section className="panel"><div className="panel-heading"><div><div className="eyebrow">SAVED ROUTES</div><h2>Your pipelines <span className="count-badge">{items.length}</span></h2></div><Button kind="secondary" onClick={() => void load()}>Refresh</Button></div><div className="table-wrap"><table><thead><tr><th>Pipeline</th><th>Source</th><th>Destination</th><th>Write mode</th><th>Updated</th><th /></tr></thead><tbody>{items.map(item => <tr key={item.id} className={selected?.id === item.id ? 'row-selected' : ''}><td><button className="table-primary" onClick={() => selectPipeline(item.id, true)}>{item.name}</button><small className="subcell">{item.id.slice(0, 8)}</small></td><td><ProviderBadge provider={item.source_provider} /></td><td><ProviderBadge provider={item.destination_provider} /></td><td><span className="mode-tag">{item.write_mode}</span></td><td>{new Date(item.updated_at).toLocaleDateString()}</td><td className="row-actions"><Button kind="secondary" disabled={busy} onClick={() => void start(item)}>Run</Button><Button kind="ghost" disabled={busy} onClick={() => void edit(item)}>Edit</Button><button className="icon-button danger-icon" onClick={() => void remove(item)} aria-label={`Delete ${item.name}`}>×</button></td></tr>)}</tbody></table></div></section>}
+    {selected && <section className="panel history-panel"><div className="panel-heading"><div><div className="eyebrow">RUN HISTORY · {selected.name}</div><h2>Recent transfers</h2></div><Button kind="secondary" onClick={() => setHistoryRefresh(current => current + 1)}>Refresh history</Button></div>{currentHistory?.error ? <ErrorText error={currentHistory.error} /> : !history ? <LoadingState /> : history.items.length === 0 ? <Empty title="No transfers yet" detail="Runs started from this pipeline will appear here." /> : <><div className="table-wrap"><table><thead><tr><th>Status</th><th>Stage</th><th>Attempt</th><th>Started</th><th>Rows loaded</th><th>Impact</th><th /></tr></thead><tbody>{history.items.map((entry: any) => <tr key={entry.id}><td><StatusPill status={entry.status} /></td><td>{entry.stage || '—'}</td><td>{entry.attempt}</td><td>{entry.started_at ? new Date(entry.started_at).toLocaleString() : new Date(entry.queued_at).toLocaleString()}</td><td>{entry.loaded_rows_measured ? entry.loaded_rows : '—'}</td><td>{entry.data_impact || '—'}</td><td><Button kind="secondary" onClick={() => showRun(entry)}>Open</Button></td></tr>)}</tbody></table></div><div className="pagination-row"><Button kind="ghost" disabled={history.page <= 1} onClick={() => setHistoryPage(history.page - 1)}>Previous</Button><span>Page {history.page} of {history.pages} · {history.total} runs</span><Button kind="ghost" disabled={history.page >= history.pages} onClick={() => setHistoryPage(history.page + 1)}>Next</Button></div></>}</section>}
+  </>;
+}
+function findingKey(finding: any) { return `${finding.detector || ''}::${finding.column || ''}`; }
+function maxSequence(events: any[]) { return events.reduce((sequence, event) => Math.max(sequence, Number(event.sequence) || 0), 0); }
+function mergeRunEvents(existing: any[], incoming: any[]) { return [...new Map([...existing, ...incoming].map(event => [event.sequence, event])).values()].sort((left: any, right: any) => left.sequence - right.sequence); }
+
+const transferStages = [
+  { status: 'queued', label: 'Queue' },
+  { status: 'validating', label: 'Validate' },
+  { status: 'extracting', label: 'Extract' },
+  { status: 'loading', label: 'Load' },
+  { status: 'verifying', label: 'Verify' },
+];
+
+function TransferStages({ status }: { status: string }) {
+  const current = status === 'succeeded' ? transferStages.length : transferStages.findIndex(stage => stage.status === status);
+  if (current < 0) return null;
+  return <ol className="transfer-stages" aria-label="Transfer stages">
+    {transferStages.map((stage, index) => <li key={stage.status}
+      data-state={index < current ? 'complete' : index === current ? 'current' : 'waiting'}
+      aria-current={index === current ? 'step' : undefined}>
+      <span className="transfer-stage-marker" aria-hidden="true">{index < current ? '✓' : ''}</span>
+      <span>{stage.label}</span>
+      <small>{index < current ? 'Complete' : index === current ? 'Current' : 'Waiting'}</small>
+    </li>)}
+  </ol>;
+}
+
+function verificationLabel(status: string, level: string | undefined, terminal: boolean) {
+  if (status === 'failed_needs_reconciliation') return 'Needs review';
+  if (status === 'succeeded') {
+    if (level === 'exact') return 'Exact';
+    if (level === 'provider_write_count') return 'Provider-reported count';
+    return 'Details unavailable';
+  }
+  if (terminal) return 'Not completed';
+  return status === 'verifying' ? 'In progress' : 'Awaiting verification';
+}
+
+function Metric({label,value}:{label:string;value:string}) { return <div className="metric"><small>{label}</small><b>{value}</b></div>; }
+function StatusPill({status}:{status:string}) { const tone = status==='succeeded'?'success':['failed','failed_needs_reconciliation','blocked'].includes(status)?'danger':['queued','running','cancelling','validating','extracting','loading','verifying'].includes(status)?'active':'muted'; return <span className={`status-pill status-${tone}`}><i />{status.replaceAll('_',' ')}</span>; }
+function ProviderBadge({provider}:{provider:string}) { return <span className={`provider-badge provider-${provider}`}><i />{provider.toUpperCase()}</span>; }
+
+function ConnectionsPage() {
+  const [items, setItems] = useState<any[]>([]);
+  const [attempts, setAttempts] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [busy, setBusy] = useState('');
+  const [values, setValues] = useState<Record<string, Record<string, string>>>({});
+  const [clears, setClears] = useState<Record<string, string[]>>({});
+  const [replaceAll, setReplaceAll] = useState<Record<string, boolean>>({});
+  const [notice, setNotice] = useState('');
+  const starting = attempts.some(attempt => attempt.status === 'starting');
+  async function load() {
+    try {
+      const [connections, compute] = await Promise.all([
+        api<{ items: any[] }>('/connections'), api<{ items: any[] }>('/connections/databricks/compute-attempts'),
+      ]);
+      setItems(connections.items); setAttempts(compute.items);
+    } catch (e) { setError(e); }
+    finally { setLoading(false); }
+  }
+  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    if (!starting) return;
+    const timer = window.setTimeout(() => void load(), 4000);
+    return () => window.clearTimeout(timer);
+  }, [attempts, starting]);
+  function setField(provider: string, field: string, value: string) {
+    setValues(current => ({ ...current, [provider]: { ...current[provider], [field]: value } }));
+    setClears(current => ({ ...current, [provider]: (current[provider] || []).filter(name => name !== field) }));
+  }
+  function setFieldCleared(provider: string, field: string, checked: boolean) {
+    setClears(current => ({ ...current, [provider]: checked ? [...new Set([...(current[provider] || []), field])] : (current[provider] || []).filter(name => name !== field) }));
+    if (checked) setValues(current => ({ ...current, [provider]: { ...current[provider], [field]: '' } }));
+  }
+  function requiredFieldsPresent(item: any) {
+    return item.fields.filter((field: any) => field.required).every((field: any) =>
+      item.configured && item.edit_hints?.readable && field.present
+        ? true
+        : Boolean((values[item.provider]?.[field.name] || '').trim()),
+    );
+  }
+  function hasEdits(item: any) {
+    return Object.values(values[item.provider] || {}).some(value => value.trim())
+      || (clears[item.provider] || []).length > 0
+      || Boolean(replaceAll[item.provider]);
+  }
+  async function save(item: any) {
+    setBusy(item.provider); setError(null); setNotice('');
+    try {
+      await put(`/connections/${encodeURIComponent(item.provider)}`, {
+        revision: item.revision,
+        changes: values[item.provider] || {},
+        clear_fields: clears[item.provider] || [],
+        replace_all: Boolean(replaceAll[item.provider]),
+      });
+      setNotice(`${item.label} connection settings saved.`); setValues(current => ({ ...current, [item.provider]: {} })); await load();
+      setClears(current => ({ ...current, [item.provider]: [] }));
+      setReplaceAll(current => ({ ...current, [item.provider]: false }));
+    } catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function test(item: any) {
+    setBusy(item.provider); setError(null);
+    try { const result = await post<any>(`/connections/${encodeURIComponent(item.provider)}/test`, {}); setNotice(result.message || `${item.label} connection checked.`); await load(); }
+    catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function remove(item: any) {
+    if (!window.confirm(`Delete the saved ${item.label} credentials?`)) return;
+    setBusy(item.provider);
+    try { await del(`/connections/${encodeURIComponent(item.provider)}`); setNotice(`${item.label} credentials deleted.`); await load(); }
+    catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function startCompute() {
+    setBusy('databricks-compute'); setError(null); setNotice('');
+    try {
+      const result = await post<any>('/connections/databricks/compute/start', {});
+      setNotice(result.outcome === 'already_running' ? 'Databricks compute is already SQL-ready.' : result.outcome === 'already_starting' ? 'A readiness check for Databricks compute is already in progress.' : result.outcome === 'start_uncertain' ? 'The start response was unclear; Data Mover will continue checking readiness.' : 'Databricks accepted the start request. Readiness checks will continue in the background.');
+      await load();
+    } catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function computeAction(id: string, action: 'cancel' | 'resume') {
+    setBusy(`compute:${id}`); setError(null);
+    try {
+      const result = await post<any>(`/connections/databricks/compute/${encodeURIComponent(id)}/${action}`, {});
+      setNotice(action === 'cancel' ? 'Readiness checks stopped. Databricks compute was not stopped.' : result.outcome === 'timed_out' ? 'The original startup deadline expired; check compute before starting another attempt.' : 'Readiness checks resumed using the original startup deadline.');
+      await load();
+    } catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  const computeAttempts = attempts;
+  return <>
+    <PageTitle eyebrow="WORKSPACE SETTINGS" title="Connections" description="Manage encrypted provider credentials, runtime readiness, and connection health." />
+    <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
+    {loading ? <LoadingState /> : <div className="connection-grid">{items.map(item => <section className="panel connection-card" key={item.provider}>
+      <div className="connection-top"><div className={`provider-logo provider-${item.provider}`}>{item.mark || item.provider.slice(0, 2).toUpperCase()}</div><div><h2>{item.label}</h2><small>{item.configured ? 'Credentials saved securely' : 'Not configured'}</small></div><StatusPill status={item.status} /></div>
+      {item.status_message && <p className="connection-message">{item.status_message}</p>}
+      {item.runtime_status && <p className="connection-message">Runtime: <b>{item.runtime_status.replaceAll('_', ' ')}</b></p>}
+      {item.token_expires_at && <p className="connection-message">Token expires {new Date(item.token_expires_at).toLocaleString()} · {item.token_expiry_source || 'expiry source unknown'}</p>}
+      {item.setup_hint && <details className="connection-help"><summary>Where to find connection details</summary><p>{item.setup_hint}</p></details>}
+      {item.configured && !item.edit_hints?.readable && <Notice tone="danger">The saved values cannot be read. Re-enter the required fields and select “Replace entire connection” to securely replace them.</Notice>}
+      <div className="form-stack connection-fields">{item.fields.map((field: any) => <div className="connection-field" key={field.name}>
+        <Field label={field.label} hint={item.configured && field.present ? (field.input_type === 'password' ? 'Saved securely. Leave blank to keep the saved value.' : 'Saved value is protected. Leave blank to keep it.') : field.placeholder}>
+          {field.options.length ? <SelectInput value={values[item.provider]?.[field.name] ?? ''} required={field.required && (!item.configured || !item.edit_hints?.readable || !field.present)} onChange={event => setField(item.provider, field.name, event.target.value)}><option value="">{item.configured ? (field.name === 'startup_policy' && item.edit_hints?.startup_policy ? `Keep saved: ${item.edit_hints.startup_policy === 'allow_start' ? 'Allow automatic startup' : 'Start manually'}` : field.present ? 'Keep saved value' : 'Leave unchanged') : field.placeholder || 'Select an option'}</option>{field.options.map((option: any) => <option key={option.value} value={option.value}>{option.label}</option>)}</SelectInput> : <TextInput type={field.input_type === 'password' ? 'password' : field.input_type === 'url' ? 'url' : field.input_type === 'date' ? 'date' : 'text'} placeholder={item.configured && field.present ? (field.input_type === 'password' ? 'Saved securely' : 'Saved value · blank keeps it') : field.placeholder} autoComplete={item.configured ? 'off' : field.autocomplete || 'off'} required={field.required && (!item.configured || !item.edit_hints?.readable || !field.present)} value={values[item.provider]?.[field.name] ?? ''} onChange={event => setField(item.provider, field.name, event.target.value)} />}
+        </Field>
+        {item.configured && item.edit_hints?.readable && field.present && !field.required && !field.options.length && <label className="connection-clear"><input type="checkbox" checked={(clears[item.provider] || []).includes(field.name)} onChange={event => setFieldCleared(item.provider, field.name, event.target.checked)} />{field.name === 'token_expires_at' ? 'Clear entered expiry' : field.default ? 'Reset to default' : 'Clear saved value'}</label>}
+      </div>)}</div>
+      {item.configured && !item.edit_hints?.readable && <label className="connection-clear replace-connection"><input type="checkbox" checked={Boolean(replaceAll[item.provider])} onChange={event => setReplaceAll(current => ({ ...current, [item.provider]: event.target.checked }))} />Replace entire connection</label>}
+      <div className="connection-actions"><Button disabled={busy === item.provider || !requiredFieldsPresent(item) || (item.configured && !item.edit_hints?.readable && !replaceAll[item.provider]) || (item.configured && item.edit_hints?.readable && !hasEdits(item))} onClick={() => void save(item)}>{busy === item.provider ? 'Saving…' : item.configured ? 'Save changes' : 'Save connection'}</Button>{item.configured && <><Button kind="secondary" disabled={busy === item.provider} onClick={() => void test(item)}>Test</Button><Button kind="ghost" disabled={busy === item.provider} onClick={() => void remove(item)}>Delete</Button></>}</div>
+      {item.checked_at && <small className="checked-date">Last checked {new Date(item.checked_at).toLocaleString()}</small>}
+      {item.provider === 'databricks' && item.configured && <section className="compute-panel"><div className="eyebrow">COMPUTE READINESS</div><h3>Start and monitor compute</h3><p className="muted">Starting compute is an explicit provider action. Stopping readiness checks never stops the cluster.</p><Button disabled={busy !== '' || starting} onClick={() => void startCompute()}>{busy === 'databricks-compute' ? 'Submitting…' : starting ? 'Readiness check active' : 'Start compute and check readiness'}</Button>{computeAttempts.map(attempt => <div className="compute-attempt" key={attempt.id}><div><StatusPill status={attempt.status} /><b>{attempt.last_state.replaceAll('_', ' ')}</b><small>Requested {new Date(attempt.requested_at).toLocaleString()} · checked {attempt.poll_count} times</small>{attempt.error_summary && <small>{attempt.error_summary}</small>}</div><div>{attempt.status === 'starting' && <Button kind="secondary" disabled={busy !== ''} onClick={() => void computeAction(attempt.id, 'cancel')}>Stop checks</Button>}{attempt.status === 'cancelled' && <Button kind="secondary" disabled={busy !== ''} onClick={() => void computeAction(attempt.id, 'resume')}>Resume checks</Button>}</div></div>)}</section>}
+    </section>)}</div>}
+  </>;
+}
+
+function ProfilePage() {
+  const { refresh } = useSession();
+  const [data, setData] = useState<any>(null);
+  const [sessions, setSessions] = useState<any[]>([]);
+  const [activity, setActivity] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [password, setPassword] = useState({ current_password: '', new_password: '', password_confirm: '' });
+  async function load() {
+    setLoading(true);
+    try {
+      const [account, sessionResult, activityResult] = await Promise.all([api<any>('/account'), api<any>('/account/sessions'), api<any>('/account/activity')]);
+      setData(account); setSessions(sessionResult.items); setActivity(activityResult.items);
+    } catch (e) { setError(e); } finally { setLoading(false); }
+  }
+  useEffect(() => { void load(); }, []);
+  async function save(event: React.FormEvent) {
+    event.preventDefault(); setBusy(true); setError(null);
+    try { const result = await patch<any>('/account', data.user); setData({ ...data, user: result.user }); await refresh(); setNotice('Profile updated.'); }
+    catch (e) { setError(e); } finally { setBusy(false); }
+  }
+  async function revoke(id: string) {
+    try { await del(`/account/sessions/${encodeURIComponent(id)}`); await load(); setNotice('Session revoked.'); }
+    catch (e) { setError(e); }
+  }
+  async function changePassword(event: React.FormEvent) {
+    event.preventDefault(); setBusy(true); setError(null);
+    try { await post('/account/password', password); setPassword({ current_password: '', new_password: '', password_confirm: '' }); await refresh(); setNotice('Password updated. Sign in again with the new password.'); }
+    catch (e) { setError(e); } finally { setBusy(false); }
+  }
+  if (loading) return <LoadingState />;
+  return <>
+    <PageTitle eyebrow="PERSONAL SETTINGS" title="Account" description="Update your profile, review account activity, manage signed-in browsers, and change your password." />
+    <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
+    <div className="account-grid">
+      <section className="panel"><div className="eyebrow">PROFILE</div><h2>Personal details</h2><form className="form-stack" onSubmit={save}><Field label="Email"><TextInput disabled value={data.user.email} /></Field><Field label="Full name"><TextInput value={data.user.full_name || ''} onChange={event => setData({ ...data, user: { ...data.user, full_name: event.target.value } })} /></Field><Field label="Organization"><TextInput value={data.user.organization || ''} onChange={event => setData({ ...data, user: { ...data.user, organization: event.target.value } })} /></Field><Field label="Job title"><TextInput value={data.user.job_title || ''} onChange={event => setData({ ...data, user: { ...data.user, job_title: event.target.value } })} /></Field><Field label="Phone"><TextInput value={data.user.phone || ''} onChange={event => setData({ ...data, user: { ...data.user, phone: event.target.value } })} /></Field><Button disabled={busy}>{busy ? 'Saving…' : 'Save profile'}</Button></form></section>
+      <section className="panel"><div className="eyebrow">SECURITY</div><h2>Active sessions</h2><p className="muted">Revoke a browser you no longer use.</p>{sessions.length === 0 ? <Empty title="No active sessions" detail="Your active browser sessions will appear here." /> : <div className="session-list">{sessions.map((item: any) => <div className="session-item" key={item.id}><span className="session-icon">⌘</span><div><div className="session-name"><b title={item.user_agent || undefined}>{item.user_agent || 'Browser session'}</b>{item.current && <span className="current-tag">This device</span>}</div><small>{item.source_ip || 'Network address unavailable'} · Seen {new Date(item.last_seen_at).toLocaleString()}</small></div>{!item.current && <Button kind="ghost" onClick={() => void revoke(item.id)}>Revoke</Button>}</div>)}</div>}</section>
+      <section className="panel"><div className="eyebrow">SECURITY ACTIVITY</div><h2>Recent account events</h2>{activity.length === 0 ? <p className="muted">No recent account-security events.</p> : <div className="session-list">{activity.map((item: any) => <div className="session-item" key={item.id}><span className="session-icon">≋</span><div><b>{item.event_type.replaceAll('_', ' ')}</b><small>{new Date(item.occurred_at).toLocaleString()} · {item.outcome || 'recorded'}{item.request_id ? ` · ${item.request_id}` : ''}</small></div></div>)}</div>}</section>
+      {data.local_password && <section className="panel"><div className="eyebrow">CREDENTIALS</div><h2>Change password</h2><form className="form-stack" onSubmit={changePassword}><Field label="Current password"><TextInput type="password" autoComplete="current-password" value={password.current_password} onChange={event => setPassword({ ...password, current_password: event.target.value })} /></Field><Field label="New password"><TextInput type="password" autoComplete="new-password" value={password.new_password} onChange={event => setPassword({ ...password, new_password: event.target.value })} /></Field><Field label="Confirm new password"><TextInput type="password" autoComplete="new-password" value={password.password_confirm} onChange={event => setPassword({ ...password, password_confirm: event.target.value })} /></Field><Button disabled={busy}>{busy ? 'Updating…' : 'Update password'}</Button></form></section>}
+    </div>
+  </>;
+}
+
+function AdminUsersPage() {
+  const session = useSession();
+  const [items, setItems] = useState<any[]>([]);
+  const [invitations, setInvitations] = useState<any[]>([]);
+  const [q, setQ] = useState('');
+  const [status, setStatus] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageInfo, setPageInfo] = useState({ page: 1, pages: 1, total: 0 });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [email, setEmail] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState('');
+
+  async function load(selectedPage = page) {
+    setLoading(true); setError(null);
+    try {
+      const [users, invites] = await Promise.all([
+        api<any>(`/admin/users?q=${encodeURIComponent(q)}&status_filter=${encodeURIComponent(status)}&page=${selectedPage}`),
+        api<{ items: any[] }>('/admin/invitations'),
+      ]);
+      setItems(users.items); setInvitations(invites.items); setPageInfo({ page: users.page, pages: users.pages, total: users.total });
+    } catch (e) { setError(e); } finally { setLoading(false); }
+  }
+  useEffect(() => { void load(1); }, []);
+  async function invite(event: React.FormEvent) {
+    event.preventDefault(); setBusy('invite'); setError(null);
+    try { await post('/admin/invitations', { email, role_name: 'user' }); setNotice(`Invitation sent to ${email}.`); setEmail(''); await load(page); }
+    catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function userAction(user: any, action: 'approve' | 'deny' | 'toggle' | 'promote') {
+    if (action === 'deny' && !window.confirm(`Deny access for ${user.email}?`)) return;
+    if (action === 'toggle' && user.status === 'active' && !window.confirm(`Disable ${user.email} and revoke their sessions?`)) return;
+    setBusy(`${action}:${user.id}`); setError(null); setNotice('');
+    try {
+      if (action === 'promote') await post(`/admin/users/${encodeURIComponent(user.id)}/promote`, {});
+      else await post(`/admin/users/${encodeURIComponent(user.id)}/action`, { action });
+      setNotice(action === 'approve' ? `Approved ${user.email}.` : action === 'deny' ? `Denied ${user.email}.` : action === 'promote' ? `Administrator role granted to ${user.email}.` : user.status === 'active' ? `Disabled ${user.email}; active sessions were revoked.` : `Enabled ${user.email}.`);
+      await load(page);
+    } catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function revokeInvitation(invitation: any) {
+    if (!window.confirm(`Revoke the invitation for ${invitation.email}?`)) return;
+    setBusy(`invite:${invitation.id}`); setError(null);
+    try { await del(`/admin/invitations/${encodeURIComponent(invitation.id)}`); setNotice(`Invitation for ${invitation.email} revoked.`); await load(page); }
+    catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  function applyFilter() { setPage(1); void load(1); }
+  const selfId = session.value?.user?.id;
+  return <>
+    <PageTitle eyebrow="ADMINISTRATION" title="Team" description="Review account requests, issue invitations, and manage member access." />
+    <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
+    <section className="panel invite-panel"><div><div className="eyebrow">INVITE A MEMBER</div><h2>Send an invitation</h2><p className="muted">The recipient receives a time-limited account setup link.</p></div><form className="inline-form" onSubmit={invite}><TextInput type="email" required placeholder="colleague@organization.gov" value={email} onChange={event => setEmail(event.target.value)} /><Button disabled={busy === 'invite'}>{busy === 'invite' ? 'Sending…' : 'Send invite'}</Button></form></section>
+    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DIRECTORY</div><h2>Accounts <span className="count-badge">{pageInfo.total}</span></h2></div><div className="filter-row"><TextInput placeholder="Search name or email" value={q} onChange={event => setQ(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={status} onChange={event => setStatus(event.target.value)}><option value="">All statuses</option><option value="active">Active</option><option value="pending">Pending</option><option value="disabled">Disabled</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
+      {loading ? <LoadingState /> : <><div className="table-wrap"><table><thead><tr><th>Member</th><th>Status</th><th>Verification</th><th>Roles</th><th>Joined</th><th>Actions</th></tr></thead><tbody>{items.map(user => <tr key={user.id}><td><b>{user.full_name || user.email}</b><small className="subcell">{user.email}</small></td><td><StatusPill status={user.status} /></td><td>{user.verified ? 'Verified' : 'Pending'}</td><td>{user.roles.join(', ')}</td><td>{new Date(user.created_at).toLocaleDateString()}</td><td className="admin-actions">
+        {user.status === 'pending' && <><Button kind="secondary" disabled={!user.verified || busy !== ''} onClick={() => void userAction(user, 'approve')}>{busy === `approve:${user.id}` ? 'Approving…' : 'Approve'}</Button><Button kind="danger" disabled={busy !== ''} onClick={() => void userAction(user, 'deny')}>Deny</Button></>}
+        {user.status !== 'pending' && user.id !== selfId && <Button kind="secondary" disabled={busy !== ''} onClick={() => void userAction(user, 'toggle')}>{user.status === 'active' ? 'Disable' : 'Enable'}</Button>}
+        {user.status === 'active' && !user.roles.includes('administrator') && <Button kind="ghost" disabled={busy !== ''} onClick={() => void userAction(user, 'promote')}>Promote</Button>}
+      </td></tr>)}</tbody></table></div><div className="pagination-row"><Button kind="ghost" disabled={pageInfo.page <= 1} onClick={() => { const nextPage = pageInfo.page - 1; setPage(nextPage); void load(nextPage); }}>Previous</Button><span>Page {pageInfo.page} of {pageInfo.pages} · {pageInfo.total} accounts</span><Button kind="ghost" disabled={pageInfo.page >= pageInfo.pages} onClick={() => { const nextPage = pageInfo.page + 1; setPage(nextPage); void load(nextPage); }}>Next</Button></div></>}
+    </section>
+    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">INVITATIONS</div><h2>Recent invitations</h2></div><Button kind="secondary" disabled={loading} onClick={() => void load(page)}>Refresh</Button></div>{invitations.length === 0 ? <Empty title="No invitations" detail="New and recent invitation links will appear here." /> : <div className="table-wrap"><table><thead><tr><th>Email</th><th>Role</th><th>Created</th><th>Expires</th><th>Status</th><th /></tr></thead><tbody>{invitations.map(invitation => <tr key={invitation.id}><td>{invitation.email}</td><td>{invitation.role}</td><td>{new Date(invitation.created_at).toLocaleDateString()}</td><td>{new Date(invitation.expires_at).toLocaleDateString()}</td><td>{invitation.accepted ? <StatusPill status="accepted" /> : invitation.revoked ? <StatusPill status="revoked" /> : <StatusPill status="pending" />}</td><td>{!invitation.accepted && !invitation.revoked && <Button kind="danger" disabled={busy !== ''} onClick={() => void revokeInvitation(invitation)}>Revoke</Button>}</td></tr>)}</tbody></table></div>}</section>
+  </>;
+}
+
+function AuditPage() {
+  const [items, setItems] = useState<any[]>([]);
+  const [filter, setFilter] = useState('');
+  const [outcome, setOutcome] = useState('');
+  const [pageInfo, setPageInfo] = useState({ page: 1, pages: 1, total: 0 });
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const detailsHeading = useRef<HTMLHeadingElement>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  async function load(page = pageInfo.page) {
+    setLoading(true); setError(null);
+    try {
+      const result = await api<any>(`/admin/audit?event_type=${encodeURIComponent(filter)}&outcome=${encodeURIComponent(outcome)}&page=${page}`);
+      setItems(result.items); setPageInfo({ page: result.page, pages: result.pages, total: result.total });
+      setSelectedId(current => result.items.some((item: any) => item.id === current) ? current : null);
+    } catch (e) { setError(e); } finally { setLoading(false); }
+  }
+  useEffect(() => { void load(1); }, []);
+  useEffect(() => {
+    const heading = detailsHeading.current;
+    if (!heading) return;
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: 'nearest' });
+  }, [selectedId]);
+  function applyFilter() { setSelectedId(null); void load(1); }
+  return <>
+    <PageTitle eyebrow="ADMINISTRATION" title="Audit log" description="Filter, page through, and inspect security and data-operation events." />
+    <ErrorText error={error} />
+    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">EVENT HISTORY</div><h2>Recent activity <span className="count-badge">{pageInfo.total}</span></h2></div><div className="filter-row"><TextInput placeholder="Event type or reference" value={filter} onChange={event => setFilter(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={outcome} onChange={event => setOutcome(event.target.value)}><option value="">All outcomes</option><option value="success">Success</option><option value="failure">Failure</option><option value="denied">Denied</option><option value="blocked">Blocked</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
+      {loading ? <LoadingState /> : items.length === 0 ? <Empty title="No matching events" detail="Try a broader event type or outcome filter." /> : <>
+        <div className="table-wrap"><table>
+          <thead><tr><th>Event</th><th>Outcome</th><th>Actor</th><th>Target</th><th>Time</th><th>Reference</th><th /></tr></thead>
+          <tbody>{items.map(item => {
+            const expanded = selectedId === item.id;
+            const detailsId = `audit-details-${item.id}`;
+            return <React.Fragment key={item.id}>
+              <tr className={expanded ? 'row-selected' : ''}>
+                <td><b>{item.event_type}</b></td><td><StatusPill status={item.outcome || 'recorded'} /></td>
+                <td>{item.actor || 'System'}</td><td>{item.target || '—'}</td>
+                <td>{new Date(item.occurred_at).toLocaleString()}</td>
+                <td className="mono">{item.request_id || '—'}</td>
+                <td><Button kind="ghost" aria-expanded={expanded} aria-controls={expanded ? detailsId : undefined}
+                  onClick={() => setSelectedId(expanded ? null : item.id)}>{expanded ? 'Close details' : 'Details'}</Button></td>
+              </tr>
+              {expanded && <tr className="audit-detail-row"><td colSpan={7}>
+                <section id={detailsId} className="audit-detail">
+                  <h3 tabIndex={-1} ref={detailsHeading}>Event details</h3>
+                  <dl>
+                    <dt>Event ID</dt><dd className="mono">{item.id}</dd>
+                    <dt>Request reference</dt><dd className="mono">{item.request_id || '—'}</dd>
+                    <dt>Recorded details</dt><dd><pre>{JSON.stringify(item.detail || {}, null, 2)}</pre></dd>
+                  </dl>
+                </section>
+              </td></tr>}
+            </React.Fragment>;
+          })}</tbody>
+        </table></div>
+        <div className="pagination-row">
+          <Button kind="ghost" disabled={pageInfo.page <= 1} onClick={() => void load(pageInfo.page - 1)}>Previous</Button>
+          <span>Page {pageInfo.page} of {pageInfo.pages} · {pageInfo.total} events</span>
+          <Button kind="ghost" disabled={pageInfo.page >= pageInfo.pages} onClick={() => void load(pageInfo.page + 1)}>Next</Button>
+        </div>
+      </>}
+    </section>
+  </>;
+}
+
+function DiagnosticsPage() {
+  const [state, setState] = useState<any>(null);
+  const [catalog, setCatalog] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const runSubmissionKey = useRef('');
+  const scratchSubmissionKeys = useRef<Record<string, string>>({});
+  const matrixSubmission = useRef<{ signature: string; key: string } | null>(null);
+  const selectedRun = state?.selected_run || null;
+  const active = Boolean(state?.active_run_id);
+  const approvals = state?.approvals || [];
+  const [approvalId, setApprovalId] = useState('');
+  const [selection, setSelection] = useState('fanout');
+  const [reference, setReference] = useState('postgres');
+  const [caseScope, setCaseScope] = useState('all');
+  const [caseIds, setCaseIds] = useState<string[]>([]);
+  const [startupConsent, setStartupConsent] = useState(false);
+  const [provisions, setProvisions] = useState<string[]>([]);
+  const [supportReport, setSupportReport] = useState('');
+  const query = new URLSearchParams();
+  for (const key of ['run_id', 'preview_id', 'matrix_plan_id']) {
+    const value = searchParams.get(key);
+    if (value) query.set(key, value);
+  }
+  const queryKey = query.toString();
+  const visibleCases = (catalog?.cases || []).filter((item: any) =>
+    selection === 'full' || (selection === 'fanout' && item.fanout) || (selection === 'remote' && item.remote_references.includes(reference)),
+  );
+  const plan = state?.matrix_plan;
+  const scratchPreview = state?.preview;
+  async function load() {
+    try {
+      const result = await api<any>(`/admin/diagnostics${queryKey ? `?${queryKey}` : ''}`);
+      setState(result);
+    }
+    catch (e) { setError(e); }
+    finally { setLoading(false); }
+  }
+  useEffect(() => { void load(); }, [queryKey]);
+  useEffect(() => { void api<any>('/admin/diagnostics/catalog').then(setCatalog).catch(setError); }, []);
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => void load(), 3000);
+    return () => window.clearInterval(timer);
+  }, [state?.active_run_id, queryKey]);
+  useEffect(() => {
+    if (!selectedRun || ['queued', 'running', 'waiting_child', 'cancelling'].includes(selectedRun.status)) {
+      setSupportReport('');
+      return;
+    }
+    let current = true;
+    void fetch(`${apiBasePath()}/admin/diagnostics/runs/${encodeURIComponent(selectedRun.id)}/report`, { credentials: 'same-origin', cache: 'no-store' })
+      .then(async response => {
+        if (!response.ok) throw new Error('Support report is unavailable.');
+        return response.text();
+      })
+      .then(text => { if (current) setSupportReport(text); })
+      .catch(() => { if (current) setSupportReport('The report could not be loaded. Refresh the run details to try again.'); });
+    return () => { current = false; };
+  }, [selectedRun?.id, selectedRun?.status]);
+  function updateLocation(values: Record<string, string>) {
+    const params = new URLSearchParams(searchParams);
+    for (const [key, value] of Object.entries(values)) {
+      if (value) params.set(key, value);
+      else params.delete(key);
+    }
+    setSearchParams(params, { replace: true });
+  }
+  async function start() {
+    setBusy('readiness'); setError(null); setNotice('');
+    try {
+      if (!runSubmissionKey.current) runSubmissionKey.current = crypto.randomUUID().replaceAll('-', '');
+      const result = await post<{ run: any; replayed: boolean }>('/admin/diagnostics', { submission_key: runSubmissionKey.current });
+      runSubmissionKey.current = '';
+      setNotice(result.replayed ? 'Reopened the accepted diagnostic suite.' : 'Diagnostic suite accepted.');
+      updateLocation({ run_id: result.run.id });
+    } catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function cancel(id: string) {
+    setBusy(`cancel:${id}`); setError(null);
+    try { await post(`/admin/diagnostics/${encodeURIComponent(id)}/cancel`, {}); setNotice('Cancellation requested. The worker will persist its final state.'); await load(); }
+    catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function createScratchPreview() {
+    if (!approvalId) return;
+    setBusy('scratch-preview'); setError(null); setNotice('');
+    const key = scratchSubmissionKeys.current[approvalId] || (scratchSubmissionKeys.current[approvalId] = crypto.randomUUID());
+    try {
+      const preview = await post<any>('/admin/diagnostics/scratch/previews', { approval_id: approvalId, submission_key: key });
+      delete scratchSubmissionKeys.current[approvalId];
+      updateLocation({ preview_id: preview.id });
+      setNotice('Read-only scratch target preview created. No data was written and compute was not started.');
+    } catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function acceptScratchPreview() {
+    if (!scratchPreview) return;
+    setBusy('scratch-accept'); setError(null);
+    try { await post(`/admin/diagnostics/scratch/previews/${encodeURIComponent(scratchPreview.id)}/accept`, {}); setNotice('Scratch preview accepted. Acceptance did not write data or start a transfer.'); await load(); }
+    catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function runScratchPreview() {
+    if (!scratchPreview) return;
+    setBusy('scratch-run'); setError(null);
+    try {
+      const result = await post<any>(`/admin/diagnostics/scratch/previews/${encodeURIComponent(scratchPreview.id)}/run`, {});
+      setNotice(result.replayed ? 'Reopened the existing smoke run.' : 'CSV-to-PostgreSQL smoke run accepted.');
+      updateLocation({ run_id: result.run.id });
+    } catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function createMatrixPreview(event: React.FormEvent) {
+    event.preventDefault(); setBusy('matrix-preview'); setError(null); setNotice('');
+    const body = { selection, reference: selection === 'remote' ? reference : '', case_scope: caseScope, case_ids: caseScope === 'subset' ? caseIds : [], startup: startupConsent, provision: provisions };
+    const signature = JSON.stringify(body);
+    if (!matrixSubmission.current || matrixSubmission.current.signature !== signature) matrixSubmission.current = { signature, key: crypto.randomUUID() };
+    try {
+      const result = await post<any>('/admin/diagnostics/matrix/previews', { ...body, submission_key: matrixSubmission.current.key });
+      matrixSubmission.current = null;
+      updateLocation({ matrix_plan_id: result.id });
+      setNotice('Immutable route plan created. Provider preflight and writes remain deferred until launch.');
+    } catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function acceptMatrixPlan() {
+    if (!plan) return;
+    setBusy('matrix-accept'); setError(null);
+    try { await post(`/admin/diagnostics/matrix/plans/${encodeURIComponent(plan.id)}/accept`, {}); setNotice('Route plan accepted. No provider writes or compute startup were performed.'); await load(); }
+    catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function runMatrixPlan() {
+    if (!plan) return;
+    setBusy('matrix-run'); setError(null);
+    try {
+      const result = await post<any>(`/admin/diagnostics/matrix/plans/${encodeURIComponent(plan.id)}/run`, {});
+      setNotice(result.replayed ? 'Reopened the existing matrix suite.' : 'Accepted matrix suite launched.');
+      updateLocation({ run_id: result.run.id });
+    } catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function resolveResource(resource: any) {
+    if (!window.confirm('Confirm that you verified this exact provider target and completed required cleanup or proved it is absent. The target hold will be released.')) return;
+    setBusy(`resolve:${resource.id}`); setError(null);
+    try { await post(`/admin/diagnostics/resources/${encodeURIComponent(resource.id)}/resolve`, { confirm_reconciliation: true }); setNotice('Provider target reconciliation recorded and hold released.'); await load(); }
+    catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function cleanupResource(resource: any) {
+    if (!window.confirm('Retry the safe identity-conditional PostgreSQL cleanup for this tracked diagnostic target?')) return;
+    setBusy(`cleanup:${resource.id}`); setError(null);
+    try { await post(`/admin/diagnostics/resources/${encodeURIComponent(resource.id)}/cleanup`, {}); setNotice('Safe PostgreSQL cleanup completed.'); await load(); }
+    catch (e) { setError(e); } finally { setBusy(''); }
+  }
+  async function copyReport() {
+    try { await navigator.clipboard.writeText(supportReport); setNotice('Sanitized support report copied.'); }
+    catch { setError(new ApiError('Clipboard access is unavailable. Select and copy the report text manually.', 0)); }
+  }
+  function openRun(item: any) { updateLocation({ run_id: item.id }); }
+  function toggleCase(key: string) { setCaseIds(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]); }
+  function toggleProvision(provider: string) { setProvisions(current => current.includes(provider) ? current.filter(item => item !== provider) : [...current, provider]); }
+  return <>
+    <PageTitle eyebrow="ADMINISTRATION" title="Live diagnostics" description="Preview approved targets, review immutable route plans, and monitor durable provider checks." actions={<Button disabled={Boolean(busy) || active || state?.deployment_busy} onClick={() => void start()}>{busy === 'readiness' ? 'Submitting…' : active ? 'Diagnostic active' : state?.deployment_busy ? 'Deployment suite active' : 'Start readiness suite'}</Button>} />
+    <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
+    {state?.deployment_busy && <Notice tone="info">Another administrator has a deployment-wide diagnostics suite active. New suites are blocked until it settles.</Notice>}
+    {loading ? <LoadingState /> : <>
+      <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DURABLE SUITES</div><h2>Recent runs</h2></div><Button kind="secondary" onClick={() => void load()}>Refresh</Button></div>
+        {(state?.items || []).length === 0 ? <Empty title="No diagnostic runs" detail="Start a readiness suite or create an approved scratch preview." /> : <div className="table-wrap"><table><thead><tr><th>Suite</th><th>Status</th><th>Mode</th><th>Started</th><th>Finished</th><th>Checks</th><th /></tr></thead><tbody>{state.items.map((item: any) => <tr key={item.id} className={selectedRun?.id === item.id ? 'row-selected' : ''}><td><button className="table-primary" onClick={() => openRun(item)}>{item.suite_version}</button><small className="subcell mono">{item.id}</small></td><td><StatusPill status={item.status} /></td><td>{item.mode}</td><td>{item.started_at ? new Date(item.started_at).toLocaleString() : new Date(item.created_at).toLocaleString()}</td><td>{item.finished_at ? new Date(item.finished_at).toLocaleString() : '—'}</td><td>{item.checks.length}</td><td>{['queued', 'running', 'waiting_child', 'cancelling'].includes(item.status) && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void cancel(item.id)}>{busy === `cancel:${item.id}` ? 'Requesting…' : 'Cancel'}</Button>}</td></tr>)}</tbody></table></div>}
+      </section>
+
+      <section className="panel"><div className="panel-heading"><div><div className="eyebrow">APPROVED SCRATCH</div><h2>Preview one synthetic transfer</h2></div>{scratchPreview && <StatusPill status={scratchPreview.status} />}</div>
+        <p className="muted">Preview checks the exact operator-approved target without writing data or starting compute. Acceptance is separate from launch.</p>
+        {approvals.length ? <div className="diagnostic-planner-row"><Field label="Approved destination"><SelectInput value={approvalId} onChange={event => setApprovalId(event.target.value)}><option value="">Choose an approval</option>{approvals.map((item: any) => <option key={item.approval_id} value={item.approval_id}>{item.approval_id} · {item.provider} · {item.cleanup} cleanup</option>)}</SelectInput></Field><Button kind="secondary" disabled={Boolean(busy) || !approvalId} onClick={() => void createScratchPreview()}>{busy === 'scratch-preview' ? 'Checking target…' : 'Create preview'}</Button></div> : <Notice tone="info">No scratch approvals are configured. An operator must add a valid DIAGNOSTIC_SCRATCH_APPROVALS manifest before previewing a target.</Notice>}
+        {scratchPreview && <div className="diagnostic-review"><div className="diagnostic-summary-grid"><div><small>Source</small><b>{scratchPreview.source_label}</b></div><div><small>Approved target</small><b className="mono">{scratchPreview.target_label}</b></div><div><small>Transfer limit</small><b>{scratchPreview.rows_limit} rows · {scratchPreview.bytes_limit.toLocaleString()} bytes</b></div><div><small>Cleanup</small><b>{scratchPreview.cleanup}</b></div><div><small>Compute</small><b>{scratchPreview.compute_label}</b></div><div><small>Expires</small><b>{new Date(scratchPreview.expires_at).toLocaleString()}</b></div></div>
+          {scratchPreview.expected_rows && <p>Expected fixture: {scratchPreview.expected_rows} synthetic rows with exact typed values.</p>}
+          <div className="diagnostic-check-list">{scratchPreview.checks.map((check: any) => <div className="diagnostic-check" key={check.name}><StatusPill status={check.status} /><div><b>{check.name.replaceAll('_', ' ')}</b>{check.code && <small className="mono">{check.code}</small>}</div></div>)}</div>
+          {scratchPreview.accepted_run_id && <Button kind="secondary" onClick={() => updateLocation({ run_id: scratchPreview.accepted_run_id! })}>Open accepted smoke run</Button>}
+          {scratchPreview.can_accept && <Button disabled={Boolean(busy)} onClick={() => void acceptScratchPreview()}>{busy === 'scratch-accept' ? 'Accepting…' : 'Accept preview'}</Button>}
+      {scratchPreview.can_run && <Button disabled={Boolean(busy) || active || state?.deployment_busy} onClick={() => void runScratchPreview()}>{busy === 'scratch-run' ? 'Launching…' : 'Run CSV to PostgreSQL smoke transfer'}</Button>}
+          {scratchPreview.status === 'blocked' && <Notice tone="danger">Acceptance is unavailable because the target or connection preflight did not pass. Create a fresh preview after resolving the issue.</Notice>}
+        </div>}
+      </section>
+
+      <section className="panel"><div className="panel-heading"><div><div className="eyebrow">ROUTE COVERAGE</div><h2>Plan synthetic routes and write modes</h2></div>{plan && <StatusPill status={plan.status} />}</div>
+        <p className="muted">Plans bind selected cases and generated targets. Preview and acceptance do not write data; preflight runs when the accepted suite launches.</p>
+        <form className="form-stack diagnostic-matrix-form" onSubmit={event => void createMatrixPreview(event)}>
+          <div className="diagnostic-planner-row"><Field label="Coverage"><SelectInput value={selection} onChange={event => { setSelection(event.target.value); setCaseIds([]); }}><option value="fanout">CSV fan-out</option><option value="remote">Remote source verification</option><option value="full">Full route and write mode coverage</option></SelectInput></Field>{selection === 'remote' && <Field label="Reference destination"><SelectInput value={reference} onChange={event => setReference(event.target.value)}>{(catalog?.destinations || []).map((item: any) => <option key={item.value} value={item.value}>{item.label}</option>)}</SelectInput></Field>}<Field label="Case scope"><SelectInput value={caseScope} onChange={event => setCaseScope(event.target.value)}><option value="all">All compatible cases</option><option value="subset">Only checked cases</option></SelectInput></Field></div>
+          {caseScope === 'subset' && <div className="diagnostic-case-grid">{visibleCases.map((item: any) => <label className="diagnostic-case-option" key={item.key}><input type="checkbox" checked={caseIds.includes(item.key)} onChange={() => toggleCase(item.key)} /><span><b>{item.label}</b><small>{item.source} → {item.destination} · {item.mode}</small></span></label>)}</div>}
+          <label className="consent-row"><input type="checkbox" checked={startupConsent} onChange={event => setStartupConsent(event.target.checked)} />Allow this plan to start approved stopped Databricks compute. Provider consent and deployment gates still apply; startup may incur charges.</label>
+          <fieldset className="diagnostic-provisions"><legend>Optional Foundry dataset creation</legend>{(catalog?.provisions || []).map((item: any) => <label key={item.value}><input type="checkbox" checked={provisions.includes(item.value)} onChange={() => toggleProvision(item.value)} />Create scratch {item.label} dataset (manual cleanup).</label>)}</fieldset>
+          <div className="form-actions"><Button kind="secondary" disabled={Boolean(busy) || (caseScope === 'subset' && caseIds.length === 0)}>{busy === 'matrix-preview' ? 'Creating plan…' : 'Preview route plan'}</Button></div>
+        </form>
+        {plan && <div className="diagnostic-review"><div className="diagnostic-summary-grid"><div><small>Coverage</small><b>{plan.manifest.selection}{plan.manifest.reference ? ` · ${plan.manifest.reference}` : ''}</b></div><div><small>Execution mode</small><b>{plan.manifest.mode}</b></div><div><small>Databricks startup consent</small><b>{plan.manifest.startup ? 'Granted for this plan' : 'Not granted'}</b></div><div><small>Expires</small><b>{new Date(plan.expires_at).toLocaleString()}</b></div></div>
+          <p className="muted">{plan.case_previews.length} targets bound. Connection, exact fixture and target preflight checks are deferred until launch.</p>
+          {plan.case_previews.map((item: any) => <div className="diagnostic-plan-case" key={item.key}><div><StatusPill status={item.status} /><b>{item.label}</b><small>Source: {item.source_label}</small><small>Target: <span className="mono">{item.target_label}</span></small><small>{item.rows_limit} row limit · {item.bytes_limit.toLocaleString()} byte limit · {item.cleanup} cleanup</small></div></div>)}
+          {(plan.manifest.cases || []).filter((item: any) => item.status !== 'pending').map((item: any) => <div className="diagnostic-check" key={item.key}><StatusPill status={item.status} /><span>{catalog?.cases.find((item2: any) => item2.key === item.key)?.label || item.key} {item.code && <small className="mono">{item.code}</small>}</span></div>)}
+          {(plan.manifest.provision || []).filter((item: any) => item.status !== 'skipped').map((item: any) => <div className="diagnostic-check" key={item.key}><StatusPill status={item.status} /><span>{item.key.replaceAll('.', ' ')}{item.binding ? ` · ${item.binding.name} · parent ${item.binding.parent_folder}` : item.code ? ` · ${item.code}` : ''}</span></div>)}
+          <div className="run-actions">{plan.status === 'previewed' && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void acceptMatrixPlan()}>{busy === 'matrix-accept' ? 'Accepting…' : 'Accept route plan'}</Button>}{plan.status === 'accepted' && <Button disabled={Boolean(busy) || active || state?.deployment_busy} onClick={() => void runMatrixPlan()}>{busy === 'matrix-run' ? 'Launching…' : 'Run accepted route matrix'}</Button>}{plan.status === 'launched' && plan.accepted_run_id && <Button kind="secondary" onClick={() => updateLocation({ run_id: plan.accepted_run_id })}>Open matrix run</Button>}</div>
+          {plan.status === 'previewed' && new Date(plan.expires_at) <= new Date() && <Notice tone="danger">This plan expired. Create a fresh preview before accepting it.</Notice>}
+        </div>}
+      </section>
+
+      {selectedRun && <>
+        <section className="panel"><div className="panel-heading"><div><div className="eyebrow">PERSISTED RESULTS</div><h2>Suite {selectedRun.id.slice(0, 8)} · {selectedRun.suite_version}</h2><small className="mono">{selectedRun.id} · {selectedRun.mode} mode</small></div><StatusPill status={selectedRun.status} /></div>
+          <div className="diagnostic-check-list">{selectedRun.checks?.length ? selectedRun.checks.map((check: any, index: number) => <div className="diagnostic-check" key={check.key || index}><StatusPill status={check.status || 'pending'} /><div><b>{check.label || check.key || `Check ${index + 1}`}</b><small className="mono">{check.code || '—'}</small></div></div>) : <p className="muted">Check results appear as the worker reaches persisted checkpoints.</p>}</div>
+          {!!state.child_runs?.length && <section className="run-evidence">
+            <h3>Diagnostic transfers</h3>
+            {state.child_runs.map((child: any) => <div className="diagnostic-check" key={child.id}>
+              <StatusPill status={child.status} />
+              <div>
+                <Link to={`/pipeline?run_id=${encodeURIComponent(child.id)}`}>Open transfer {child.id.slice(0, 8)}</Link>
+                <small>Stage {child.stage} · Destination {child.impact} · Verification {child.verification}</small>
+                {child.readback && <small>{child.readback}</small>}
+              </div>
+            </div>)}
+          </section>}
+          {['queued', 'running', 'waiting_child', 'cancelling'].includes(selectedRun.status) ? <p className="muted">The diagnostic worker is running. This page refreshes from persisted state automatically.</p> : <div className="support-report"><h3>Sanitized support report</h3><p className="muted">Provider locations and detailed logs stay inside this deployment. Share the report manually through your approved support channel.</p><div className="run-actions"><Button kind="secondary" disabled={!supportReport || supportReport.startsWith('Loading report') || supportReport.startsWith('The report')} onClick={() => void copyReport()}>Copy report</Button><a className="button button-secondary" href={`${apiBasePath()}/admin/diagnostics/runs/${encodeURIComponent(selectedRun.id)}/report`}>Download report</a></div><textarea className="report-preview" aria-label="Sanitized support report preview" readOnly rows={12} value={supportReport || 'Loading report…'} /></div>}
+        </section>
+        {state.resources?.length > 0 && <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DESTINATION REVIEW</div><h2>Tracked resources and reconciliation holds</h2></div></div><p className="muted">Verify each destination in the provider. Uncertain targets stay held until cleanup is complete or absence is confirmed.</p>{state.resources.map((resource: any) => <div className="diagnostic-plan-case" key={resource.id}><div><StatusPill status={resource.state} /><b>{resource.check_key.replaceAll('.', ' ')}</b><small>{resource.provider} · {resource.resource_kind} · cleanup {resource.cleanup_status.replaceAll('_', ' ')}</small><small className="mono">{resource.target_label}</small><div className="run-actions">{resource.can_cleanup && <Button kind="secondary" disabled={Boolean(busy) || state.active_run_id} onClick={() => void cleanupResource(resource)}>{busy === `cleanup:${resource.id}` ? 'Cleaning…' : 'Retry safe PostgreSQL cleanup'}</Button>}{resource.can_resolve && <Button kind="danger" disabled={Boolean(busy) || state.active_run_id} onClick={() => void resolveResource(resource)}>{busy === `resolve:${resource.id}` ? 'Recording…' : 'Confirm cleanup or absence'}</Button>}</div></div></div>)}</section>}
+      </>}
+    </>}
+  </>;
+}
+
+function NotFound() { return <main className="auth-layout"><section className="auth-card"><div className="auth-kicker">404 · PAGE NOT FOUND</div><h1>This route isn’t available</h1><p className="muted">The link may be stale or the feature may not be available in this deployment.</p><Link to="/pipeline" className="button button-primary">Return to pipelines</Link></section></main>; }
+
+const pagePath = document.querySelector<HTMLMetaElement>('meta[name="app-page-path"]')?.content;
+const { pathname, search, hash } = window.location;
+if (pagePath && appMount && pathname !== appMount && !pathname.startsWith(appMount + '/')) {
+  // A Workbench proxy can strip its alias before forwarding the request. Move
+  // to the mount that owns the session cookies before the first API request.
+  window.location.replace(appMount + pagePath + search + hash);
+} else {
+  createRoot(document.getElementById('root')!).render(<App />);
+}

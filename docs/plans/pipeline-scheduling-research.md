@@ -72,7 +72,7 @@ considerations. Source:
   a compatibility wrapper for existing callers if appropriate. Emit success logs after commit.
 - The same service claims queued runs with PostgreSQL row locks and `SKIP LOCKED`, and uses lease
   tokens for worker state changes. These mechanisms should continue to own execution recovery.
-- [Manual run HTTP handling](../../app/ui/routes/pipeline_runs.py) performs additional remote
+- [Manual run HTTP handling](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline_runs.py) performs additional remote
   readiness checks before enqueueing. Extract shared readiness behavior so scheduled execution does
   not bypass it, and do not require a fabricated HTTP request or an active browser login.
 - [Background supervisor](../../app/services/pipeline_tasks.py) awaits pending pipeline processing

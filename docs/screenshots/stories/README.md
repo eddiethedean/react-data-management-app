@@ -1,5 +1,8 @@
 # Guardrail story screenshot evidence
 
+The historical capture commands below apply to the [original source revision](https://github.com/eddiethedean/user-token-management-app/tree/f5425dec29be28c2ae862a74a76d49f0e63636ba).
+
+
 Refreshed November 16, 2026 against the current desktop UI from the working tree.
 Application version: `271026.0`. Exact capture time, visible panel text, selected
 controls, viewport, and image SHA-256 hashes are in [capture-manifest.json](capture-manifest.json).

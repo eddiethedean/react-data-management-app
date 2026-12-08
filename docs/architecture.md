@@ -6,7 +6,7 @@ Short trust and data-flow overview. For security decisions and citations, use
 ## Layers
 
 ```text
-Browser (HTMX)
+Browser (React)
     │  cookie session + CSRF
     ▼
 app/ui          FastAPI routes, fragments, mount-aware URLs
@@ -38,7 +38,7 @@ each provider's capability metadata, so adding a provider does not require editi
 map. The built-in PostgreSQL, MSS, and MCS-COP writers default to enabled and remain independently
 disableable through operator settings.
 
-There is **no public REST API**. Mutations are form/HTMX POSTs; GETs render HTML fragments or pages.
+React uses the internal, same-origin `/api/ui/v1` JSON API. FastAPI serves the bundled shell at browser page URLs.
 
 ## Trust boundaries
 
@@ -81,7 +81,7 @@ be rolled back, so a superseded response tells the owner to check Foundry before
    console or SMTP after the response, so requests stay responsive.
 3. There is no separate email worker. Pending rows survive a process restart and are picked up by a
    later email-producing request or the one-shot `send-email` command.
-4. Invitation, verification, and reset links use HedronPosit's validated external URL composer so
+4. Invitation, verification, and reset links use the validated external base URL so
    the configured origin and Workbench/Connect mount are preserved without double-prefixing.
 5. Production should redact sent bodies, monitor pending/dead-letter rows, and use `retry-email`
    after correcting a delivery problem.
@@ -134,7 +134,7 @@ motion and forced-colors preferences disable packet motion.
 
 Saved pipeline definitions are owner-scoped rows in `pipeline_definitions` with versioned locators
 and write policies. Version 3 definitions preserve the validated Foundry connection branch and an
-explicit PostgreSQL primary/unique-key policy for upserts. The Hedron app enqueues runs with atomic
+explicit PostgreSQL primary/unique-key policy for upserts. The FastAPI app enqueues runs with atomic
 owner-scoped idempotency and event sequencing, then attaches an in-process FastAPI background task;
 the app claims a lease, renews it from an independent database session, decrypts only the provider
 credential bundles required by the route, streams row- and byte-bounded Polars batches, and persists
@@ -149,10 +149,10 @@ polling and reconnect attempts. SQLite uses that polling fallback. Retention mai
 its independent hourly timer. Migration `0027_queue_notifications` supplies pipeline triggers;
 `0029_durable_diagnostic_suites` adds committed diagnostic suite queue notifications.
 Normal Run submissions trigger immediate response background tasks. CSV sources do not require a source
-credential. The browser polls HTMX fragments that render only those persisted facts.
+credential. React polls the same-origin API for persisted facts.
 
 ```text
-Browser HTMX
+Browser React
    │  save / start / cancel / poll
    ▼
 app/ui routes ──► pipeline + catalog services ──► application DB

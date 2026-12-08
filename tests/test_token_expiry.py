@@ -27,7 +27,6 @@ from app.services.secrets import (
     test_user_connection as check_connection,
 )
 from app.ui.presenters.token_expiry import token_expiry_view
-from tests.helpers import USER_PASSWORD, csrf_from, web_login
 
 
 def _jwt(claims: object) -> str:
@@ -356,35 +355,3 @@ def test_retest_backfills_unverified_expiry_on_an_existing_connection(make_user)
         checked = check_connection(db, user=owner, provider="mss", settings=get_settings())
         assert checked.token_expires_at == datetime(2030, 1, 1)
         assert checked.token_expiry_source == "token_claim"
-
-
-def test_expiry_is_visible_only_to_owner_and_tokens_stay_hidden(client, make_user) -> None:
-    user = make_user("expiry.owner@example.gov")
-    other = make_user("expiry.other@example.gov")
-    web_login(client, user.email, USER_PASSWORD)
-    page = client.get("/security")
-    assert 'type="datetime-local"' in page.text
-    assert 'id="postgres-token_expires_at"' not in page.text
-    token = _jwt({"exp": int((datetime.now(UTC) + timedelta(days=2)).timestamp())})
-    saved = client.post(
-        "/security/secrets/mss",
-        data={
-            "csrf_token": csrf_from(page.text),
-            "endpoint": "https://mss.example",
-            "token": token,
-        },
-        headers={"HX-Request": "true", "HX-Target": "secret-slot-mss"},
-    )
-    assert saved.status_code == 200
-    assert "Expires within 7 days" in saved.text
-    assert "unverified token claim" in saved.text
-    assert token not in saved.text
-    status = client.get("/security?tab=status")
-    assert status.status_code == 200
-    assert "Expires within 7 days" in status.text
-    assert token not in status.text
-    client.cookies.clear()
-    web_login(client, other.email, USER_PASSWORD)
-    other_page = client.get("/security?tab=status")
-    assert "unverified token claim" not in other_page.text
-    assert "Expires within 7 days" not in other_page.text

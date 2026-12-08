@@ -386,7 +386,8 @@ def test_promotion_can_revoke_before_an_overlapping_target_refresh(
 def test_promotion_and_existing_disable_action_serialize(
     role_sessions, access_app, client, monkeypatch, winner
 ) -> None:
-    from app.ui.routes import admin as admin_routes
+    from app import api as admin_routes
+    from tests.helpers import API
 
     accounts = _seed(role_sessions)
     with role_sessions() as db:
@@ -427,7 +428,11 @@ def test_promotion_and_existing_disable_action_serialize(
     def disable():
         if winner == "promote":
             assert winner_locked.wait(_WAIT)
-        return client.post(f"/admin/users/{accounts.target}/toggle", headers=headers)
+        return client.post(
+            f"{API}/admin/users/{accounts.target}/action",
+            headers=headers,
+            json={"action": "toggle"},
+        )
 
     def promote():
         if winner == "disable":
@@ -442,7 +447,7 @@ def test_promotion_and_existing_disable_action_serialize(
         disabled = pool.submit(disable)
         promoted = pool.submit(promote)
         response = disabled.result(_WAIT + 2)
-        assert response.status_code == 303, response.text
+        assert response.status_code == 200, response.text
         if winner == "disable":
             with pytest.raises(PromotionRejected) as rejected:
                 promoted.result(_WAIT + 2)

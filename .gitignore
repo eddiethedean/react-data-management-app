@@ -27,3 +27,7 @@ tmp-compare*/
 tmp-avatar/
 # Operator-supplied deployment files such as the approved password blocklist.
 deployment/
+
+# React frontend dependencies and local build metadata
+node_modules/
+frontend/*.tsbuildinfo

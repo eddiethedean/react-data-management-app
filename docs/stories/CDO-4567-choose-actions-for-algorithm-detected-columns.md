@@ -53,13 +53,13 @@ Both images use the synthetic CSV described in [capture provenance](../screensho
 
 ## Acceptance criteria and implementation
 
-- Content scan findings show their detector and column while omitting cell values in [guardrails.py](../../app/domain/pipelines/guardrails.py) and [pipeline.py](../../app/ui/routes/pipeline.py).
-- The preview validates source-bound findings and actions in [pipeline_preview.py](../../app/ui/routes/pipeline_preview.py).
+- Content scan findings show their detector and column while omitting cell values in [guardrails.py](../../app/domain/pipelines/guardrails.py) and [pipeline.py](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py).
+- The preview validates source-bound findings and actions in [pipeline_preview.py](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline_preview.py).
 - Missing decisions block before staging; resolved actions are applied by [transfer_engine.py](../../app/services/transfer_engine.py).
 
 ## Related implementation
 
-[Guardrail domain](../../app/domain/pipelines/guardrails.py) · [Preview scan and actions](../../app/ui/routes/pipeline_preview.py) · [Pre-run review](../../app/ui/routes/pipeline.py) · [Transfer engine](../../app/services/transfer_engine.py)
+[Guardrail domain](../../app/domain/pipelines/guardrails.py) · [Preview scan and actions](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline_preview.py) · [Pre-run review](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py) · [Transfer engine](../../app/services/transfer_engine.py)
 
 
 ## Related Jira tasks

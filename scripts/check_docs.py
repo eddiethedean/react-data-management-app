@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import unicodedata
 from html.parser import HTMLParser
+from os import walk
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -37,11 +38,18 @@ class _HtmlTargets(HTMLParser):
 
 
 def _markdown_files() -> list[Path]:
-    return sorted(
-        path
-        for path in ROOT.rglob("*.md")
-        if ".git" not in path.parts and ".venv" not in path.parts
-    )
+    files: list[Path] = []
+    excluded_dirs = {".git", ".venv", "node_modules"}
+    build_dirs = {ROOT / "build", ROOT / "dist"}
+    for directory, subdirectories, filenames in walk(ROOT):
+        parent = Path(directory)
+        subdirectories[:] = [
+            name
+            for name in subdirectories
+            if name not in excluded_dirs and parent / name not in build_dirs
+        ]
+        files.extend(parent / name for name in filenames if name.endswith(".md"))
+    return sorted(files)
 
 
 def _heading_text(tokens: list[Token]) -> str:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import asyncio
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -256,49 +255,6 @@ def test_execution_runtime_binds_every_owned_dependency(tmp_path, monkeypatch) -
         }
     finally:
         composition.close()
-
-
-def test_security_connection_check_uses_the_request_runtime_database(tmp_path, monkeypatch) -> None:
-    from app.models import Base, User
-    from app.ui.routes.security import _test_user_connection_in_thread
-
-    first = compose_application(_settings(tmp_path, "security-first.db"))
-    second = compose_application(_settings(tmp_path, "security-second.db"))
-    Base.metadata.create_all(first.database.engine)
-    Base.metadata.create_all(second.database.engine)
-    with first.database.session() as db:
-        db.add(User(id="first-user", email="first@example.gov", email_original="first@example.gov"))
-        db.commit()
-    with second.database.session() as db:
-        db.add(
-            User(id="second-user", email="second@example.gov", email_original="second@example.gov")
-        )
-        db.commit()
-
-    observed = {}
-
-    def connection_check(db, **kwargs):
-        observed["request"] = kwargs["request"]
-        return db.get(User, kwargs["user"].id).email
-
-    monkeypatch.setattr("app.ui.routes.security.test_user_connection", connection_check)
-    try:
-        result = asyncio.run(
-            first.execution.run_owned_sync(
-                _test_user_connection_in_thread,
-                first.settings,
-                "first-user",
-                "postgres",
-                "request-1",
-                "ref-1",
-            )
-        )
-        assert result == "first@example.gov"
-        assert observed["request"].request_id == "request-1"
-        assert observed["request"].reference_id == "ref-1"
-    finally:
-        first.close()
-        second.close()
 
 
 def test_background_runtime_rejects_partial_session_override() -> None:

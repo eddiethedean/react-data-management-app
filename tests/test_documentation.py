@@ -158,6 +158,19 @@ Setext title
     ]
 
 
+def test_markdown_checker_skips_dependencies_and_build_output(tmp_path, monkeypatch) -> None:
+    from scripts import check_docs
+
+    monkeypatch.setattr(check_docs, "ROOT", tmp_path)
+    (tmp_path / "README.md").write_text("[project link](#project)\n\n# Project\n", encoding="utf-8")
+    for location in ("frontend/node_modules/package", "build/lib/migrations"):
+        generated = tmp_path / location
+        generated.mkdir(parents=True)
+        (generated / "README.md").write_text("[missing](./unpublished.md)\n", encoding="utf-8")
+
+    assert check_docs.find_broken_links() == ([], 1, 1)
+
+
 def test_configuration_reference_names_all_settings() -> None:
     from app.config import Settings
 

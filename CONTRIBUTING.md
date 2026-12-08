@@ -32,11 +32,10 @@ uv run --locked --extra dev make check
 ```
 
 This runs Ruff (lint + format check), basedpyright on `app/`, `tests/`, and `scripts/`, documentation
-path and section-anchor checks, Hedron and HedronPosit checks, Databricks test-tool setup, pytest
+path and section-anchor checks, the React build, Databricks test-tool setup, pytest
 with an 80% aggregate gate plus per-module and branch coverage floors, demo-app tests, and desktop
 Chromium workflows. CI installs the locked development environment and runs the same on
-Python 3.11, 3.12, and 3.13 for pushes and PRs to `main`, followed by the production Hedron
-manifest build on Python 3.11.
+Python 3.11, 3.12, and 3.13 for pushes and PRs to `main`.
 
 Run only the desktop workflows with `uv run --locked --extra dev make browser-check`. It starts its own synthetic demo
 server and performs no live provider operations.
@@ -44,15 +43,14 @@ server and performs no live provider operations.
 For faster feedback while iterating, use `make lint`, `make format-check`, `make typecheck`, or
 `make test-file FILE=tests/test_example.py`. `make docs-check` catches broken local Markdown paths and section anchors.
 The [documentation guide](docs/README.md) maps common changes to their owning modules and tests.
-When UI changes affect the guides, refresh the [desktop screenshots](docs/screenshots/README.md#reproduce)
-and relevant [guardrail story captures](docs/screenshots/stories/README.md#reproduce). Capture the
-actual rendered UI with synthetic data; keep matching light/dark views and update their manifests.
+For UI changes, exercise the React browser workflows against the local demo. Use synthetic data
+for captures and check matching light and dark views.
 
 ## Architecture for contributors
 
 | Layer | Package | Responsibility |
 |-------|---------|----------------|
-| HTTP / UI | `app/ui/` | Routes, HTMX fragments, layout, mount-aware SafeUrl helpers |
+| HTTP / UI | `app/api/`, `app/ui/react_shell.py`, `frontend/` | Browser JSON routes, mount-aware shell, React pages |
 | Application | `app/application/` | Pipeline and identity use cases, DTOs, consumer-owned ports, and compatibility commands |
 | Domain | `app/domain/` | Framework-neutral pipeline policy and persistence-free lifecycle values |
 | Services | `app/services/` | Compatibility adapters and persistence-backed auth, catalogs, pipelines, runs, secrets, audit, and mailer |
@@ -66,21 +64,12 @@ under `migrations/versions/` (never bootstrap admins in migrations).
 The broader developer workflow, service boundaries, provider checklist, worker model, and release
 checklist are documented in the [maintainer guide](docs/maintainer-guide.md).
 
-## Where to add a page or HTMX fragment
+## Where to add a React page
 
-1. Add a SafeUrl helper in [`app/ui/urls.py`](app/ui/urls.py) if needed (pass `request` so
-   Connect/Workbench mounts are prefixed).
-2. Declare a fragment region in [`app/ui/regions.py`](app/ui/regions.py) (and `APP_REGIONS` in
-   [`app/ui/interactions.py`](app/ui/interactions.py)).
-3. Build the fragment in `app/ui/partials/`.
-4. Return it via `ok_fragment` / `interaction_response` from the matching registrar under
-   `app/ui/routes/` (region root as `content`; siblings via `oob=`).
-5. Prefer `render_authenticated_view` for authenticated GETs that support main-panel nav swaps.
-
-Register browser GETs with `@app.page`, mutations with `@app.action`, and addressable lazy
- regions with `@app.view` (or `HedronRouter.view` for dependency-heavy routes). Declare the smallest applicable `fragment_regions` allowlist so
-Hedron's route audit remains useful. See [docs/hedron.md](docs/hedron.md) for the integration
-contract and upgrade checklist.
+Add browser routes and accessible components in `frontend/src`. Register direct-load routes in
+`app/ui/react_shell.py` and use the shared API client in `frontend/src/api.ts`. Add typed FastAPI
+routes under `app/api/` with the required authentication and CSRF dependencies. Cover direct loads,
+browser history, errors, and mounted requests in the React tests.
 
 Security-sensitive changes should be checked against [SECURITY.md](SECURITY.md) and covered by
 tests under `tests/` (especially `test_auth_security.py`, `test_secrets.py`, and
@@ -95,9 +84,9 @@ Provider and pipeline features span several contracts. When adding or changing a
    `app/services/secret_validation.py`. `app/services/secrets_types.py` retains compatibility exports.
 2. Implement the connector protocol in `app/connectors/` and register it (keep a fake adapter until
    the real path's exit gate passes).
-3. Add the provider to the typed form allowlists in `app/ui/params.py` and to pipeline persistence
+3. Add the provider to the typed request models in `app/api/` and to pipeline persistence
    rules in `app/services/pipelines.py`.
-4. Keep the Connections credential/status fragments and the Pipeline client metadata in sync.
+4. Keep the Connections credential and status panels and the Pipeline client metadata in sync.
 5. Keep pipeline selectors connection-aware and enforce availability again in the save service;
    hiding an option in the browser is not an authorization boundary.
 6. Test encryption/non-reveal behavior, owner scoping, status actions, catalog selection, save/load,

@@ -1,5 +1,16 @@
 # Data Mover desktop screenshots
 
+The current React captures use a disposable local demo and a 1440 × 1000 Chromium viewport.
+Build and start the demo with `make demo`, then open the sign-in page and capture the Pipelines
+workspace in both account color modes. Use the demo credentials printed by the launcher.
+
+- [React sign-in](react-login.jpg)
+- [React Pipelines, dark](react-pipelines.jpg)
+- [React Pipelines, light](react-pipelines-light.jpg)
+
+The historical capture commands below apply to the [original source revision](https://github.com/eddiethedean/user-token-management-app/tree/f5425dec29be28c2ae862a74a76d49f0e63636ba).
+
+
 The November 16, 2026 baseline (version `271026.0`) shows the CSIO workspace identity.
 Connections, Diagnostics, and Audit log were refreshed December 2, 2026 on build `021226.0`
 with partial connection editing, startup consent and approved scratch previews, and error filtering.

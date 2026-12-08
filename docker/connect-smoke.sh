@@ -19,7 +19,7 @@ cookie_jar="${smoke_root}/cookies.txt"
 confirmation_cookie_jar="${smoke_root}/confirmation-cookies.txt"
 login_page="${smoke_root}/login.html"
 login_headers="${smoke_root}/login-headers.txt"
-login_response="${smoke_root}/login-response.html"
+login_response="$smoke_root/login-response.json"
 profile_page="${smoke_root}/profile.html"
 deactivation_verified=0
 connect_started=0
@@ -127,7 +127,7 @@ if [[ ! "${connect_license}" =~ ^[[:alnum:]]+(-[[:alnum:]]+)+$ ]]; then
     exit 2
 fi
 
-for command in curl docker jq lsof openssl rsync; do
+for command in curl docker jq lsof npm openssl rsync; do
     if ! command -v "${command}" >/dev/null 2>&1; then
         log "required command is missing: ${command}"
         exit 2
@@ -145,6 +145,7 @@ fi
 mkdir -p "${bundle_dir}"
 rsync -a \
     --exclude='.git/' \
+    --exclude='node_modules/' \
     --exclude='.venv/' \
     --exclude='.env' \
     --exclude='.pytest_cache/' \
@@ -187,14 +188,15 @@ export RATE_LIMIT_ENABLED=true
 export EMAIL_BACKEND=console
 export ACCESS_REGISTRY_DEV_TRACE=1
 
-log "building a fresh seeded SQLite bundle"
+log "building the locked React frontend and seeding the disposable database"
 (
     cd "${bundle_dir}"
+    npm ci --no-audit --no-fund
+    npm run build
     "${repo_root}/.venv/bin/python" -m app migrate >/dev/null
     ADMIN_BOOTSTRAP_PASSWORD="${smoke_admin_password}" \
         "${repo_root}/.venv/bin/python" -m app create-admin \
         --email admin@example.gov --password-env ADMIN_BOOTSTRAP_PASSWORD >/dev/null
-    "${repo_root}/.venv/bin/python" -m hedron build >/dev/null
 )
 
 docker volume create "${data_volume}" >/dev/null
@@ -367,6 +369,7 @@ log "deploying the main app as FastAPI content"
         --environment ACCESS_REGISTRY_DEV_TRACE \
         --exclude='.env' \
         --exclude='.venv' \
+        --exclude='node_modules' \
         --exclude='**/__pycache__/*' \
         --exclude='tests' \
         --exclude='demo-app' \
@@ -420,18 +423,37 @@ fi
 
 log "checking health and mount-aware native login through Connect"
 health_json="$(curl_connect --silent --show-error --fail \
-    -b "${cookie_jar}" -c "${cookie_jar}" "${content_url}/health")"
-printf '%s' "${health_json}" | jq -e '.status == "ok"' >/dev/null
+    -b "$cookie_jar" -c "$cookie_jar" "$content_url/health")"
+printf '%s' "$health_json" | jq -e '.status == "ok"' >/dev/null
+
+ready_json="$(curl_connect --silent --show-error --fail \
+    -b "$cookie_jar" -c "$cookie_jar" "$content_url/ready")"
+printf '%s' "$ready_json" | jq -e '.status == "ready"' >/dev/null
 
 curl_connect --silent --show-error --fail \
-    -b "${cookie_jar}" -c "${cookie_jar}" -D "${login_headers}" \
-    "${content_url}/login" -o "${login_page}"
-preauth_csrf="$(sed -n 's/.*name="preauth_csrf_token" value="\([^"]*\)".*/\1/p' \
-    "${login_page}" | head -n 1)"
-if [[ -z "${preauth_csrf}" ]]; then
-    log "login page did not contain a pre-authentication CSRF token"
-    exit 1
-fi
+    -b "$cookie_jar" -c "$cookie_jar" -D "$login_headers" \
+    "$content_url/login" -o "$login_page"
+mount="/content/$content_guid"
+api_url="$content_url/api/ui/v1"
+grep -Fq "<meta name=\"api-base\" content=\"$mount/api/ui/v1\">" "$login_page"
+grep -Eqi "^content-security-policy: .*script-src 'self'" "$login_headers"
+entry_asset="$(sed -n 's/.*<script type="module" src="\([^"]*\)".*/\1/p' "$login_page")"
+stylesheet="$(sed -n 's/.*<link rel="stylesheet" href="\([^"]*\)".*/\1/p' "$login_page")"
+for asset in "$entry_asset" "$stylesheet"; do
+    if [[ "$asset" != "$mount/assets/react/assets/"* ]]; then
+        log "React entry asset did not use the Connect content mount"
+        exit 1
+    fi
+    curl_connect --silent --show-error --fail \
+        -b "$cookie_jar" "$server_url$asset" -o /dev/null
+done
+
+session_json="$(curl_connect --silent --show-error --fail \
+    -b "$cookie_jar" -c "$cookie_jar" -D "$login_headers" \
+    -H 'Accept: application/json' "$api_url/session")"
+printf '%s' "$session_json" | jq -e --arg api "$mount/api/ui/v1" \
+    '.authenticated == false and .api_base == $api' >/dev/null
+preauth_csrf="$(printf '%s' "$session_json" | jq -er '.csrf_token | select(length > 0)')"
 if ! grep -Eqi "^set-cookie: access_registry_login_csrf=.*Path=/content/${content_guid}.*SameSite=lax" \
     "${login_headers}"; then
     log "login cookie did not use the expected Connect content path and SameSite policy"
@@ -454,23 +476,20 @@ if ! awk -v expected_path="/content/${content_guid}" \
     exit 1
 fi
 
+login_json="$(jq -nc \
+    --arg password "$smoke_admin_password" --arg csrf "$preauth_csrf" \
+    '{email:"admin@example.gov", password:$password, csrf_token:$csrf, next:"/profile"}')"
 login_status="$(curl_connect --silent --show-error \
-    -b "${cookie_jar}" -c "${cookie_jar}" -D "${login_headers}" \
-    --data-urlencode 'email=admin@example.gov' \
-    --data-urlencode "password=${smoke_admin_password}" \
-    --data-urlencode "preauth_csrf_token=${preauth_csrf}" \
-    --data-urlencode 'next=/profile' \
-    -o "${login_response}" -w '%{http_code}' \
-    "${content_url}/login")"
-if [[ "${login_status}" != "303" ]]; then
-    log "app login returned HTTP ${login_status}, expected 303"
+    -b "$cookie_jar" -c "$cookie_jar" -D "$login_headers" \
+    -H 'Content-Type: application/json' -H 'Accept: application/json' \
+    --data "$login_json" \
+    -o "$login_response" -w '%{http_code}' "$api_url/auth/login")"
+if [[ "$login_status" != "200" ]]; then
+    log "React app login returned HTTP $login_status, expected 200"
     show_app_diagnostics
     exit 1
 fi
-if ! grep -Eqi "^location: /content/${content_guid}/profile" "${login_headers}"; then
-    log "login redirect did not remain under the Connect content path"
-    exit 1
-fi
+jq -e '.next == "/profile" and .user.email == "admin@example.gov"' "$login_response" >/dev/null
 for cookie_name in access_registry_access access_registry_refresh; do
     if ! grep -Eqi "^set-cookie: ${cookie_name}=.*Path=/content/${content_guid}.*SameSite=lax" \
         "${login_headers}"; then
@@ -484,30 +503,21 @@ for cookie_name in access_registry_access access_registry_refresh; do
     fi
 done
 
-profile_status="$(curl_connect --silent --show-error \
-    -b "${cookie_jar}" -c "${cookie_jar}" \
-    -o "${profile_page}" -w '%{http_code}' "${content_url}/profile")"
-if [[ "${profile_status}" != "200" ]] || ! grep -q 'Profile details' "${profile_page}"; then
-    log "authenticated profile smoke check failed"
-    show_app_diagnostics
-    exit 1
-fi
+curl_connect --silent --show-error --fail \
+    -b "$cookie_jar" -c "$cookie_jar" -o "$profile_page" "$content_url/profile"
+grep -Fq "src=\"$entry_asset\"" "$profile_page"
+account_json="$(curl_connect --silent --show-error --fail \
+    -b "$cookie_jar" -c "$cookie_jar" -H 'Accept: application/json' "$api_url/account")"
+printf '%s' "$account_json" | jq -e '.user.email == "admin@example.gov"' >/dev/null
 
 log "waiting for the one-minute access token to expire and checking refresh rotation"
 sleep 65
-refreshed_profile="${smoke_root}/refreshed-profile.html"
-refreshed_profile_status="$(curl_connect --silent --show-error \
-    -b "${cookie_jar}" -c "${cookie_jar}" \
-    -o "${refreshed_profile}" -w '%{http_code}' "${content_url}/profile")"
-if [[ "${refreshed_profile_status}" != "200" ]] || \
-    ! grep -q 'Profile details' "${refreshed_profile}"; then
-    log "session refresh after access-token expiry failed with HTTP ${refreshed_profile_status}"
-    show_app_diagnostics
-    exit 1
-fi
+refreshed_account="$(curl_connect --silent --show-error --fail \
+    -b "$cookie_jar" -c "$cookie_jar" -H 'Accept: application/json' "$api_url/account")"
+printf '%s' "$refreshed_account" | jq -e '.user.email == "admin@example.gov"' >/dev/null
 if ! docker exec "${connect_container_name}" /bin/bash -lc \
     'grep -R -q "auth.refresh.accepted" /data/jobs 2>/dev/null' >/dev/null 2>&1; then
-    log "profile survived expiry, but refresh diagnostics were not found"
+    log "account survived expiry, but refresh diagnostics were not found"
     show_app_diagnostics
     exit 1
 fi
@@ -530,4 +540,29 @@ if [[ "${diagnostics_ready}" -ne 1 ]]; then
     exit 1
 fi
 
-log "PASS: native deployment, health, CSRF cookie, app login, session cookies, profile, and logs"
+session_json="$(curl_connect --silent --show-error --fail \
+    -b "$cookie_jar" -c "$cookie_jar" -H 'Accept: application/json' "$api_url/session")"
+session_csrf="$(printf '%s' "$session_json" | jq -er '.csrf_token | select(length > 0)')"
+missing_proof_status="$(curl_connect --silent --show-error \
+    -b "$cookie_jar" -c "$cookie_jar" -H 'Accept: application/json' \
+    --data '{}' -o /dev/null -w '%{http_code}' "$api_url/auth/logout")"
+if [[ "$missing_proof_status" != "403" ]]; then
+    log "logout without a session proof returned HTTP $missing_proof_status, expected 403"
+    exit 1
+fi
+curl_connect --silent --show-error --fail \
+    -b "$cookie_jar" -c "$cookie_jar" -H 'Accept: application/json' \
+    -H "X-CSRF-Token: $session_csrf" --data '{}' "$api_url/auth/logout" >/dev/null
+if awk '$6 ~ /^access_registry_(access|refresh)$/ { found = 1 } END { exit !found }' "$cookie_jar"; then
+    log "logout did not clear the application session cookies"
+    exit 1
+fi
+logout_status="$(curl_connect --silent --show-error \
+    -b "$cookie_jar" -H 'Accept: application/json' \
+    -o /dev/null -w '%{http_code}' "$api_url/account")"
+if [[ "$logout_status" != "401" ]]; then
+    log "account after logout returned HTTP $logout_status, expected 401"
+    exit 1
+fi
+
+log "PASS: native deployment, readiness, React assets, mounted login, refresh, logout, and logs"

@@ -4,17 +4,22 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from sqlalchemy.orm import Session
+
 from app.application.catalogs import CatalogAccess
-from app.connectors.base import ObjectSchema
+from app.connectors.base import ColumnSchema, ObjectSchema
+from app.connectors.csv_source import profiled_polars_type
 from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.connectors.locators import (
     CsvUploadLocator,
     DefinitionSnapshot,
     FoundryDatasetFilesLocator,
     FoundryUploadLocator,
+    Locator,
     PostgresTableLocator,
 )
 from app.domain.pipelines.guardrails import GuardrailAction
+from app.models import PipelineUpload
 from app.services.column_casting import apply_column_type_overrides_to_schema
 from app.services.guardrail_schema import project_schema_for_guardrails
 
@@ -26,6 +31,60 @@ class PipelineReadinessError(Exception):
         super().__init__(reason_code)
         self.reason_code = reason_code
         self.field_errors = field_errors
+
+
+def csv_source_schema_before_run(
+    db: Session, *, upload_id: str | None, source: Locator, user_id: str
+) -> ObjectSchema:
+    """Build the current, trusted CSV schema for the blocking pre-enqueue check."""
+
+    if not isinstance(source, CsvUploadLocator):
+        raise PipelineReadinessError(
+            "source_unavailable", {"Source": "Review the saved CSV source selection."}
+        )
+    from app.services.csv_uploads import inspection_from_upload
+
+    upload = db.get(PipelineUpload, upload_id or source.upload_id)
+    if (
+        upload is None
+        or upload.user_id != user_id
+        or (upload.storage_key or "").startswith("diagnostic-smoke:")
+    ):
+        raise PipelineReadinessError(
+            "source_unavailable", {"Source": "Upload and inspect the CSV file again."}
+        )
+    if upload.checksum_sha256 != source.checksum_sha256:
+        raise PipelineReadinessError(
+            "source_unavailable", {"Source": "Upload and inspect the CSV file again."}
+        )
+    try:
+        inspection = inspection_from_upload(upload)
+    except ValueError as exc:
+        raise PipelineReadinessError(
+            "source_unavailable", {"Source": "Upload and inspect the CSV file again."}
+        ) from exc
+    if not inspection.columns:
+        raise PipelineReadinessError(
+            "source_unavailable", {"Source": "Choose a CSV with a valid inspected header."}
+        )
+    try:
+        columns = tuple(
+            ColumnSchema(
+                name=column.name,
+                data_type=str(profiled_polars_type(column)),
+                nullable=True,
+            )
+            for column in inspection.columns
+        )
+    except ConnectorError as exc:
+        raise PipelineReadinessError(
+            "unsupported_conversion",
+            {"CSV columns": "Choose source types within the supported precision and type limits."},
+        ) from exc
+    return ObjectSchema(
+        locator=source,
+        columns=columns,
+    )
 
 
 def readiness_target_label(provider: str, role: str, locator: object) -> str:

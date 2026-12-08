@@ -1,6 +1,6 @@
 # Pipeline runtime runbook
 
-The Hedron app owns transfer execution, lease recovery, and retention cleanup. The browser never
+The FastAPI app owns transfer execution, lease recovery, and retention cleanup. The browser never
 receives provider credentials. In a Connect or Workbench deployment, the app process runs the
 background runtime inside the same FastAPI lifecycle as the UI.
 
@@ -14,7 +14,7 @@ python -m app serve
 
 The app attaches a FastAPI background task to each newly queued run and starts a lightweight
 supervisor at startup to recover queued/expired runs and run the retention janitor periodically.
-There is no standalone pipeline-worker or pipeline-janitor service. Restart the Hedron app after
+There is no standalone pipeline-worker or pipeline-janitor service. Restart the FastAPI app after
 correcting an operational failure; its lifecycle supervisor recovers queued work and performs
 retention cleanup.
 

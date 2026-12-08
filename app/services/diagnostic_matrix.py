@@ -846,6 +846,9 @@ def launch_matrix_plan(
         )
     if len(checks) > 256:
         raise ValueError("The plan exceeds the diagnostic evidence budget.")
+    from app.services.submission_admission import require_new_submission
+
+    require_new_submission(db)
     run = LiveDiagnosticRun(
         id=str(uuid.uuid4()),
         user_id=user.id,

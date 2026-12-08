@@ -171,7 +171,7 @@ credential and authorization behavior.
    scenarios, suites and deployments sharing a scratch namespace. Persist the exact
    allocation so retries and restarts reuse it. Require absence for a new target; prepare
    append/replace/upsert cases only against that scenario's tracked fixtures.
-2. Add a preview flow to the mounted [Diagnostics routes](../../app/ui/routes/diagnostics.py).
+2. Add a preview flow to the mounted [Diagnostics routes](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/diagnostics.py).
    Display approved source fixture and version, source/destination aliases, exact in-app
    resource locations, write mode, staging/provisioning and cleanup expectations, row/byte
    limits, and whether Databricks compute may start. Preview uses bounded read-only checks
@@ -271,7 +271,7 @@ or customer data.
   [live_diagnostics.py](../../app/services/live_diagnostics.py), already exports a fixed subset
   of persisted check outcomes, suite IDs, application build/mode, timestamps, compute states,
   schema revision, and basic child status. The owner-scoped
-  [Diagnostics page and download route](../../app/ui/routes/diagnostics.py) already offer
+  [Diagnostics page and download route](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/diagnostics.py) already offer
   **Copy report**, a clipboard-failure text area, and **Download report**. Preserve these
   working capabilities rather than designing a second diagnostic engine.
 - LD-2 supplies durable suite/child outcomes, and LD-3 supplies approved preview and resource
@@ -376,7 +376,7 @@ future transfer cases executed. Generating or reopening a report has no provider
 3. Derive copy, manual selection and UTF-8 plain-text download from the same canonical
    formatter. The browser should copy the displayed text (including line breaks and
    trailing newline), not HTML or another reconstructed string. Reuse the clipboard
-   handler in [app.js](../../app/static/app.js); announce success or failure accessibly,
+   handler in [app.js](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/static/app.js); announce success or failure accessibly,
    and when clipboard permission is denied, focus/select the existing readonly text for
    manual copying. Keep a constant safe attachment filename, `Cache-Control: no-store`,
    plain-text response content type, and correct mounted route links. Copy itself must
@@ -481,7 +481,7 @@ destination impact, cleanup, and outstanding reconciliation.
   add an independent transfer engine or execute a transfer inside an HTTP request.
 - [LD-3](../stories/live-deployment-diagnostics-scratch-resources.md) supplies
   `DIAGNOSTIC_SCRATCH_APPROVALS`, credential-revision binding, read-only preview,
-  unique target allocation, and the resource ledger. The [accept-preview route](../../app/ui/routes/diagnostics.py) accepts a preview;
+  unique target allocation, and the resource ledger. The [accept-preview route](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/diagnostics.py) accepts a preview;
   the separate smoke launch action creates the durable suite. Preview acceptance alone
   remains non-mutating.
 - [LD-4](../stories/live-deployment-diagnostics-support-report.md) supplies a versioned report,

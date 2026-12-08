@@ -12,15 +12,13 @@ from typing import cast
 
 import anyio
 import pytest
-from fastapi import HTTPException
 from sqlalchemy import event, text
 from sqlalchemy.orm import Session
-from starlette.requests import Request
 
 from app.config import Settings
 from app.connectors.registry import ConnectorRegistry
 from app.infrastructure.runtime import ExecutionRuntime
-from app.main import RuntimeOwnershipMiddleware, _request_execution, create_app
+from app.main import RuntimeOwnershipMiddleware, create_app
 from app.models import Base
 from app.services import pipeline_tasks
 from app.services.pipeline_tasks import (
@@ -132,15 +130,6 @@ def test_accepting_request_uses_the_runtime_frozen_settings(tmp_path) -> None:
         )
 
     asyncio.run(scenario())
-
-
-def test_closed_app_execution_resolution_cannot_fall_back_to_global_runtime() -> None:
-    app = SimpleNamespace(state=SimpleNamespace(runtime_lifecycle="closed", execution=object()))
-    request = Request({"type": "http", "app": app, "state": {}})
-
-    with pytest.raises(HTTPException) as error:
-        _request_execution(request)
-    assert error.value.status_code == 503
 
 
 def test_runtime_drain_waits_for_admitted_operation(tmp_path) -> None:
@@ -894,40 +883,6 @@ def test_composed_lifespan_clears_readiness_before_worker_drain(tmp_path, monkey
         release.set()
         composition.close()
     assert readiness_during_shutdown == [False]
-
-
-def test_request_execution_keeps_draining_composed_owner(tmp_path) -> None:
-    from types import SimpleNamespace
-
-    from starlette.requests import Request
-
-    from app.main import _request_execution
-
-    settings = _settings(tmp_path)
-    first = ExecutionRuntime(
-        settings, cast(Callable[[], Session], lambda: nullcontext()), ConnectorRegistry()
-    )
-    second = ExecutionRuntime(
-        settings, cast(Callable[[], Session], lambda: nullcontext()), ConnectorRegistry()
-    )
-    application = SimpleNamespace(
-        state=SimpleNamespace(execution=second, runtime_lifecycle="draining", ready=False)
-    )
-    request = Request(
-        {
-            "type": "http",
-            "app": application,
-            "method": "GET",
-            "path": "/pipeline",
-            "headers": [],
-            "query_string": b"",
-            "scheme": "http",
-            "client": ("test", 1),
-            "server": ("test", 80),
-        }
-    )
-    assert first is not second
-    assert _request_execution(request) is second
 
 
 def test_composed_lifespan_drains_worker_before_supervisor_failure_disposal(

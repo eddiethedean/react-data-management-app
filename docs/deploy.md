@@ -6,7 +6,9 @@ Choose one of the two supported paths:
 - **Connect** for the persistent PostgreSQL-backed application.
 
 Both deployment paths use real provider connections and PostgreSQL. SQLite and demo-only fixtures
-are for local development and tests only.
+are for local development and tests only. Build the React bundle with `npm ci && npm run build`
+before packaging. The wheel and app image include the built assets, and FastAPI serves them in
+production.
 
 Before deploying, review the [production security gate](../SECURITY.md#production-security-gate) and
 [configuration reference](configuration.md).
@@ -36,16 +38,44 @@ versions. Change or remove any old `=2` override; redeployment preserves environ
 See the [runtime runbook](runbooks/pipeline-worker.md#database-audit-volume) for rollout and verification.
 Application `LOG_LEVEL` does not control database auditing.
 
+## Switch the frontend
+
+Run the operator commands with the same database settings as the deployment.
+
+```bash
+python -m app submissions pause
+python -m app submissions status
+```
+
+The database records the pause for all instances. New transfer and diagnostic submissions stop at
+the queue boundary. Existing runs, diagnostic child work, status reads, and safe replays continue.
+Wait until the status command shows zero queued or active transfers and zero active diagnostic suites
+before restarting. Check the existing run history for reconciliation and cleanup holds.
+
+Deploy the React-only bundle through your normal release process. Reopen existing run and suite
+history and verify readiness, mounted sign-in, and sign-out. If rollback is required, redeploy the
+previous verified application package. Then run:
+
+```bash
+python -m app submissions resume
+```
+
+Run `make connect-smoke` with a Connect license to check the packaged React shell, mounted assets,
+credentials, session refresh, and logout. The licensed `make workbench-test` suite covers React
+sign-in and reload through the session mount and the legacy proxy entry point.
+
 ## Workbench
 
 Use this path for a live, single-session Workbench deployment. Create the environment file and
-install the app:
+install the app and build its React frontend:
 
 ```bash
-cd /path/to/user-token-management-app
+cd /path/to/react-data-management-app
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
+npm ci
+npm run build
 test -f .env || cp .env.example .env
 chmod 600 .env
 ```
@@ -94,11 +124,13 @@ the Workbench session stops the deployment.
 Run these commands from the checkout that will be published:
 
 ```bash
-cd /path/to/user-token-management-app
+cd /path/to/react-data-management-app
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e . rsconnect-python
+npm ci
+npm run build
 python -m pip check
 ```
 
@@ -210,7 +242,7 @@ rsconnect deploy fastapi \
   -E PIPELINE_ALLOWED_HTTPS_HOSTS \
   --exclude '.env' \
   --exclude '.venv' \
-  --exclude '.hedron/build' \
+  --exclude 'node_modules' \
   --exclude '**/__pycache__/*' \
   --exclude '**/*.db' \
   --exclude '**/*.sqlite3' \
@@ -261,7 +293,7 @@ rsconnect deploy fastapi \
   --entrypoint app.main:app \
   --exclude '.env' \
   --exclude '.venv' \
-  --exclude '.hedron/build' \
+  --exclude 'node_modules' \
   --exclude '**/__pycache__/*' \
   --exclude '**/*.db' \
   --exclude '**/*.sqlite3' \

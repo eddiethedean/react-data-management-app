@@ -25,8 +25,7 @@ dependencies = [
     { name = "databricks-sql-connector" },
     { name = "email-validator" },
     { name = "fastapi" },
-    { name = "hedron" },
-    { name = "hedron-posit" },
+    { name = "fastapi-workbench" },
     { name = "httpx2" },
     { name = "polars" },
     { name = "psycopg", extra = ["binary"] },
@@ -65,8 +64,7 @@ requires-dist = [
     { name = "databricks-sql-connector", specifier = ">=4.6.0" },
     { name = "email-validator", specifier = ">=2.0.0" },
     { name = "fastapi", specifier = ">=0.133.0" },
-    { name = "hedron", specifier = ">=1.1.1,<2" },
-    { name = "hedron-posit", specifier = ">=1.0.10,<2" },
+    { name = "fastapi-workbench", specifier = ">=1.0.11,<2" },
     { name = "httpx2", specifier = ">=2.9.1" },
     { name = "markdown-it-py", marker = "extra == 'dev'", specifier = ">=4" },
     { name = "minilake", marker = "extra == 'dev'", specifier = "==1.8.0" },
@@ -949,53 +947,6 @@ wheels = [
 ]
 
 [[package]]
-name = "hedron"
-version = "1.1.3"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "fastapi" },
-    { name = "hedron-core" },
-    { name = "itsdangerous" },
-    { name = "packaging" },
-    { name = "pydantic" },
-    { name = "python-multipart" },
-    { name = "starlette" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/07/18/0bede3f9a1b9b80ef86e6d9ffddc90b74168122ba154407f3b28358e2af6/hedron-1.1.3.tar.gz", hash = "sha256:fb167d1f6c035789fc93f23834e8f0ef5d24088ad230033dd6e64432151e95f0", size = 343442, upload-time = "2026-09-28T18:45:32.17Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b7/e2/30ded0c734c0869996a821f59cafa4c53243bd71901d31f6b03a31960196/hedron-1.1.3-py3-none-any.whl", hash = "sha256:2484f6957d7201d92649c87d76e793a11b4a9e225b26be4cee82118fbec6b20d", size = 414461, upload-time = "2026-09-28T18:45:30.605Z" },
-]
-
-[[package]]
-name = "hedron-core"
-version = "1.1.3"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "packaging" },
-    { name = "pydantic" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/00/9c/6390934759dea117581c78ef89abab7267dfd682c6ad19f56052958a1d81/hedron_core-1.1.3.tar.gz", hash = "sha256:8cc45aa02a4c3823a502f022154b2c0cb7cdc8b964804ab67b08301d6286439e", size = 595303, upload-time = "2026-09-28T18:45:29.491Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/da/d9/d7352a434a45a4cd9ecba72354c9483eafc0bbb7b6814aa7629d3c126b19/hedron_core-1.1.3-py3-none-any.whl", hash = "sha256:05b3f86afa45a8a6c3fecbd281e35ce9ec4373ad5a13b68aea9e1df3864d005e", size = 715158, upload-time = "2026-09-28T18:45:28.154Z" },
-]
-
-[[package]]
-name = "hedron-posit"
-version = "1.0.11"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "fastapi-workbench" },
-    { name = "hedron" },
-    { name = "starlette" },
-    { name = "uvicorn", extra = ["standard"] },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/19/9c/bb9af11980b8b74c3f487b1925ebcfafcac6cf61e80481e9ac13882b1b4f/hedron_posit-1.0.11.tar.gz", hash = "sha256:78eaa8c2dbe6755237f877c57a2a31a61c1a2d73abe95fffd17e0c1f50c5b557", size = 32718, upload-time = "2026-09-25T20:23:35.462Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/e2/e7/f657c1d45629868e15744b48cd9f7e68319c67488b40415bb59151383156/hedron_posit-1.0.11-py3-none-any.whl", hash = "sha256:c3bb461743f7d2146b8ea363f5ca9552be8500b4c77040084572c7822a083534", size = 37288, upload-time = "2026-09-25T20:23:34.42Z" },
-]
-
-[[package]]
 name = "httpcore"
 version = "1.0.9"
 source = { registry = "https://pypi.org/simple" }
@@ -1121,15 +1072,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/72/34/14ca021ce8e5dfedc35312d08ba8bf51fdd999c576889fc2c24cb97f4f10/iniconfig-2.3.0.tar.gz", hash = "sha256:c76315c77db068650d49c5b56314774a7804df16fee4402c1f19d6d15d8c4730", size = 20503, upload-time = "2025-10-18T21:55:43.219Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cb/b1/3846dd7f199d53cb17f49cba7e651e9ce294d8497c8c150530ed11865bb8/iniconfig-2.3.0-py3-none-any.whl", hash = "sha256:f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12", size = 7484, upload-time = "2025-10-18T21:55:41.639Z" },
-]
-
-[[package]]
-name = "itsdangerous"
-version = "2.2.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/9c/cb/8ac0172223afbccb63986cc25049b154ecfb5e85932587206f42317be31d/itsdangerous-2.2.0.tar.gz", hash = "sha256:e0050c0b7da1eea53ffaf149c0cfbb5c6e2e2b69c4bef22c81fa6eb73e5f6173", size = 54410, upload-time = "2024-04-16T21:28:15.614Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/04/96/92447566d16df59b2a776c0fb82dbc4d9e07cd95062562af01e408583fc4/itsdangerous-2.2.0-py3-none-any.whl", hash = "sha256:c6242fc49e35958c8b15141343aa660db5fc54d4f13a1db01a3f5891b98700ef", size = 16234, upload-time = "2024-04-16T21:28:14.499Z" },
 ]
 
 [[package]]

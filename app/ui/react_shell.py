@@ -1,0 +1,72 @@
+"""Mount-aware HTML shell for the bundled React frontend."""
+
+from __future__ import annotations
+
+import html
+import json
+from pathlib import Path
+
+from fastapi import Request, Response, status
+from starlette._utils import get_route_path
+
+from app.infrastructure.http_mount import mounted_path
+
+_REACT_PATHS = {
+    "/",
+    "/login",
+    "/register",
+    "/password/forgot",
+    "/password/reset",
+    "/registration/verify",
+    "/invitations/accept",
+    "/pipeline",
+    "/profile",
+    "/security",
+    "/admin/users",
+    "/admin/audit",
+    "/admin/diagnostics",
+}
+
+
+def should_serve_react(request: Request) -> bool:
+    if request.method not in {"GET", "HEAD"}:
+        return False
+    path = get_route_path(request.scope).rstrip("/") or "/"
+    return path in _REACT_PATHS
+
+
+def react_shell_response(request: Request) -> Response:
+    root = Path(__file__).resolve().parents[1] / "static" / "react"
+    manifest_path = root / "react-assets.json"
+    if not manifest_path.exists():
+        return Response(
+            "The React frontend bundle is missing. Build the frontend with `npm run build`.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            media_type="text/plain",
+            headers={"Cache-Control": "no-store"},
+        )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        entry = manifest["index.html"]
+        script = mounted_path(request, f"/assets/react/{entry['file']}")
+        styles = [mounted_path(request, f"/assets/react/{path}") for path in entry.get("css", [])]
+    except (OSError, KeyError, TypeError, ValueError):
+        return Response(
+            "The React frontend bundle is invalid.", status_code=503, media_type="text/plain"
+        )
+    mount = mounted_path(request, "/").rstrip("/")
+    page_path = get_route_path(request.scope).rstrip("/") or "/"
+    title = html.escape(getattr(request.app.state.settings, "app_name", "Data Mover"), quote=True)
+    links = "".join(
+        f'<link rel="stylesheet" href="{html.escape(url, quote=True)}">' for url in styles
+    )
+    document = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<meta name="app-mount" content="{html.escape(mount, quote=True)}">'
+        f'<meta name="app-page-path" content="{html.escape(page_path, quote=True)}">'
+        f'<meta name="api-base" content="{html.escape(mounted_path(request, "/api/ui/v1"), quote=True)}">'
+        f'<meta name="theme-color" content="#111b2b"><title>{title}</title>{links}</head>'
+        f'<body><div id="root"></div><script type="module" src="{html.escape(script, quote=True)}"></script></body></html>'
+    )
+    return Response(document, media_type="text/html", headers={"Cache-Control": "no-store"})

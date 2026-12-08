@@ -316,6 +316,12 @@ def postgres_table(schema: str, table: str) -> PostgresTableLocator:
     return PostgresTableLocator.model_validate({"schema": schema, "table": table})
 
 
+def databricks_namespace_key(workspace_id: str, catalog: str, schema_name: str) -> str:
+    return json.dumps(
+        [workspace_id, catalog, schema_name], ensure_ascii=False, separators=(",", ":")
+    )
+
+
 def databricks_workspace_id(workspace_url: str) -> str:
     """Hash a canonical workspace host so review keys do not retain the URL."""
 

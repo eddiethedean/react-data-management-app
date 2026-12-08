@@ -1,9 +1,7 @@
-# Prefer the repository virtualenv when one exists. This prevents a globally
-# installed Hedron version from being used accidentally for local checks.
+# Prefer the repository virtualenv when one exists.
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python)
-POSIT_CLI ?= $(if $(wildcard $(dir $(PYTHON))hedron-posit),$(dir $(PYTHON))hedron-posit,hedron-posit)
 
-.PHONY: check format format-check lint typecheck test test-file docs-check skylos demo demo-check browser-check databricks-tools databricks-check hedron-check hedron-build hedron-security-check posit-check migrate install serve create-admin schema-status workbench-up workbench-down workbench-test workbench-logs connect-smoke
+.PHONY: check format format-check lint typecheck test test-file docs-check skylos demo demo-check browser-check databricks-tools databricks-check migrate install serve frontend-build frontend-dev create-admin schema-status workbench-up workbench-down workbench-test workbench-logs connect-smoke
 
 install:
 	uv sync --locked --extra dev
@@ -14,13 +12,17 @@ migrate:
 schema-status:
 	$(PYTHON) -m app schema-status
 
-serve:
+frontend-build:
+	npm ci
+	npm run build
+
+frontend-dev:
+	npm run dev
+
+serve: frontend-build
 	$(PYTHON) -m app serve --reload
 
-# Rebuild Hedron's fingerprinted assets before the demo starts.  The generated
-# manifest carries the selected Folio theme tokens; reusing an older manifest
-# can otherwise override the native Folio defaults with stale palette values.
-demo: hedron-build
+demo: frontend-build
 	bash scripts/run-demo.sh
 
 create-admin:
@@ -59,9 +61,7 @@ docs-check:
 skylos:
 	uvx --from skylos==5.8.0 skylos . -a --no-upload
 
-check: lint format-check typecheck docs-check
-	$(MAKE) hedron-check
-	$(MAKE) posit-check
+check: frontend-build lint format-check typecheck docs-check
 	$(MAKE) test
 	$(MAKE) demo-check
 	$(MAKE) browser-check
@@ -77,19 +77,6 @@ databricks-tools:
 
 databricks-check: databricks-tools
 	DATABRICKS_TEST_TOOLS_REQUIRED=1 $(PYTHON) -m pytest -n auto tests/test_databricks_*.py
-
-hedron-check:
-	$(PYTHON) -m hedron --app app.main:app check --severity warning
-
-hedron-security-check:
-	mkdir -p .hedron
-	$(PYTHON) -m hedron security-check --policy strict --format sarif > .hedron/security-report.sarif
-
-posit-check:
-	$(POSIT_CLI) check --matrix
-
-hedron-build:
-	$(PYTHON) -m hedron build
 
 # Posit Workbench Docker integration (requires PWB_LICENSE in .env).
 # Prefer `make workbench-down` over docker kill so license-key slots can deactivate.

@@ -50,13 +50,13 @@ Markers and source data are synthetic. See [capture provenance](../screenshots/s
 
 ## Acceptance criteria and implementation
 
-- Hash and Remove choices are rendered per metadata finding by [pipeline.py](../../app/ui/routes/pipeline.py).
-- Actions are validated, source-bound, and saved with the pipeline by [pipeline_preview.py](../../app/ui/routes/pipeline_preview.py) and [pipeline_save.py](../../app/ui/routes/pipeline_save.py).
+- Hash and Remove choices are rendered per metadata finding by [pipeline.py](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py).
+- Actions are validated, source-bound, and saved with the pipeline by [pipeline_preview.py](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline_preview.py) and [pipeline_save.py](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline_save.py).
 - Unresolved decisions block the run before destination writes in [transfer_engine.py](../../app/services/transfer_engine.py).
 
 ## Related implementation
 
-[Pre-run review](../../app/ui/routes/pipeline.py) · [Preview action validation](../../app/ui/routes/pipeline_preview.py) · [Pipeline save](../../app/ui/routes/pipeline_save.py) · [Transformation engine](../../app/services/transfer_engine.py)
+[Pre-run review](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py) · [Preview action validation](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline_preview.py) · [Pipeline save](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline_save.py) · [Transformation engine](../../app/services/transfer_engine.py)
 
 
 ## Related Jira tasks

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 
 import httpx2
 import pytest
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Page, Route, expect, sync_playwright
 
 from tests.test_integration_system import (
     ISOLATED_CLI,
@@ -104,585 +104,192 @@ def demo_server(tmp_path):
                 server.wait(timeout=10)
 
 
-def test_desktop_connection_diagnostics_and_transfer(demo_server, tmp_path) -> None:
-    """Verify actual swaps, visibility controls, layout, reports, and transfer progress."""
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        context = browser.new_context(viewport={"width": 1440, "height": 1000})
-        context.grant_permissions(["clipboard-read", "clipboard-write"], origin=demo_server)
-        page = context.new_page()
-        page.set_default_timeout(15000)
-        errors: list[str] = []
-        failed_responses: list[int] = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
-        page.on(
-            "response",
-            lambda response: (
-                failed_responses.append(response.status) if response.status >= 500 else None
-            ),
+def _react_login(page: Page, demo_server: str) -> None:
+    page.set_default_timeout(10000)
+    page.goto(f"{demo_server}/pipeline")
+    page.get_by_label("Email address").fill("admin@example.gov")
+    page.get_by_label("Password").fill(SYSTEM_PASSWORD)
+    page.get_by_role("button", name="Sign in").click()
+    expect(page.get_by_role("heading", name="Pipelines", exact=True)).to_be_visible()
+
+
+def test_react_desktop_discards_review_for_previous_source(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.get_by_role("button", name="New pipeline").click()
+
+        source = page.locator(".route-card").first
+        provider = source.get_by_label("Provider")
+        provider.select_option("postgres")
+        source.get_by_role("button", name="Load Schema").click()
+        source.get_by_label("Schema").select_option("public")
+        table = source.get_by_label("Table")
+        table.select_option("asset_inventory")
+        table.select_option("")
+        expect(table).to_have_value("")
+        review = source.get_by_role("button", name="Review source schema")
+        expect(review).to_be_disabled()
+        table.select_option("asset_inventory")
+
+        held: list[Route] = []
+        scan_url = "**/api/ui/v1/catalog/postgres/scan"
+        page.route(scan_url, lambda route: held.append(route), times=1)
+        with page.expect_request(scan_url):
+            review.click()
+        expect(source.get_by_role("button", name="Reviewing…")).to_be_disabled()
+        provider.select_option("databricks")
+        expect(review).to_be_disabled()
+
+        with page.expect_request_finished(
+            lambda request: request.url.endswith("/catalog/postgres/scan")
+        ):
+            held[0].fulfill(
+                json={"items": [{"detector": "review_fixture", "column": "old_column", "count": 1}]}
+            )
+        # Let the browser process the scan payload and any resulting React render.
+        page.evaluate(
+            "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
         )
-        try:
-            page.goto(demo_server + "/login")
-            page.locator("[name=email]").fill("admin@example.gov")
-            page.locator("[name=password]").fill(SYSTEM_PASSWORD)
-            page.get_by_role("button", name="Continue to workspace").click()
-            page.wait_for_url(lambda url: not url.endswith("/login"))
-            page.goto(demo_server + "/security")
-            # Capture current administrator documentation views only from the isolated demo.
-            assert (
-                "Transfers are simulated" in page.locator("footer.hedron-app-footer").inner_text()
-            )
-            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
-                context.add_cookies(
-                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
-                )
-                page.set_viewport_size({"width": width, "height": height})
-                page.reload()
-                expect(page.locator("html")).to_have_attribute("data-theme", theme)
-                assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
-                for provider in ("mss", "mcscop", "postgres", "databricks"):
-                    card = page.locator(f"#secret-slot-{provider}")
-                    expect(card.locator("input[data-credential-reveal-input]")).to_have_value("")
-                    expect(card.locator("[data-credential-reveal-entered]")).to_be_disabled()
-                    if provider in {"mss", "mcscop"}:
-                        profile = card.locator("[name=ca_profile]").bounding_box()
-                        date = card.locator("[name=token_expires_at]").bounding_box()
-                        assert profile and date and abs(profile["y"] - date["y"]) <= 3
-                expect(
-                    page.get_by_text(
-                        "Saved values stay hidden; enter only the fields you want to change."
-                    ).first
-                ).to_be_visible()
-                suffix = "" if theme == "dark" else "-light"
-                page.screenshot(
-                    path=str(tmp_path / f"connection-credentials{suffix}.jpg"),
-                    full_page=True,
-                    type="jpeg",
-                    quality=92,
-                    animations="disabled",
-                )
-                page.goto(demo_server + "/admin/diagnostics")
-                expect(
-                    page.get_by_text(
-                        "If your Databricks connection allows automatic startup", exact=False
-                    )
-                ).to_be_visible()
-                expect(page.get_by_text("Preview an approved diagnostic target")).to_be_visible()
-                assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
-                page.screenshot(
-                    path=str(tmp_path / f"live-diagnostics{suffix}.jpg"),
-                    full_page=True,
-                    type="jpeg",
-                    quality=92,
-                    animations="disabled",
-                )
-                page.goto(demo_server + "/security")
-            card = page.locator("#secret-slot-postgres")
-            card.locator("[name=sslmode]").select_option("verify-full")
-            card.locator("[name=connect_timeout]").fill("30")
-            with page.expect_response(
-                lambda r: (
-                    r.request.method == "POST" and r.url.endswith("/security/secrets/postgres")
-                )
-            ) as rejected:
-                card.get_by_role("button", name="Save changes", exact=True).click()
-            assert rejected.value.status == 400
-            expect(
-                card.get_by_text(
-                    "Changing the connection server or TLS trust settings", exact=False
-                ).first
-            ).to_be_visible()
-            expect(card.locator("[name=sslmode]")).to_have_value("verify-full")
-            expect(card.locator("[name=connect_timeout]")).to_have_value("30")
-            password = card.locator("[name=password]")
-            toggle = card.locator("#postgres-password-visibility")
-            expect(password).to_have_value("")
-            expect(toggle).to_be_disabled()
-            password.fill("synthetic-browser-password")
-            expect(toggle).to_be_enabled()
-            toggle.click()
-            expect(password).to_have_attribute("type", "text")
-            password.fill("")
-            expect(password).to_have_attribute("type", "password")
-            expect(toggle).to_be_disabled()
-            password.fill("fake-postgres-password-for-demo-only")
-            with page.expect_response(
-                lambda r: (
-                    r.request.method == "POST" and r.url.endswith("/security/secrets/postgres")
-                )
-            ) as corrected:
-                card.get_by_role("button", name="Save changes", exact=True).click()
-            assert corrected.value.status == 200
-            expect(password).to_have_value("")
-            foundry = page.locator("#secret-slot-mss")
-            foundry.locator("[name=token_expires_at]").fill("2035-01-02T12:00")
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/security/secrets/mss")
-            ) as expiry:
-                foundry.get_by_role("button", name="Save changes", exact=True).click()
-            assert expiry.value.status == 200
-            expect(foundry.get_by_text("Clear entered expiry", exact=True)).to_be_visible()
-            profile = foundry.locator("[name=ca_profile]").bounding_box()
-            date = foundry.locator("[name=token_expires_at]").bounding_box()
-            assert profile and date and abs(profile["y"] - date["y"]) <= 3
-            page.goto(demo_server + "/admin/diagnostics")
-            page.get_by_role("button", name="Run connection checks").click()
-            expect(page.locator("#diagnostic-announcement")).to_contain_text(
-                "Connection checks succeeded", timeout=15000
-            )
-            expect(page.get_by_role("button", name="Run connection checks")).to_be_enabled()
-            preview = page.get_by_role("textbox", name="Support report preview")
-            expect(preview).to_be_visible()
-            expect(preview).to_have_attribute("readonly", "")
-            canonical_report = preview.input_value()
-            assert canonical_report.endswith("\n")
-            assert "Report format: report-v1" in canonical_report
-            assert "Mode: demo" in canonical_report and "Run status: succeeded" in canonical_report
-            assert "Fixture: not applicable (no linked transfer)" in canonical_report
-            copy = page.get_by_role("button", name="Copy report")
-            expect(copy).to_be_visible()
-            copy.click()
-            expect(page.get_by_role("button", name="Report copied")).to_be_visible()
-            assert page.evaluate("navigator.clipboard.readText()") == canonical_report
-            with page.expect_download() as downloaded:
-                page.get_by_role("link", name="Download report").click()
-            assert downloaded.value.suggested_filename == "data-mover-readiness-report.txt"
-            assert downloaded.value.path().read_bytes() == canonical_report.encode("utf-8")
-            report_url = page.url
-            # Simulate denied clipboard access; the browser must select the existing preview.
-            page.reload()
-            expect(preview).to_have_value(canonical_report)
-            page.evaluate(
-                "Object.defineProperty(navigator, 'clipboard', {configurable:true,value:{writeText:() => Promise.reject(new DOMException('Denied', 'NotAllowedError'))}})"
-            )
-            page.get_by_role("button", name="Copy report").click()
-            expect(page.locator("#diagnostic-announcement")).to_contain_text(
-                "Clipboard access is unavailable"
-            )
-            expect(preview).to_be_focused()
-            assert preview.evaluate(
-                "(el) => el.selectionStart === 0 && el.selectionEnd === el.value.length"
-            )
-            assert preview.input_value() == canonical_report
-            # Both desktop themes preserve the exact selectable text and layout.
-            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
-                context.add_cookies(
-                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
-                )
-                page.set_viewport_size({"width": width, "height": height})
-                page.goto(report_url)
-                expect(page.locator("html")).to_have_attribute("data-theme", theme)
-                expect(preview).to_have_value(canonical_report)
-                assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
-                assert page.locator("#diagnostic-report-fallback").count() == 1
-            no_js = browser.new_context(
-                java_script_enabled=False,
-                storage_state=context.storage_state(),
-                viewport={"width": 1280, "height": 900},
-            )
-            try:
-                native = no_js.new_page()
-                native.goto(report_url)
-                native_preview = native.get_by_role("textbox", name="Support report preview")
-                expect(native_preview).to_be_visible()
-                expect(native_preview).to_have_value(canonical_report)
-                with native.expect_download() as native_download:
-                    native.get_by_role("link", name="Download report").click()
-                assert native_download.value.path().read_bytes() == canonical_report.encode("utf-8")
-            finally:
-                no_js.close()
-            page.goto(demo_server + "/pipeline?configure=true")
-            expect(page.get_by_text("Source route", exact=True)).to_be_visible()
-            page.locator("[name=pipeline_name]").fill("Browser regression route")
-
-            def choose(name: str, value: str) -> None:
-                control = page.locator(f"[name={name}]")
-                if control.input_value() == value:
-                    return
-                with page.expect_response(
-                    lambda r: r.request.method == "POST" and r.url.endswith("/pipeline/preview")
-                ) as preview:
-                    if control.evaluate("(element) => element.tagName") == "SELECT":
-                        control.select_option(value)
-                    else:
-                        control.fill(value)
-                        control.press("Tab")
-                assert preview.value.status == 200
-                page.locator(".htmx-request").first.wait_for(state="hidden")
-                expect(control).to_have_value(value)
-
-            choose("source_provider", "mss")
-            expect(page.locator("input[name=source_schema]")).to_be_visible()
-            choose("source_schema", "ri.foundry.main.dataset.demo-operations")
-            choose("source_table", "mission_orders.parquet")
-            choose("destination_provider", "postgres")
-            choose("destination_schema", "public")
-            choose("destination_table", "mission_orders")
-            choose("write_mode", "append")
-            page.get_by_role("button", name="Save and Run", exact=True).click()
-            expect(page.locator("#pipeline-run-monitor")).to_contain_text(
-                "Transfer succeeded.", timeout=45000
-            )
-            old_run_id = page.evaluate("new URL(location.href).searchParams.get('run_id')")
-            assert old_run_id
-            # A completed run must not steal focus from an explicit new route.
-            page.goto(demo_server + "/pipeline")
-            page.get_by_role("tab", name="Route setup").click()
-            page.get_by_role("button", name="Configure route").click()
-            expect(page.get_by_role("tab", name="Route setup")).to_have_attribute(
-                "aria-selected", "true"
-            )
-            expect(page.locator("#pipeline-form")).to_be_visible()
-            workflow = page.locator("#pipeline-workflow-status")
-            expect(workflow).to_contain_text("In progress")
-            expect(workflow).to_contain_text("Next")
-            expect(workflow).not_to_contain_text("Succeeded")
-            # A real late status fragment from the old run must not restore its summary.
-            page.evaluate(
-                "(url) => htmx.ajax('GET', url, {target: '#pipeline-run-monitor', swap: 'outerHTML'})",
-                f"/pipeline/runs/{old_run_id}/status",
-            )
-            expect(workflow).to_have_attribute("data-new-route", "true")
-            expect(workflow).not_to_contain_text("Succeeded")
-            page.screenshot(path=str(tmp_path / "configure-after-transfer.png"), full_page=True)
-
-            # Correcting a rejected CSV replaces its earlier transient notification.
-            choose("source_provider", "csv")
-            csv_scope = page.locator('#hedron-toast [data-toast-scope="csv-inspection"]')
-            page.locator('input[name="csv_file"]').set_input_files(
-                {"name": "bad.csv", "mimeType": "text/csv", "buffer": b"id,id\n1,2\n"}
-            )
-            expect(csv_scope).to_contain_text("column names must be unique")
-            expect(page.locator("#pipeline-csv-upload-state")).to_contain_text("Scan failed")
-            page.locator(".htmx-request, .htmx-settling").first.wait_for(state="hidden")
-            page.locator('input[name="csv_file"]').set_input_files(
-                {"name": "corrected.csv", "mimeType": "text/csv", "buffer": b"id,label\n1,alpha\n"}
-            )
-            expect(csv_scope).to_have_count(1)
-            expect(csv_scope).to_contain_text("Scanned corrected.csv")
-            expect(page.locator("#hedron-toast")).not_to_contain_text("column names must be unique")
-            expect(page.locator("#pipeline-csv-upload-state")).to_contain_text("Scan complete")
-            expect(
-                page.get_by_text("Source and destination connections are ready.", exact=False)
-            ).to_be_visible()
-            page.locator(".htmx-request, .htmx-settling").first.wait_for(state="hidden")
-            page.screenshot(path=str(tmp_path / "csv-corrected-feedback.png"), full_page=True)
-
-            # Rapid health checks identify the provider while replacing only
-            # the previous health-check toast, not other independent feedback.
-            page.goto(demo_server + "/security")
-            page.get_by_role("tab", name="Status", exact=True).click()
-            health_scope = page.locator('#hedron-toast [data-toast-scope^="connection-health:"]')
-            for i, provider in enumerate(("MSS", "MCS-COP", "PostgreSQL", "Databricks")):
-                page.get_by_role("button", name="Test connection", exact=True).nth(i).click()
-                expect(health_scope).to_have_count(1)
-                expect(health_scope).to_contain_text(provider + ": Connection is ready.")
-                page.locator(".htmx-request, .htmx-settling").first.wait_for(state="hidden")
-            page.screenshot(path=str(tmp_path / "connection-health-feedback.png"), full_page=True)
-            expect(health_scope).to_have_count(0, timeout=6000)
-            # An incomplete MSS check is independent of the next Databricks result.
-            page.get_by_role("tab", name="Credentials", exact=True).click()
-            mss = page.locator("#secret-slot-mss")
-            mss.locator('[name="clear_dataset_rid"]').check()
-            mss.get_by_role("button", name="Save changes", exact=True).click()
-            page.locator(".htmx-request, .htmx-settling").first.wait_for(state="hidden")
-            page.get_by_role("tab", name="Status", exact=True).click()
-            page.locator("#test-connection-mss").click()
-            warning = page.locator('[data-toast-scope="connection-health:mss"]')
-            expect(warning).to_contain_text("MSS:")
-            expect(warning).to_have_class(re.compile("hedron-toast-warning"))
-            page.locator(".htmx-request, .htmx-settling").first.wait_for(state="hidden")
-            page.locator("#test-connection-databricks").click()
-            expect(
-                page.locator('[data-toast-scope="connection-health:databricks"]')
-            ).to_contain_text("Databricks: Connection is ready.")
-            expect(warning).to_be_visible()
-            page.screenshot(
-                path=str(tmp_path / "connection-independent-feedback.png"), full_page=True
-            )
-            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
-                context.add_cookies(
-                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
-                )
-                page.set_viewport_size({"width": width, "height": height})
-                page.goto(demo_server + "/admin/users")
-                own_row = page.get_by_role("row").filter(has_text="admin@example.gov")
-                expect(own_row.get_by_text("Current account", exact=True)).to_be_visible()
-                expect(own_row.get_by_role("button", name="Disable")).to_have_count(0)
-                assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
-                suffix = "" if theme == "dark" else "-light"
-                page.screenshot(
-                    path=str(tmp_path / f"team{suffix}.jpg"),
-                    full_page=True,
-                    type="jpeg",
-                    quality=92,
-                    animations="disabled",
-                )
-
-            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
-                context.add_cookies(
-                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
-                )
-                page.set_viewport_size({"width": width, "height": height})
-                page.goto(
-                    demo_server + "/admin/audit?event_type=pipeline.run.completed&outcome=success"
-                )
-                expect(page.locator("#audit-results-region")).to_contain_text(
-                    "pipeline.run.completed"
-                )
-                expect(page.get_by_text("Errors only", exact=True)).to_be_visible()
-                assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
-                suffix = "" if theme == "dark" else "-light"
-                page.screenshot(
-                    path=str(tmp_path / f"audit-activity{suffix}.jpg"),
-                    full_page=True,
-                    type="jpeg",
-                    quality=92,
-                    animations="disabled",
-                )
-            assert not errors, errors
-            assert not failed_responses, failed_responses
-        except Exception:
-            # Do not capture a page with a credential typed into a visible input.
-            for field in page.locator("input[data-credential-reveal-input]").all():
-                field.fill("")
-            page.screenshot(path=str(tmp_path / "desktop-failure.png"), full_page=True)
-            raise
-        finally:
-            browser.close()
+        expect(
+            page.get_by_role("heading", name="Schema and sensitive-data findings")
+        ).to_have_count(0)
+        expect(provider).to_have_value("databricks")
 
 
-def test_desktop_smoke_transfer(demo_server, tmp_path):
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        context = browser.new_context(viewport={"width": 1440, "height": 1000})
-        context.grant_permissions(["clipboard-read", "clipboard-write"], origin=demo_server)
-        page = context.new_page()
-        try:
-            page.goto(demo_server + "/login")
-            page.locator("[name=email]").fill("admin@example.gov")
-            page.locator("[name=password]").fill(SYSTEM_PASSWORD)
-            page.get_by_role("button", name="Continue to workspace").click()
-            page.wait_for_url(lambda url: not url.endswith("/login"))
-            page.goto(demo_server + "/admin/diagnostics")
-            page.get_by_role("button", name="Create preview").click()
-            expect(page.get_by_role("button", name="Accept this preview")).to_be_visible()
-            page.get_by_role("button", name="Accept this preview").click()
-            launch = page.get_by_role("button", name="Run CSV to PostgreSQL smoke transfer")
-            expect(launch).to_be_visible()
-            page.get_by_text("Preview an approved diagnostic target", exact=True).locator(
-                ".."
-            ).screenshot(path=str(tmp_path / "smoke-preview.png"), animations="disabled")
-            launch.click()
-            expect(page.locator("#diagnostic-announcement")).to_contain_text(
-                "Smoke transfer succeeded", timeout=30000
-            )
-            preview = page.get_by_role("textbox", name="Support report preview")
-            expect(preview).to_be_visible()
-            expect(page.get_by_text("Scratch cleanup: removed.", exact=True)).to_be_visible()
-            expect(
-                page.get_by_text(
-                    "Readback: verified · expected rows: 6 · observed rows: 6", exact=True
-                )
-            ).to_be_visible()
-            canonical = preview.input_value()
-            assert "Diagnostic readback: verified" in canonical
-            assert "expected rows: 6; observed destination rows: 6" in canonical
-            assert "resource state: removed" in canonical
-            with page.expect_download() as download:
-                page.get_by_role("link", name="Download report").click()
-            assert download.value.path().read_text() == canonical
-            page.get_by_role("button", name="Copy report").click()
-            assert page.evaluate("navigator.clipboard.readText()") == canonical
-            run_url = page.url
-            page.reload()
-            expect(preview).to_have_value(canonical)
-            assert page.url == run_url
-            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
-                context.add_cookies(
-                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
-                )
-                page.set_viewport_size({"width": width, "height": height})
-                page.reload()
-                expect(preview).to_be_visible()
-                assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
-                page.locator("#diagnostic-run").screenshot(
-                    path=str(tmp_path / f"smoke-result-{theme}.png"), animations="disabled"
-                )
-        finally:
-            browser.close()
+def test_react_desktop_transfer_stages_and_reopened_history(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(
+            viewport={"width": 1440, "height": 1000}, timezone_id="America/New_York"
+        )
+        _react_login(page, demo_server)
+        page.get_by_role("button", name="New pipeline").click()
+        page.get_by_label("Pipeline name").fill("Desktop CSV transfer")
+        source, destination = page.locator(".route-card").all()
+        source.get_by_label("Provider").select_option("csv")
+        source.locator("input[type=file]").set_input_files(
+            {
+                "name": "desktop.csv",
+                "mimeType": "text/csv",
+                "buffer": b"id,region\n1,west\n2,east\n",
+            }
+        )
+        source.get_by_role("button", name="Review source schema").click()
+        expect(
+            page.get_by_text("Review complete. No sensitive-data findings were detected.")
+        ).to_be_visible()
+
+        destination.get_by_label("Provider").select_option("postgres")
+        destination.get_by_role("button", name="Load Schema").click()
+        destination.get_by_label("Schema").select_option("public")
+        destination.get_by_label("Table").select_option("__new__")
+        destination.get_by_label("New table name").fill("desktop_react_transfer")
+        page.get_by_role("button", name="Save pipeline").click()
+
+        pipeline = page.get_by_role("row").filter(has_text="Desktop CSV transfer")
+        pipeline.get_by_role("button", name="Run", exact=True).click()
+        stages = page.get_by_role("list", name="Transfer stages")
+        expect(stages.locator('[aria-current="step"]')).to_be_visible()
+        monitor = page.locator(".run-panel")
+        expect(monitor.get_by_role("heading", name="succeeded", exact=True)).to_be_visible(
+            timeout=15000
+        )
+        expect(stages.locator('[data-state="complete"]')).to_have_count(5)
+        expect(monitor.locator(".metric").filter(has_text="Verification")).to_contain_text("Exact")
+        monitor.get_by_text("Run schema and row counts", exact=True).click()
+        expect(monitor.get_by_role("table", name="Source schema")).to_contain_text("region")
+        expect(monitor.get_by_role("table", name="Destination schema", exact=True)).to_contain_text(
+            "region"
+        )
+        expect(monitor.locator(".run-count-evidence")).to_contain_text("Observed change")
+
+        run_url = page.url
+        assert "run_id=" in run_url
+        history = page.get_by_role("heading", name="Recent transfers")
+        expect(history).to_be_visible()
+        held: list[Route] = []
+        page.route("**/api/ui/v1/pipelines", lambda route: held.append(route), times=1)
+
+        # A run can be restored before the separate saved pipeline list returns.
+        page.reload()
+        expect(monitor.get_by_role("heading", name="succeeded", exact=True)).to_be_visible()
+        expect(history).to_have_count(0)
+        held[0].continue_()
+        expect(history).to_be_visible()
+        expect(page.locator(".history-panel")).to_contain_text("Desktop CSV transfer")
+        assert page.url == run_url
+
+        run_id = run_url.split("run_id=", 1)[1]
+        wire_timestamp = page.request.get(f"{demo_server}/api/ui/v1/runs/{run_id}").json()["run"][
+            "queued_at"
+        ]
+        instant = datetime.fromisoformat(wire_timestamp)
+        assert instant.tzinfo == UTC
+        localized = page.evaluate("(time) => new Date(time).toLocaleString()", wire_timestamp)
+        expect(monitor.locator(".metric").filter(has_text="Queued")).to_contain_text(localized)
+
+        # Bookmarked URLs from the rollout still open the same React run.
+        run_detail = page.request.get(f"{demo_server}/api/ui/v1/runs/{run_id}").json()["run"]
+        page.goto(f"{run_url}&legacy=1")
+        expect(page.get_by_text("Run schema and row counts", exact=True)).to_be_visible()
+        page.goto(f"{demo_server}/pipeline?pipeline_id={run_detail['pipeline_id']}")
+        expect(history).to_be_visible()
+        expect(page.locator(".history-panel")).to_contain_text("Desktop CSV transfer")
+        page.goto(run_url)
+        expect(monitor.get_by_role("heading", name="succeeded", exact=True)).to_be_visible()
+
+        # A cancelled run uses its persisted outcome instead of the completion steps.
+        pipeline.get_by_role("button", name="Run", exact=True).click()
+        monitor.get_by_role("button", name="Request cancellation").click()
+        expect(monitor.get_by_role("heading", name="cancelled", exact=True)).to_be_visible(
+            timeout=15000
+        )
+        expect(stages).to_have_count(0)
+        expect(monitor.locator(".metric").filter(has_text="Verification")).to_contain_text(
+            "Not completed"
+        )
 
 
-def test_desktop_route_matrix(demo_server, tmp_path):
-    """Run a seeded policy with the actual admin preview, worker, and report UI."""
-    import os
-    from pathlib import Path
+def test_react_desktop_inline_audit_and_account_feedback(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(
+            viewport={"width": 1280, "height": 800}, user_agent="Chromium " + "desktop " * 40
+        )
+        _react_login(page, demo_server)
+        page.get_by_role("link", name="Manage connections").click()
+        expect(page.get_by_role("heading", name="Connections", exact=True)).to_be_visible()
+        expect(page).to_have_url(f"{demo_server}/security")
 
-    output = Path(os.environ.get("DATA_MOVER_MATRIX_CAPTURE_DIR", str(tmp_path)))
-    output.mkdir(parents=True, exist_ok=True)
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        context = browser.new_context(viewport={"width": 1440, "height": 1000})
-        context.grant_permissions(["clipboard-read", "clipboard-write"], origin=demo_server)
-        page = context.new_page()
-        try:
-            page.goto(demo_server + "/login")
-            page.locator("[name=email]").fill("admin@example.gov")
-            page.locator("[name=password]").fill(SYSTEM_PASSWORD)
-            page.get_by_role("button", name="Continue to workspace").click()
-            page.wait_for_url(lambda url: not url.endswith("/login"))
-            page.goto(demo_server + "/admin/diagnostics")
-            plan = page.locator("#diagnostic-matrix-setup")
-            expect(plan).to_be_visible()
-            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
-                context.add_cookies(
-                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
-                )
-                page.set_viewport_size({"width": width, "height": height})
-                page.reload()
-                expect(plan).to_be_visible()
-                suffix = "" if theme == "dark" else "-light"
-                page.screenshot(
-                    path=str(output / f"live-diagnostics{suffix}.jpg"),
-                    type="jpeg",
-                    quality=88,
-                    full_page=True,
-                    animations="disabled",
-                )
-            selection = page.locator("#diagnostic-matrix-selection")
-            reference = page.locator("#diagnostic-matrix-reference")
-            subset = plan.get_by_text("Optional: choose a smaller case subset")
-            subset.click()
-            append_case = plan.locator("[value='matrix.csv.postgres.append']")
-            expect(reference).to_be_hidden()
-            expect(append_case).to_be_disabled()
-            expect(plan.locator('input[name="case_ids"]:enabled')).to_have_count(4)
-            plan.screenshot(
-                path=str(output / "diagnostic-matrix-fanout-choices.png"), animations="disabled"
-            )
-            selection.select_option("remote")
-            expect(reference).to_be_visible()
-            reference.select_option("postgres")
-            expect(plan.locator('input[name="case_ids"]:enabled')).to_have_count(4)
-            expect(plan.locator("[value='matrix.mss.postgres.create']")).to_be_visible()
-            expect(append_case).to_be_disabled()
-            plan.screenshot(
-                path=str(output / "diagnostic-matrix-reference-choices.png"), animations="disabled"
-            )
-            selection.select_option("full")
-            expect(reference).to_be_hidden()
-            expect(append_case).to_be_enabled()
-            append_case.check()
-            selection.select_option("fanout")
-            expect(append_case).not_to_be_checked()
-            expect(append_case).to_be_disabled()
-            case_scope = page.locator("#diagnostic-matrix-case-scope")
-            expect(case_scope).to_have_value("subset")
-            assert case_scope.evaluate("(element) => !element.checkValidity()")
-            case_scope.select_option("all")
-            assert case_scope.evaluate("(element) => element.checkValidity()")
-            selection.select_option("full")
-            expect(plan.locator('input[name="case_ids"]:enabled')).to_have_count(55)
-            plan.locator("[value='matrix.csv.postgres.append']").check()
-            plan.locator("[value='matrix.csv.mss.replace']").check()
-            plan.get_by_role("button", name="Preview route matrix").click()
-            expect(plan.get_by_text("1 bound · 1 unavailable · 53 not selected")).to_be_visible()
-            expect(plan.get_by_text("Seed, verify, then write", exact=False)).to_be_visible()
-            plan.get_by_role("button", name="Accept route plan").click()
-            expect(plan.get_by_role("button", name="Run accepted route matrix")).to_be_visible()
-            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
-                context.add_cookies(
-                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
-                )
-                page.set_viewport_size({"width": width, "height": height})
-                page.reload()
-                expect(plan.get_by_role("button", name="Run accepted route matrix")).to_be_visible()
-                assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
-                plan.screenshot(
-                    path=str(output / f"diagnostic-matrix-preview-{theme}.png"),
-                    animations="disabled",
-                )
-            plan.get_by_role("button", name="Run accepted route matrix").click()
-            report = page.get_by_role("textbox", name="Support report preview")
-            expect(report).to_be_visible(timeout=45000)
-            canonical = report.input_value()
-            assert "Suite version: route-matrix-v1" in canonical
-            assert "matrix_seed_verified" in canonical
-            assert "matrix_transfer_verified" in canonical
-            assert "expected rows: 8; observed destination rows: 8" in canonical
-            assert "dm_diag_" not in canonical
-            assert "matrix.csv.mss.replace]: blocked" in canonical
-            with page.expect_download() as download:
-                page.get_by_role("link", name="Download report").click()
-            assert download.value.path().read_text() == canonical
-            page.get_by_role("button", name="Copy report").click()
-            assert page.evaluate("navigator.clipboard.readText()") == canonical
-            for width, height, theme in ((1440, 1000, "dark"), (1280, 900, "light")):
-                context.add_cookies(
-                    [{"name": "data_mover_color_mode", "value": theme, "url": demo_server}]
-                )
-                page.set_viewport_size({"width": width, "height": height})
-                page.reload()
-                expect(report).to_have_value(canonical)
-                assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
-                page.locator("#diagnostic-run").screenshot(
-                    path=str(output / f"diagnostic-matrix-result-{theme}.png"),
-                    animations="disabled",
-                )
-                page.locator("#diagnostic-checks").screenshot(
-                    path=str(output / f"diagnostic-matrix-checks-{theme}.png"),
-                    animations="disabled",
-                )
+        page.goto(f"{demo_server}/admin/audit")
+        event = page.get_by_role("row").filter(has=page.get_by_role("button", name="Details")).first
+        event.get_by_role("button", name="Details").press("Enter")
+        heading = event.locator("xpath=following-sibling::tr[1]").get_by_role(
+            "heading", name="Event details"
+        )
+        expect(heading).to_be_focused()
+        expect(heading).to_be_in_viewport()
+        expect(event.get_by_role("button", name="Close details")).to_have_attribute(
+            "aria-expanded", "true"
+        )
+        event.get_by_role("button", name="Close details").click()
+        expect(heading).to_have_count(0)
 
-            # The server independently validates the native form, even when
-            # JavaScript is unavailable, and preserves the compatible draft.
-            native = browser.new_context(
-                java_script_enabled=False,
-                storage_state=context.storage_state(),
-                viewport={"width": 1280, "height": 900},
-            )
-            try:
-                native_page = native.new_page()
-                native_page.goto(demo_server + "/admin/diagnostics")
-                native_plan = native_page.locator("#diagnostic-matrix-setup")
-                native_plan.get_by_text("Optional: choose a smaller case subset").click()
-                native_plan.locator("[value='matrix.csv.postgres.append']").check()
-                native_plan.locator("[value='matrix.csv.postgres.create']").check()
-                with native_page.expect_response(
-                    lambda r: (
-                        r.request.method == "POST"
-                        and r.url.endswith("/admin/diagnostics/matrix/preview")
-                    )
-                ) as rejected:
-                    native_plan.get_by_role("button", name="Preview route matrix").click()
-                assert rejected.value.status == 303
-                native_page.wait_for_url(lambda url: "/admin/diagnostics?matrix_draft=" in url)
-                ref = rejected.value.headers["x-support-reference"]
-                expect(native_page.locator("#side-nav")).to_be_visible()
-                expect(native_plan.get_by_text(f"Reference: {ref}", exact=True)).to_be_visible()
-                expect(native_plan.locator('[name="case_scope"]')).to_have_value("subset")
-                expect(
-                    native_plan.get_by_text("Some selected cases are not available", exact=False)
-                ).to_be_visible()
-                expect(native_plan.locator("[value='matrix.csv.postgres.create']")).to_be_checked()
-                expect(
-                    native_plan.locator("[value='matrix.csv.postgres.append']")
-                ).not_to_be_checked()
-                current_url = native_page.url
-                with native_page.expect_response(
-                    lambda r: r.request.method == "POST" and r.url.endswith("/preferences/theme")
-                ) as themed:
-                    native_page.get_by_role("button", name="Apply mode").click()
-                assert themed.value.status == 303
-                native_page.wait_for_url(current_url, wait_until="load")
-                expect(native_plan.get_by_text(f"Reference: {ref}", exact=True)).to_be_visible()
-                expect(native_plan.locator("[value='matrix.csv.postgres.create']")).to_be_checked()
-                native_page.screenshot(
-                    path=str(output / "diagnostic-matrix-inline-error.png"),
-                    full_page=True,
-                    animations="disabled",
-                )
-            finally:
-                native.close()
-        finally:
-            browser.close()
+        page.goto(f"{demo_server}/profile")
+        current = page.locator(".session-name").filter(has_text="This device")
+        expect(current.get_by_text("This device", exact=True)).to_be_in_viewport()
+        assert current.evaluate(
+            "(row) => row.lastElementChild.getBoundingClientRect().right <= row.getBoundingClientRect().right + 1"
+        )
+
+        page.get_by_role("button", name="Sign out").click()
+        expect(page.get_by_role("heading", name="Welcome back")).to_be_visible()
+        page.goto(f"{demo_server}/password/reset?token=desktop-test-placeholder")
+        page.get_by_label("New password", exact=True).fill("Desktop-48!New-Password")
+        confirmation = page.get_by_label("Confirm password", exact=True)
+        confirmation.fill("Desktop-48!Mismatched")
+        page.get_by_role("button", name="Update password").click()
+        expect(page.get_by_role("alert")).to_have_text("Passwords do not match.")
+        expect(confirmation).to_be_focused()
+        expect(confirmation).to_have_attribute("aria-invalid", "true")
+        confirmation.fill("Desktop-48!New-Password")
+        expect(page.get_by_role("alert")).to_have_count(0)

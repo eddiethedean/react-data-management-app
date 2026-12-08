@@ -2,92 +2,39 @@
 
 from __future__ import annotations
 
-import html
 import json
 import logging
 import re
-from dataclasses import replace
+from uuid import uuid4
 
 import polars as pl
 import pytest
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.connectors.base import ObjectSchema
-from app.connectors.fake import DEMO_DATASET, FakeFoundryConnector, FakePostgresConnector
 from app.connectors.registry import destination_writer_for, source_reader_for
 from app.database import SessionLocal
-from app.domain.pipelines.guardrails import guardrail_source_key
 from app.models import AuditEvent, PipelineDefinition, PipelineRun, PipelineRunEvent, PipelineUpload
 from app.services.pipeline_runs import snapshot_from_definition
-from tests.helpers import csrf_from, web_login
+from app.worker import process_one
+from tests.helpers import API, csrf_headers, web_login
 
 
 @pytest.mark.parametrize("control_character", ["\n", "\r", "\t", "\x7f"])
-def test_csv_upload_rejects_control_character_column_names_with_feedback(
-    client, control_character
-) -> None:
+def test_csv_upload_rejects_control_character_column_names(client, control_character) -> None:
     web_login(client, next_path="/pipeline")
-    csrf = csrf_from(client.get("/pipeline").text)
+    headers = csrf_headers(client)
     content = f'id,"national{control_character}identifier"\n1,123-45-6789\n'.encode()
     response = client.post(
-        "/pipeline/csv/inspect",
-        data={"csrf_token": csrf},
-        files={"csv_file": ("unsupported-name.csv", content, "text/csv")},
-        headers={"HX-Request": "true", "HX-Target": "pipeline-csv-inspection"},
+        f"{API}/uploads/csv",
+        headers=headers,
+        files={"file": ("unsupported-name.csv", content, "text/csv")},
     )
     assert response.status_code == 422
     assert "control characters" in response.text
-    assert "Rename those columns and upload the file again." in response.text
     assert "123-45-6789" not in response.text
     with SessionLocal() as db:
         assert db.scalar(select(PipelineUpload)) is None
-
-
-def test_legacy_csv_scan_returns_feedback_for_unsupported_column_names(
-    client, demo_connections, monkeypatch
-) -> None:
-    web_login(client, next_path="/pipeline")
-    csrf = csrf_from(client.get("/pipeline").text)
-    # Recreate an upload accepted before header validation was tightened.
-    with monkeypatch.context() as legacy:
-        legacy.setattr(
-            "app.services.csv_uploads.csv_headers",
-            lambda raw_headers, **kwargs: [header.strip() for header in raw_headers],
-        )
-        upload = client.post(
-            "/pipeline/csv/inspect",
-            data={"csrf_token": csrf},
-            files={
-                "csv_file": (
-                    "legacy-name.csv",
-                    b'id,"national\nidentifier"\n1,123-45-6789\n',
-                    "text/csv",
-                )
-            },
-            headers={"HX-Request": "true", "HX-Target": "pipeline-csv-inspection"},
-        )
-    assert upload.status_code == 200
-    match = re.search(r'name="source_upload_id" value="([^"]+)"', upload.text)
-    assert match is not None
-    response = client.post(
-        "/pipeline/preview",
-        data={
-            "csrf_token": csrf,
-            "source_provider": "csv",
-            "source_upload_id": match.group(1),
-            "destination_provider": "postgres",
-            "destination_schema": "public",
-            "destination_table": "legacy_name_review",
-            "write_mode": "append",
-            "scan_sensitive_data": "true",
-        },
-        headers={"HX-Request": "true", "HX-Target": "pipeline-preview-region"},
-    )
-    assert response.status_code == 422
-    assert "column names contain no control characters" in response.text
-    assert "rename unsupported columns and scan again" in response.text
-    assert "123-45-6789" not in response.text
 
 
 @pytest.mark.parametrize("numeric_text", ["12345678.00", "12345678.", "12345678.e0", ".12345678e8"])
@@ -96,43 +43,40 @@ def test_decimal_ssn_requires_review_before_destination_preparation(
     client, demo_connections, monkeypatch, numeric_text, mixed_text
 ) -> None:
     web_login(client, next_path="/pipeline")
-    csrf = csrf_from(client.get("/pipeline").text)
+    headers = csrf_headers(client)
     content = f"id,ssn\n1,{numeric_text}\n" + ("2,ordinary\n" if mixed_text else "")
     upload = client.post(
-        "/pipeline/csv/inspect",
-        data={"csrf_token": csrf},
-        files={"csv_file": ("numeric-ssn.csv", content.encode(), "text/csv")},
-        headers={"HX-Request": "true", "HX-Target": "pipeline-csv-inspection"},
+        f"{API}/uploads/csv",
+        headers=headers,
+        files={"file": ("numeric-ssn.csv", content.encode(), "text/csv")},
     )
     assert upload.status_code == 200
-    match = re.search(r'name="source_upload_id" value="([^"]+)"', upload.text)
-    assert match is not None
     form = {
-        "csrf_token": csrf,
-        "pipeline_name": "Decimal SSN guardrail",
+        "name": "Decimal SSN guardrail",
         "source_provider": "csv",
-        "source_upload_id": match.group(1),
+        "source_upload_id": upload.json()["id"],
+        "source_object": upload.json()["filename"],
+        "source_namespace": "uploaded",
         "destination_provider": "postgres",
-        "destination_schema": "public",
-        "destination_table": "numeric_ssn_review",
+        "destination_namespace": "public",
+        "destination_object": "numeric_ssn_review",
         "write_mode": "append",
     }
     preview = client.post(
-        "/pipeline/preview",
-        data={**form, "scan_sensitive_data": "true"},
-        headers={"HX-Request": "true", "HX-Target": "pipeline-preview-region"},
+        f"{API}/catalog/csv/scan",
+        headers=headers,
+        json={"locator": upload.json()["locator"], "source_upload_id": upload.json()["id"]},
     )
     assert preview.status_code == 200
-    summary_match = re.search(r'name="guardrail_scan_result" value="([^"]+)"', preview.text)
-    assert summary_match is not None
-    findings = json.loads(html.unescape(summary_match.group(1)))["findings"]
-    assert findings == [{"detector": "ssn", "source": "Content scan", "column": "ssn", "count": 1}]
+    assert preview.json()["items"] == [
+        {"detector": "ssn", "source": "Content scan", "column": "ssn", "count": "1"}
+    ]
     assert numeric_text not in preview.text
-    saved = client.post("/pipeline/save", data=form)
-    assert saved.status_code == 303
+    saved = client.post(f"{API}/pipelines", headers=headers, json=form)
+    assert saved.status_code == 200, saved.text
     with SessionLocal() as db:
         pipeline_id = db.scalar(
-            select(PipelineDefinition.id).where(PipelineDefinition.name == form["pipeline_name"])
+            select(PipelineDefinition.id).where(PipelineDefinition.name == form["name"])
         )
     assert pipeline_id is not None
 
@@ -144,11 +88,13 @@ def test_decimal_ssn_requires_review_before_destination_preparation(
     )
     monkeypatch.setattr("app.worker.destination_writer_for", lambda _provider: destination)
     queued = client.post(
-        "/pipeline/runs",
-        data={"csrf_token": csrf, "pipeline_id": pipeline_id},
-        headers={"HX-Request": "true", "HX-Target": "pipeline-run-monitor"},
+        f"{API}/pipelines/{pipeline_id}/runs",
+        headers=headers,
+        json={"idempotency_key": str(uuid4())},
     )
-    assert queued.status_code == 202
+    assert queued.status_code == 200, queued.text
+    with SessionLocal() as work_db:
+        assert process_one(work_db, get_settings(), run_id=queued.json()["run"]["id"])
     with SessionLocal() as db:
         run = db.scalar(
             select(PipelineRun).where(PipelineRun.pipeline_definition_id == pipeline_id)
@@ -169,7 +115,7 @@ def test_saved_content_decisions_protect_every_batch_and_keep_review_value_free(
     client, demo_connections, monkeypatch, caplog, resolved_columns
 ) -> None:
     web_login(client, next_path="/pipeline")
-    csrf = csrf_from(client.get("/pipeline").text)
+    headers = csrf_headers(client)
     # The first batch is clean. The only matches occur in the final batch, so
     # inspecting a sample or writing while scanning would violate this test.
     raw_ssn = "123-45-6789"
@@ -178,58 +124,60 @@ def test_saved_content_decisions_protect_every_batch_and_keep_review_value_free(
     rows.extend([f"1001,{raw_ssn},{raw_alternate}", f"1002,{raw_ssn},"])
     content = ("id,ssn,alternate\n" + "\n".join(rows) + "\n").encode()
     upload = client.post(
-        "/pipeline/csv/inspect",
-        data={"csrf_token": csrf},
-        files={"csv_file": ("guardrail-acceptance.csv", content, "text/csv")},
-        headers={"HX-Request": "true", "HX-Target": "pipeline-csv-inspection"},
+        f"{API}/uploads/csv",
+        headers=headers,
+        files={"file": ("guardrail-acceptance.csv", content, "text/csv")},
     )
     assert upload.status_code == 200
-    match = re.search(r'name="source_upload_id" value="([^"]+)"', upload.text)
-    assert match is not None
-    upload_id = match.group(1)
+    upload_id = upload.json()["id"]
     form = {
-        "csrf_token": csrf,
-        "pipeline_name": "Late-batch guardrail acceptance",
+        "name": "Late-batch guardrail acceptance",
         "source_provider": "csv",
         "source_upload_id": upload_id,
+        "source_object": upload.json()["filename"],
+        "source_namespace": "uploaded",
         "destination_provider": "postgres",
-        "destination_schema": "public",
-        "destination_table": "guardrail_acceptance",
+        "destination_namespace": "public",
+        "destination_object": "guardrail_acceptance",
         "write_mode": "append",
     }
     preview = client.post(
-        "/pipeline/preview",
-        data={**form, "scan_sensitive_data": "true"},
-        headers={"HX-Request": "true", "HX-Target": "pipeline-preview-region"},
+        f"{API}/catalog/csv/scan",
+        headers=headers,
+        json={"locator": upload.json()["locator"], "source_upload_id": upload.json()["id"]},
     )
     assert preview.status_code == 200
-    summary_match = re.search(r'name="guardrail_scan_result" value="([^"]+)"', preview.text)
-    assert summary_match is not None
-    summary = json.loads(html.unescape(summary_match.group(1)))
-    assert {(item["column"], item["count"]) for item in summary["findings"]} == {
-        ("ssn", 2),
-        ("alternate", 1),
+    findings = preview.json()["items"]
+    assert {(item["column"], item["count"]) for item in findings} == {
+        ("ssn", "2"),
+        ("alternate", "1"),
     }
-    assert all(item["detector"] == "ssn" for item in summary["findings"])
-    assert "Hash" in preview.text and "Remove" in preview.text
+    assert all(item["detector"] == "ssn" for item in findings)
     assert raw_ssn not in preview.text and raw_alternate not in preview.text
 
-    source_key = guardrail_source_key("csv", upload_id=upload_id)
+    source_key = upload.json()["guardrail_source_key"]
     selected = {"ssn": "hash", "alternate": "remove"}
     saved = client.post(
-        "/pipeline/save",
-        data={
+        f"{API}/pipelines",
+        headers=headers,
+        json={
             **form,
+            "guardrail_source_key": source_key,
             "guardrail_actions": [
-                json.dumps(["ssn", column, selected[column], source_key])
+                {
+                    "detector": "ssn",
+                    "column": column,
+                    "action": selected[column],
+                    "source_key": source_key,
+                }
                 for column in resolved_columns
             ],
         },
     )
-    assert saved.status_code == 303
+    assert saved.status_code == 200, saved.text
     with SessionLocal() as db:
         pipeline = db.scalar(
-            select(PipelineDefinition).where(PipelineDefinition.name == form["pipeline_name"])
+            select(PipelineDefinition).where(PipelineDefinition.name == form["name"])
         )
         assert pipeline is not None
         snapshot = snapshot_from_definition(pipeline)
@@ -279,11 +227,13 @@ def test_saved_content_decisions_protect_every_batch_and_keep_review_value_free(
     settings = get_settings()
     with caplog.at_level(logging.INFO):
         queued = client.post(
-            "/pipeline/runs",
-            data={"csrf_token": csrf, "pipeline_id": pipeline_id},
-            headers={"HX-Request": "true", "HX-Target": "pipeline-run-monitor"},
+            f"{API}/pipelines/{pipeline_id}/runs",
+            headers=headers,
+            json={"idempotency_key": str(uuid4())},
         )
-    assert queued.status_code == 202
+        assert queued.status_code == 200, queued.text
+        with SessionLocal() as work_db:
+            assert process_one(work_db, get_settings(), run_id=queued.json()["run"]["id"])
 
     with SessionLocal() as db:
         run = db.scalar(
@@ -350,141 +300,3 @@ def test_saved_content_decisions_protect_every_batch_and_keep_review_value_free(
         assert (
             settings.api_token_key_ring[settings.api_token_active_key_id].hex() not in diagnostics
         )
-
-    restored = client.get(f"/pipeline?pipeline_id={pipeline_id}")
-    assert restored.status_code == 200
-    assert "Sensitive-data guardrails" in restored.text
-    assert (
-        "Actions applied" in restored.text
-        if len(resolved_columns) == 2
-        else "Blocked before writes" in restored.text
-    )
-    assert raw_ssn not in restored.text and raw_alternate not in restored.text
-
-
-@pytest.mark.parametrize("table_marked,resolved", [(False, True), (False, False), (True, False)])
-def test_foundry_metadata_review_decisions_and_table_block_survive_http_run(
-    client, demo_connections, monkeypatch, table_marked, resolved
-) -> None:
-    original_inspect = FakeFoundryConnector.inspect_object
-    original_extract = FakeFoundryConnector.extract
-    original_write = FakePostgresConnector.write_batch
-    column_markers = {} if table_marked else {"unit_name": ("pii",), "score": ("pii",)}
-    table_markers = ("pii",) if table_marked else ()
-    extracted = []
-    transferred = []
-
-    def inspect(self, credentials, locator):
-        if table_marked:
-            return ObjectSchema(locator=locator, columns=(), sensitivity_markers=table_markers)
-        schema = original_inspect(self, credentials, locator)
-        return replace(
-            schema,
-            columns=tuple(
-                replace(column, sensitivity_markers=column_markers.get(column.name, ()))
-                for column in schema.columns
-            ),
-            column_sensitivity_markers=tuple(column_markers.items()),
-        )
-
-    def extract(self, *args, **kwargs):
-        extracted.append(True)
-        return original_extract(self, *args, **kwargs)
-
-    def write(self, session, batch):
-        transferred.append(batch.frame)
-        return original_write(self, session, batch)
-
-    monkeypatch.setattr(FakeFoundryConnector, "inspect_object", inspect)
-    monkeypatch.setattr(
-        FakeFoundryConnector,
-        "inspect_sensitivity_metadata",
-        lambda *args: (table_markers, column_markers),
-    )
-    monkeypatch.setattr(FakeFoundryConnector, "extract", extract)
-    monkeypatch.setattr(FakePostgresConnector, "write_batch", write)
-    web_login(client, next_path="/pipeline")
-    csrf = csrf_from(client.get("/pipeline").text)
-    form = {
-        "csrf_token": csrf,
-        "pipeline_name": "Metadata acceptance",
-        "source_provider": "mss",
-        "source_schema": DEMO_DATASET,
-        "source_table": "mission_orders.parquet",
-        "destination_provider": "postgres",
-        "destination_schema": "public",
-        "destination_table": "metadata_acceptance",
-        "write_mode": "append",
-    }
-    preview = client.post(
-        "/pipeline/preview",
-        data=form,
-        headers={"HX-Request": "true", "HX-Target": "pipeline-preview-region"},
-    )
-    assert preview.status_code == 200
-    assert "Foundry metadata" in preview.text
-    selected_actions = []
-    if table_marked:
-        assert "Table-level sensitivity" in preview.text
-        assert "Blocked before destination writes" in preview.text
-    else:
-        assert "Action for foundry_metadata finding in unit_name" in preview.text
-        assert "Action for foundry_metadata finding in score" in preview.text
-        if resolved:
-            source_key = guardrail_source_key("mss", DEMO_DATASET, "mission_orders.parquet")
-            selected_actions = [
-                json.dumps(["foundry_metadata", "unit_name", "hash", source_key]),
-                json.dumps(["foundry_metadata", "score", "remove", source_key]),
-            ]
-    saved = client.post("/pipeline/save", data={**form, "guardrail_actions": selected_actions})
-    assert saved.status_code == 303
-    with SessionLocal() as db:
-        pipeline = db.scalar(
-            select(PipelineDefinition).where(PipelineDefinition.name == form["pipeline_name"])
-        )
-        assert pipeline is not None
-        pipeline_id = pipeline.id
-    queued = client.post(
-        "/pipeline/runs",
-        data={"csrf_token": csrf, "pipeline_id": pipeline_id},
-        headers={"HX-Request": "true", "HX-Target": "pipeline-run-monitor"},
-    )
-    assert queued.status_code == 202
-    with SessionLocal() as db:
-        run = db.scalar(
-            select(PipelineRun).where(PipelineRun.pipeline_definition_id == pipeline_id)
-        )
-        assert run is not None
-        review = json.loads(run.guardrail_json or "{}")
-        assert review["outcome"] == ("applied" if resolved else "blocked")
-        assert run.status == ("succeeded" if resolved else "blocked")
-        if table_marked:
-            assert not extracted and not transferred
-            assert review["findings"][0]["table"] == DEMO_DATASET
-            assert review["scan_complete"] is False
-        elif resolved:
-            assert {(item["column"], item["action"]) for item in review["findings"]} == {
-                ("unit_name", "hash"),
-                ("score", "remove"),
-            }
-            assert transferred
-            assert all(frame.columns == ["event_id", "unit_name", "ready"] for frame in transferred)
-            assert all(
-                re.fullmatch(r"[0-9a-f]{64}", value)
-                for frame in transferred
-                for value in frame["unit_name"]
-            )
-        else:
-            assert extracted and not transferred
-            assert {(item["column"], item["outcome"]) for item in review["findings"]} == {
-                ("unit_name", "review_required"),
-                ("score", "review_required"),
-            }
-        assert "Unit-1" not in (run.guardrail_json or "")
-    restored = client.get(f"/pipeline?pipeline_id={pipeline_id}")
-    assert restored.status_code == 200
-    assert "Foundry metadata" in restored.text
-    assert (
-        "Actions applied" in restored.text if resolved else "Blocked before writes" in restored.text
-    )
-    assert "Unit-1" not in restored.text

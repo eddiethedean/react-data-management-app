@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 
 import httpx2
 import pytest
@@ -19,7 +19,7 @@ from app.connectors.registry import current_registry
 from app.database import SessionLocal, stable_session_factory
 from app.infrastructure.runtime import ExecutionRuntime
 from app.models import PipelineDefinition, PipelineRun, PipelineRunStatus
-from tests.helpers import csrf_from, login_csrf_from, web_login
+from tests.helpers import API, csrf_headers, web_login
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Subprocesses do not inherit pytest's in-process Settings override.
@@ -93,22 +93,22 @@ def test_pipeline_run_executes_as_an_in_process_background_task(
     )
     access_app.state.settings = development_settings
     web_login(client, next_path="/pipeline")
-    page = client.get("/pipeline")
+    headers = csrf_headers(client)
     saved = client.post(
-        "/pipeline/save",
-        data={
-            "csrf_token": csrf_from(page.text),
-            "pipeline_name": "In-process transfer route",
+        f"{API}/pipelines",
+        headers=headers,
+        json={
+            "name": "In-process transfer route",
             "source_provider": "mss",
-            "source_schema": "ri.foundry.main.dataset.demo-operations",
-            "source_table": "mission_orders.parquet",
+            "source_namespace": "ri.foundry.main.dataset.demo-operations",
+            "source_object": "mission_orders.parquet",
             "destination_provider": "postgres",
-            "destination_schema": "public",
-            "destination_table": "mission_orders",
+            "destination_namespace": "public",
+            "destination_object": "mission_orders",
             "write_mode": "append",
         },
     )
-    assert saved.status_code == 303
+    assert saved.status_code == 200, saved.text
 
     with SessionLocal() as db:
         pipeline = db.scalar(
@@ -118,28 +118,27 @@ def test_pipeline_run_executes_as_an_in_process_background_task(
         pipeline_id = pipeline.id
 
     queued = client.post(
-        "/pipeline/runs",
-        data={
-            "csrf_token": csrf_from(client.get("/pipeline").text),
-            "pipeline_id": pipeline_id,
-        },
-        headers={"HX-Request": "true", "HX-Target": "pipeline-run-monitor"},
+        f"{API}/pipelines/{pipeline_id}/runs",
+        headers=headers,
+        json={"idempotency_key": str(uuid4())},
     )
-    assert queued.status_code == 202
-    assert "queued" in queued.text.lower()
+    assert queued.status_code == 200, queued.text
+    run_id = queued.json()["run"]["id"]
 
-    with SessionLocal() as db:
-        completed = db.scalar(
-            select(PipelineRun).where(PipelineRun.pipeline_definition_id == pipeline_id)
-        )
-        assert completed is not None
-        assert completed.status == PipelineRunStatus.SUCCEEDED.value
-        assert completed.finished_at is not None
+    deadline = time.monotonic() + 10
+    while True:
+        with SessionLocal() as db:
+            completed = db.get(PipelineRun, run_id)
+            assert completed is not None
+            if completed.finished_at is not None:
+                assert completed.status == PipelineRunStatus.SUCCEEDED.value
+                break
+        assert time.monotonic() < deadline, "The background worker did not finish the run"
+        time.sleep(0.05)
 
-    history = client.get(f"/pipeline?pipeline_id={pipeline_id}")
+    history = client.get(f"{API}/pipelines/{pipeline_id}/runs")
     assert history.status_code == 200
-    assert "Persisted run history" in history.text
-    assert "Transfer succeeded." in history.text
+    assert history.json()["items"][0]["id"] == run_id
 
 
 @pytest.mark.system
@@ -198,23 +197,11 @@ def test_cli_serve_process_exposes_health_and_authenticated_profile(tmp_path: Pa
 
         login_page = client.get("/login")
         assert login_page.status_code == 200
-        token = login_csrf_from(login_page.text)
-        signed_in = client.post(
-            "/login",
-            data={
-                "email": "admin@example.gov",
-                "password": SYSTEM_PASSWORD,
-                "next": "/profile",
-                "preauth_csrf_token": token,
-            },
-            follow_redirects=False,
-        )
-        assert signed_in.status_code == 303
-        redirected = urlsplit(urljoin(str(signed_in.url), signed_in.headers["location"]))
-        assert redirected.path == "/profile"
-        profile = client.get("/profile")
+        assert 'id="root"' in login_page.text
+        web_login(client, "admin@example.gov", SYSTEM_PASSWORD)
+        profile = client.get(f"{API}/account")
         assert profile.status_code == 200
-        assert "Account settings" in profile.text
+        assert profile.json()["user"]["email"] == "admin@example.gov"
     finally:
         client.close()
         if process.poll() is None:

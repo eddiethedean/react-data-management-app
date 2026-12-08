@@ -29,7 +29,7 @@ The application is intentionally layered. Follow the existing owner of a rule be
 one:
 
 ```text
-app/main.py and app/ui/                 browser pages, HTMX actions, fragments, and shell
+app/main.py and app/ui/                 FastAPI wiring, React shell, and mount resolution
         │
         ▼
 app/application/                        use-case boundaries and ports
@@ -72,7 +72,7 @@ make docs-check                   # broken local paths and Markdown section anch
 make check                        # the same quality gate used by CI
 ```
 
-`make check` also runs Hedron route checks, the Posit deployment matrix, the application coverage
+`make check` also runs the React asset build, the application coverage
 gate (including branch and critical-module thresholds), the dependency-isolated demo-app tests,
 and desktop Chromium regressions. The locked development environment matches CI.
 Opt-in provider and licensed deployment suites
@@ -80,7 +80,7 @@ are documented in the [maintainer guide](maintainer-guide.md#testing-and-ci).
 
 ## Change recipes
 
-- **New page or HTMX fragment:** follow the [UI route recipe](../CONTRIBUTING.md#where-to-add-a-page-or-htmx-fragment), then run `make hedron-check` and the focused UI tests.
+- **New React page:** follow the [UI route recipe](../CONTRIBUTING.md#where-to-add-a-react-page), then run the focused browser or API tests.
 - **New provider or provider capability:** follow the [provider checklist](../CONTRIBUTING.md#data-movement-feature-checklist), keep a fake adapter, and update provider documentation.
 - **Schema change:** add one Alembic revision, review its SQL, run `make migrate` and `make schema-status`, and document rollout or recovery notes.
 - **Security-sensitive change:** read the [security decision register](../SECURITY.md), add an owner-scoped regression test, and check logs and redaction behavior.

@@ -7,6 +7,7 @@ import logging
 import re
 import shutil
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
@@ -45,6 +46,7 @@ from app.services.pipeline_state import (
     PipelineRunStateMachine,
     RunConflictError,
 )
+from app.services.submission_admission import require_new_submission
 
 _STATE_MACHINE = PipelineRunStateMachine()
 log = logging.getLogger(__name__)
@@ -68,6 +70,66 @@ __all__ = [
 ]
 
 
+@dataclass(frozen=True)
+class EnqueuedRun:
+    run: PipelineRun
+    created: bool
+
+
+def _require_browser_submission_binding(
+    run: PipelineRun, *, pipeline_id: str | None, retry_of: str | None
+) -> None:
+    if (
+        run.is_diagnostic
+        or run.pipeline_definition_id is None
+        or (pipeline_id is not None and run.pipeline_definition_id != pipeline_id)
+    ):
+        raise RunConflictError("That submission key belongs to a different pipeline or operation.")
+    # Older legacy starts have no binding. Only a recorded explicit retry may
+    # replay as a retry, because a normal start can also have a parent run.
+    facts = json.loads(run.definition_snapshot_json)
+    binding = facts.get("_browser_submission")
+    original_retry = binding.get("retry_of") if isinstance(binding, dict) else None
+    if original_retry != retry_of:
+        raise RunConflictError("That submission key belongs to a different pipeline operation.")
+
+
+def find_browser_submission(
+    db: Session,
+    *,
+    user_id: str,
+    key: str,
+    pipeline_id: str | None = None,
+    retry_of: str | None = None,
+) -> PipelineRun | None:
+    """Recover the exact browser command before consulting provider readiness."""
+    run = db.scalar(
+        select(PipelineRun).where(
+            PipelineRun.user_id == user_id, PipelineRun.idempotency_token == key
+        )
+    )
+    if run is not None:
+        _require_browser_submission_binding(run, pipeline_id=pipeline_id, retry_of=retry_of)
+    return run
+
+
+def _enqueue_replay(
+    run: PipelineRun,
+    *,
+    pipeline_id: str,
+    diagnostic_child_id: str | None,
+    browser_submission: bool,
+    parent_run_id: str | None,
+) -> EnqueuedRun:
+    if run.pipeline_definition_id != pipeline_id or run.is_diagnostic != (
+        diagnostic_child_id is not None
+    ):
+        raise RunConflictError("That submission key belongs to a different pipeline or operation.")
+    if browser_submission:
+        _require_browser_submission_binding(run, pipeline_id=pipeline_id, retry_of=parent_run_id)
+    return EnqueuedRun(run, created=False)
+
+
 def enqueue_run(
     db: Session,
     *,
@@ -84,6 +146,40 @@ def enqueue_run(
     route_policy: Callable[[str, str], bool] | None = None,
     writer_policy: Callable[[str], bool] | None = None,
 ) -> PipelineRun:
+    return enqueue_run_result(
+        db,
+        user=user,
+        pipeline=pipeline,
+        snapshot=snapshot,
+        attempt=attempt,
+        parent_run_id=parent_run_id,
+        idempotency_token=idempotency_token,
+        diagnostic_child_id=diagnostic_child_id,
+        diagnostic_worker_token=diagnostic_worker_token,
+        diagnostic_settings=diagnostic_settings,
+        request=request,
+        route_policy=route_policy,
+        writer_policy=writer_policy,
+    ).run
+
+
+def enqueue_run_result(
+    db: Session,
+    *,
+    user: User,
+    pipeline: PipelineDefinition,
+    snapshot: DefinitionSnapshot,
+    attempt: int = 1,
+    parent_run_id: str | None = None,
+    idempotency_token: str | None = None,
+    diagnostic_child_id: str | None = None,
+    diagnostic_worker_token: str | None = None,
+    diagnostic_settings: Settings | None = None,
+    request: Request | None = None,
+    route_policy: Callable[[str, str], bool] | None = None,
+    writer_policy: Callable[[str], bool] | None = None,
+    browser_submission: bool = False,
+) -> EnqueuedRun:
     # For diagnostic dispatches, lock suite -> child -> definition. Cancellation
     # locks the suite row too, so enqueue either commits before cancellation (and
     # reconciliation can find/cancel the child) or observes the cancellation.
@@ -222,9 +318,15 @@ def enqueue_run(
             )
         )
         if existing is not None:
-            if existing.pipeline_definition_id != locked_pipeline.id:
-                raise RunConflictError("The idempotency token belongs to another pipeline.")
-            return existing
+            return _enqueue_replay(
+                existing,
+                pipeline_id=locked_pipeline.id,
+                diagnostic_child_id=diagnostic_child_id,
+                browser_submission=browser_submission,
+                parent_run_id=parent_run_id,
+            )
+    if diagnostic_child is None:
+        require_new_submission(db)
     from app.services.live_diagnostics import (
         diagnostic_resource_identity,
         diagnostic_target_identity,
@@ -312,11 +414,16 @@ def enqueue_run(
         raise ValueError("That saved pipeline uses an unsupported transfer route.")
     if not is_writer_enabled(snapshot.destination_provider):
         raise ValueError("That saved pipeline's destination writer is not enabled.")
+    snapshot_json = snapshot.model_dump_json()
+    if browser_submission and idempotency_token:
+        facts = json.loads(snapshot_json)
+        facts["_browser_submission"] = {"retry_of": parent_run_id}
+        snapshot_json = json.dumps(facts, separators=(",", ":"))
     run = PipelineRun(
         id=new_id(),
         pipeline_definition_id=pipeline.id,
         user_id=user.id,
-        definition_snapshot_json=snapshot.model_dump_json(),
+        definition_snapshot_json=snapshot_json,
         is_diagnostic=diagnostic_child is not None,
         destination_connection_identity=current_connection_identity,
         status=PipelineRunStatus.QUEUED.value,
@@ -367,7 +474,13 @@ def enqueue_run(
             )
             if existing is None:
                 raise RunConflictError("The idempotent pipeline run could not be resolved.")
-            return existing
+            return _enqueue_replay(
+                existing,
+                pipeline_id=locked_pipeline.id,
+                diagnostic_child_id=diagnostic_child_id,
+                browser_submission=browser_submission,
+                parent_run_id=parent_run_id,
+            )
         run = db.get(PipelineRun, inserted_id)
         if run is None:
             raise RunConflictError("The queued pipeline run could not be loaded.")
@@ -398,7 +511,7 @@ def enqueue_run(
     )
     db.commit()
     db.refresh(run)
-    return run
+    return EnqueuedRun(run, created=True)
 
 
 def require_destination_reconciled(
@@ -690,18 +803,19 @@ def latest_run_map(db: Session, *, user: User, pipeline_ids: list[str]) -> dict[
 
 
 def events_after(
-    db: Session, *, run: PipelineRun, after_sequence: int = 0
+    db: Session, *, run: PipelineRun, after_sequence: int = 0, limit: int | None = 200
 ) -> list[PipelineRunEvent]:
-    return list(
-        db.scalars(
-            select(PipelineRunEvent)
-            .where(
-                PipelineRunEvent.run_id == run.id,
-                PipelineRunEvent.sequence > after_sequence,
-            )
-            .order_by(PipelineRunEvent.sequence.asc())
-        ).all()
+    statement = (
+        select(PipelineRunEvent)
+        .where(
+            PipelineRunEvent.run_id == run.id,
+            PipelineRunEvent.sequence > after_sequence,
+        )
+        .order_by(PipelineRunEvent.sequence.asc())
     )
+    if limit is not None:
+        statement = statement.limit(max(1, limit))
+    return list(db.scalars(statement).all())
 
 
 def append_event(

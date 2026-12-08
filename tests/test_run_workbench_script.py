@@ -68,7 +68,7 @@ with open(os.environ['CALL'], 'w', encoding='utf-8') as stream:
     json.dump({
         'argv': sys.argv[1:],
         'public_base_url': os.environ.get('PUBLIC_BASE_URL'),
-        'hedron_public_base_url': os.environ.get('HEDRON_WORKBENCH_PUBLIC_BASE_URL'),
+        'workbench_public_base_url': os.environ.get('FASTAPI_WORKBENCH_PUBLIC_BASE_URL'),
         'uvicorn_root_path': os.environ.get('UVICORN_ROOT_PATH'),
     }, stream)
 """,
@@ -115,7 +115,7 @@ with open(os.environ['CALL'], 'w', encoding='utf-8') as stream:
             "--discover",
         ],
         "public_base_url": "https://workbench.example/s/session/p/8765",
-        "hedron_public_base_url": "https://workbench.example/s/session/p/8765",
+        "workbench_public_base_url": "https://workbench.example/s/session/p/8765",
         "uvicorn_root_path": None,
     }
 

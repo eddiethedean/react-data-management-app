@@ -190,22 +190,6 @@ def demo_connections(access_app):
 
 
 @pytest.fixture()
-def page(access_app):
-    """Hedron fastapi_fixture — full-page GETs/POSTs with cookie jar."""
-    from hedron.testing import fastapi_fixture
-
-    return fastapi_fixture(access_app)
-
-
-@pytest.fixture()
-def htmx(access_app):
-    """Hedron fragment_client — HTMX headers, follows redirects by default."""
-    from hedron.testing import fragment_client
-
-    return fragment_client(access_app)
-
-
-@pytest.fixture()
 def make_user(access_app):
     from app.config import get_settings
     from app.database import SessionLocal

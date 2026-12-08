@@ -3,8 +3,12 @@ from __future__ import annotations
 import os
 import sys
 
-from hedron_posit import WorkbenchConfig, WorkbenchMode, export_hedron_state, resolve_deployment
-from hedron_posit.urls import mounted_redirect
+from fastapi_workbench import (
+    WorkbenchConfig,
+    WorkbenchMode,
+    export_workbench_state,
+    resolve_deployment,
+)
 
 from app.server import run_server
 
@@ -34,7 +38,7 @@ def test_serve_cli_forwards_explicit_discovery(monkeypatch) -> None:
     }
 
 
-def test_run_server_delegates_all_workbench_behavior_to_hedron_posit(monkeypatch) -> None:
+def test_run_server_delegates_all_workbench_behavior_to_fastapi_workbench(monkeypatch) -> None:
     captured = {}
 
     def fake_run_target(target, *, config, discover=False) -> None:
@@ -58,7 +62,7 @@ def test_run_server_delegates_all_workbench_behavior_to_hedron_posit(monkeypatch
 def test_run_server_drops_stale_runtime_root_for_explicit_handoff(monkeypatch) -> None:
     captured = {}
     monkeypatch.setenv(
-        "HEDRON_WORKBENCH_PUBLIC_BASE_URL", "https://workbench.example/s/session/p/8765"
+        "FASTAPI_WORKBENCH_PUBLIC_BASE_URL", "https://workbench.example/s/session/p/8765"
     )
     stale_root = "https://workbench.example/s/stale/p/8765"
     monkeypatch.setenv("UVICORN_ROOT_PATH", stale_root)
@@ -84,7 +88,7 @@ def test_run_server_drops_stale_runtime_root_for_explicit_handoff(monkeypatch) -
 
 def test_run_server_keeps_path_only_runtime_root(monkeypatch) -> None:
     captured = {}
-    monkeypatch.setenv("HEDRON_WORKBENCH_PUBLIC_BASE_URL", "https://workbench.example")
+    monkeypatch.setenv("FASTAPI_WORKBENCH_PUBLIC_BASE_URL", "https://workbench.example")
     runtime_root = "/s/session/p/8765"
     monkeypatch.setenv("UVICORN_ROOT_PATH", runtime_root)
 
@@ -103,7 +107,7 @@ def test_run_server_keeps_path_only_runtime_root(monkeypatch) -> None:
     assert captured == {"uvicorn_root_path": runtime_root, "resolved_mount": runtime_root}
 
 
-def test_hedron_resolves_full_workbench_url_and_exports_mount() -> None:
+def test_workbench_resolves_full_workbench_url_and_exports_mount() -> None:
     config = WorkbenchConfig(host="127.0.0.1", port=8765, app_target="app.main:app")
     resolved = resolve_deployment(
         config,
@@ -120,19 +124,19 @@ def test_hedron_resolves_full_workbench_url_and_exports_mount() -> None:
     assert resolved.browser_mount == "/s/session/p/8765"
 
     environ = {}
-    export_hedron_state(resolved, environ=environ)
-    assert environ["HEDRON_ROOT_PATH"] == "/s/session/p/8765"
+    export_workbench_state(resolved, environ=environ)
+    assert environ["FASTAPI_WORKBENCH_ROOT_PATH"] == "/s/session/p/8765"
     assert environ["FASTAPI_WORKBENCH_RESOLVED_PUBLIC_BASE"] == (
         "https://workbench.example/s/session/p/8765"
     )
 
 
-def test_hedron_prefers_explicit_public_mount_over_stale_runtime_mount() -> None:
+def test_workbench_prefers_explicit_public_mount_over_stale_runtime_mount() -> None:
     resolved = resolve_deployment(
         WorkbenchConfig(host="127.0.0.1", port=8765),
         environ={
             "RS_SERVER_URL": "http://127.0.0.1:8787/",
-            "HEDRON_WORKBENCH_PUBLIC_BASE_URL": "https://workbench.example/s/session/p/new",
+            "FASTAPI_WORKBENCH_PUBLIC_BASE_URL": "https://workbench.example/s/session/p/new",
             "UVICORN_ROOT_PATH": "https://workbench.example/s/session/p/old",
         },
         bound_port=8765,
@@ -140,10 +144,3 @@ def test_hedron_prefers_explicit_public_mount_over_stale_runtime_mount() -> None
 
     assert resolved.external_origin == "https://workbench.example"
     assert resolved.browser_mount == "/s/session/p/new"
-
-
-def test_hedron_mounted_redirect_never_uses_relative_parent_depth() -> None:
-    response = mounted_redirect("/pipeline", mount="/s/session/p/8765")
-
-    assert response.status_code == 303
-    assert response.headers["location"] == "/s/session/p/8765/pipeline"

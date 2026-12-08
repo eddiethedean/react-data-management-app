@@ -142,7 +142,7 @@ navigation collapse, and long-page scrolling. Mobile is not an art-direction tar
 for this pass.
 
 The [current desktop gallery](screenshots/README.md) shows both Folio color modes and recorded
-transfer motion. Its [capture script](../scripts/capture_docs_screenshots.cjs) exercises the real
+transfer motion. Its [capture script](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/scripts/capture_docs_screenshots.cjs) exercises the real
 UI without DOM or stylesheet overrides.
 
 See [hedron-enhancement-issues.md](hedron-enhancement-issues.md) for the upstream

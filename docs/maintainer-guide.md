@@ -7,11 +7,9 @@ the [user guide](user-guide.md). For production deployment, follow [deploy.md](d
 
 ## Product boundaries
 
-Data Mover is a server-rendered browser application: FastAPI routes return Hedron/HTML fragments and
-HTMX performs navigation and mutations. It is not a public JSON or OpenAPI resource API. The
-application owns authentication, sessions, CSRF, response headers, authorization, persistence, and
-audit records. Hedron owns UI composition and presentation primitives; it does not replace those
-security authorities.
+Data Mover is a React browser application with a FastAPI backend. FastAPI owns account sessions,
+domain policy, provider access, persistence, and audit records. The React client calls an internal
+JSON API on the same origin.
 
 The two runtime modes have intentionally different guarantees:
 
@@ -26,7 +24,7 @@ application data in demo mode.
 The core request and transfer flow is intentionally split so each boundary has one authority:
 
 ```text
-Browser / HTMX
+Browser / React
     │  page, action, fragment
     ▼
 app/ui ───────► app/services ───────► SQLAlchemy / DB
@@ -45,7 +43,7 @@ rules. That is the quickest way to introduce authorization drift or an unrecover
 
 | Area | Responsibility |
 |---|---|
-| `app/main.py` | FastAPI/Hedron application assembly, middleware, startup checks |
+| `app/main.py` | FastAPI application assembly, middleware, startup checks |
 | `app/config.py` | Typed environment settings and production validation |
 | `app/application/` | Framework-neutral commands that pass explicit route and writer policies into services |
 | `app/ui/` | Pages, actions, fragments, shell layout, design recipes, SafeUrl helpers, forms, and interaction regions |
@@ -143,11 +141,6 @@ Useful commands:
 ```bash
 make schema-status
 make check
-make hedron-check
-make posit-check
-make hedron-build
-python -m hedron --app app.main:app routes
-hedron-posit check app.main:app --discover
 fastapi-workbench doctor app.main:app --live --discover
 ```
 
@@ -161,20 +154,9 @@ rows remain available for the next email-producing request or `python -m app sen
 
 ### UI routes and interactions
 
-- Register browser GETs with `@app.page`.
-- Register mutations with `@app.action`.
-- Use `@app.view` for composable lazy regions and `HedronRouter.view` for dependency-heavy or
-  multi-region interactions.
-- Define every address with the mount-aware helpers in `app/ui/urls.py`.
-- Declare the smallest valid `fragment_regions` allowlist in interaction routes.
-- Return pages through `render_authenticated_view` or the existing page response helpers.
-- Return mutation fragments through `ok_fragment` / `interaction_response`; preserve CSRF validation.
-- Keep application JavaScript limited to product-owned progressive enhancement. Hedron owns HTMX
-  loading, history, polling, and standard control behavior.
-
-When adding a region, update both `app/ui/regions.py` and `APP_REGIONS` in
-`app/ui/interactions.py`. Test the target allowlist, OOB updates, mount-aware URLs, and browser
-history behavior.
+Add a React route in `frontend/src/main.tsx` and register its browser URL in the server shell
+allowlist. Use the shared client for requests and typed FastAPI routes for data access. Check
+authentication and CSRF on mutations. Test mount-aware URLs and browser navigation.
 
 ### Service boundaries
 
@@ -198,18 +180,12 @@ Keep routes thin and make domain rules testable without a browser or database wh
 
 ### UI visual changes
 
-Use current Hedron primitives, recipes, the built-in Folio theme, and named spacing tokens for new
-presentation. Do not add a product theme stylesheet. Component behavior and interaction states
-remain owned by Hedron. Keep the desktop shell compact enough that the active workspace controls
-appear early, and ensure progress labels reflect the run actually displayed. In narrow sidebar
-panels, give form fields the full available width. For a desktop visual pass, exercise the primary
-auth, workspace, form, data, and administration surfaces in both light and dark modes, including
-keyboard focus and browser console output.
+Reuse the React components and theme variables in `frontend/src`. Exercise the primary auth,
+workspace, data, and administration surfaces in both color modes. Check keyboard focus and browser
+console output.
 
-Run `make demo` for the browser pass. Use the seeded account and fake providers; never put real
-credentials into a visual test. Reload after server-side changes when the server is not running in
-reload mode. Run `make hedron-check` and `make hedron-build` after changing routes, components, or
-theme metadata.
+Run `make demo` to build and open the synthetic application. Run `make browser-check` to exercise
+the desktop workflows.
 
 ### Desktop information architecture and safety defaults
 
@@ -288,7 +264,7 @@ run events, and audit rows; restoring only the user table is not a complete appl
 
 ## Background runtime and operational processes
 
-The Hedron app owns email delivery, real transfers, lease recovery, and retention cleanup in-process:
+The FastAPI app owns email delivery, real transfers, lease recovery, and retention cleanup in-process:
 
 ```bash
 python -m app serve
@@ -364,11 +340,11 @@ uv run --locked --extra dev make check
 ```
 
 It runs Ruff lint and format checks, basedpyright, documentation path/section-anchor checks,
-Hedron route checks, the Posit compatibility matrix, Databricks test-tool setup, application
+the React build, Databricks test-tool setup, application
 pytest with xdist and 80% aggregate coverage, the critical-module and branch floors from
 [`scripts/check_test_coverage.py`](../scripts/check_test_coverage.py), dependency-isolated demo-app
 tests, and two desktop Chromium workflows. CI exercises Python 3.11, 3.12 and 3.13; it builds
-the Hedron production manifest on Python 3.11. See the [workflow](../.github/workflows/ci.yml).
+the bundled React assets. See the [workflow](../.github/workflows/ci.yml).
 
 An additional opt-in local analyzer is `uv run --locked --extra dev make skylos`
 (pinned Skylos analysis with upload disabled). It is separate from the default quality gate.
@@ -377,7 +353,6 @@ For a focused UI iteration before the complete gate, run:
 
 ```bash
 uv run --locked --extra dev pytest tests/test_ui_shell.py tests/test_ui_interactions.py tests/test_pipelines.py
-uv run --locked --extra dev make hedron-check
 git diff --check
 ```
 
@@ -421,7 +396,7 @@ Before merging or deploying:
 
 1. Review changes against [SECURITY.md](../SECURITY.md) and the production security gate.
 2. Confirm secrets are not present in Git, logs, fixtures, screenshots, or generated manifests.
-3. Run `make check`, `make hedron-security-check`, and `make hedron-build`.
+3. Run `make check` and the licensed Posit smoke suites when deployment behavior changes.
 4. Exercise sign-in, connection save/test, CSV scan, pipeline save/run/cancel, account sessions, and
    admin actions in a desktop browser for UI changes. Confirm the Pipeline primary actions remain
    visible before capability detail, the invitation role defaults to **User**, and admin navigation
@@ -431,20 +406,11 @@ Before merging or deploying:
 6. Inspect `git diff --check` and `git status --short` before committing.
 7. Push the branch and verify the GitHub Actions CI run is green before announcing the change.
 
-### Dependency and Hedron upgrades
+### Dependency upgrades
 
-Review the dependency bounds in `pyproject.toml`, read the upstream release notes, and inspect the
-checked-out Hedron source when a component or styling capability is involved. Then:
-
-1. Update the bounded dependency and lock/install environment.
-2. Run `make hedron-check`, `python -m hedron --app app.main:app routes`, and `make check`.
-3. Run `make hedron-build` and verify the generated manifest is not accidentally committed unless
-   the release process requires it.
-4. Perform a browser pass on authentication, expanded/collapsed desktop navigation, forms, tabs,
-   dialogs, lazy regions, polling, errors, and both supported color modes at wide and medium desktop
-   widths.
-5. Record missing native capabilities as an upstream Hedron issue instead of reintroducing product
-   CSS or a parallel client-side authority.
+Review the upstream compatibility notes, update the appropriate lockfile, and run `make check`.
+Rehearse mounted login, refresh, and logout in Connect or Workbench when a proxy, ASGI, or browser
+routing dependency changes.
 
 ### Handoff notes
 
@@ -464,7 +430,7 @@ Every operationally meaningful change should leave behind:
 - [Deployment guide](deploy.md)
 - [Authentication modes](auth-modes.md)
 - [Troubleshooting](troubleshooting.md)
-- [Hedron integration](hedron.md)
+- [Previous Hedron integration](hedron.md)
 - [Contributing](../CONTRIBUTING.md)
 - [Security decision register](../SECURITY.md)
 

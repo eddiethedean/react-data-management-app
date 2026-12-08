@@ -50,13 +50,13 @@ The local emulator supplies markers through schema inspection and live marking r
 ## Acceptance criteria and implementation
 
 - Configured Foundry markers are normalized and matched in [guardrails.py](../../app/domain/pipelines/guardrails.py) and [foundry.py](../../app/connectors/foundry.py).
-- Table and column markers are carried by the source schema and rendered separately in [pipeline.py](../../app/ui/routes/pipeline.py).
+- Table and column markers are carried by the source schema and rendered separately in [pipeline.py](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py).
 - Findings expose marker source and affected name, not cell values. Catalog schema cache examples are cleared in [catalogs.py](../../app/services/catalogs.py).
 - The Foundry reader rejects unavailable or malformed sensitivity responses and follows resource-marking pagination in [foundry.py](../../app/connectors/foundry.py).
 
 ## Related implementation
 
-[Foundry connector](../../app/connectors/foundry.py) · [Catalog service](../../app/services/catalogs.py) · [Guardrail domain](../../app/domain/pipelines/guardrails.py) · [Pre-run review](../../app/ui/routes/pipeline.py)
+[Foundry connector](../../app/connectors/foundry.py) · [Catalog service](../../app/services/catalogs.py) · [Guardrail domain](../../app/domain/pipelines/guardrails.py) · [Pre-run review](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py)
 
 
 ## Related Jira tasks

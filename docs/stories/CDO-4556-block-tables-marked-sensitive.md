@@ -54,11 +54,11 @@ Both images use a synthetic `restricted` resource marking from the local emulato
 
 - The transfer engine checks table markers before extraction and returns a blocked run in [transfer_engine.py](../../app/services/transfer_engine.py).
 - The run summary identifies the table-level marking and the pre-write block; guardrail_json records the finding and blocked outcome through [pipeline_runs.py](../../app/services/pipeline_runs.py).
-- The UI labels the table-level finding and disables the SSN scan action in [pipeline.py](../../app/ui/routes/pipeline.py).
+- The UI labels the table-level finding and disables the SSN scan action in [pipeline.py](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py).
 
 ## Related implementation
 
-[Foundry inspection](../../app/connectors/foundry.py) · [Transfer engine](../../app/services/transfer_engine.py) · [Run record service](../../app/services/pipeline_runs.py) · [Pre-run review](../../app/ui/routes/pipeline.py)
+[Foundry inspection](../../app/connectors/foundry.py) · [Transfer engine](../../app/services/transfer_engine.py) · [Run record service](../../app/services/pipeline_runs.py) · [Pre-run review](https://github.com/eddiethedean/user-token-management-app/blob/f5425dec29be28c2ae862a74a76d49f0e63636ba/app/ui/routes/pipeline.py)
 
 
 ## Related Jira tasks

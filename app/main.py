@@ -1,7 +1,9 @@
-"""Hedron Data Mover application factory."""
+"""FastAPI application factory for Data Mover."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import re
 import sys
@@ -14,28 +16,24 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlencode
 
-from fastapi import HTTPException, Request, Response, status
-from fastapi.exception_handlers import (
-    http_exception_handler,
-)
+from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from hedron import Heading, RenderMode, html
-from hedron.htmx import is_htmx_request
-from hedron.responses import render_component_response
-from hedron_core.request_budget import RequestBudget, reset_request_budget, set_request_budget
-from hedron_posit import ConnectConfig, HedronPosit, PositConfig
+from fastapi_workbench import resolve_deployment
 from pydantic import BaseModel
 from sqlalchemy import text
 from starlette._utils import get_route_path
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app import APP_VERSION
+from app.api import diagnostic_report_api
+from app.api import router as react_api_router
 from app.application.feedback import request_failure
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.dependencies import clear_auth_cookies, set_auth_cookies, set_session_csrf_cookie
-from app.infrastructure.catalog_factory import build_catalog_runner
-from app.infrastructure.pipeline_authoring import build_pipeline_authoring_operation
+from app.infrastructure.http_mount import redirect_path, validate_connect_request
 from app.logging_config import (
     bind_reference,
     bind_request_id,
@@ -47,23 +45,9 @@ from app.logging_config import (
 from app.operational_errors import collect_operational_errors, persist_operational_errors
 from app.scheduled_events import midnight_event_scheduler
 from app.schema import assert_schema_current
-from app.security.cookies import APPLICATION_COOKIE_NAMES
 from app.services.auth import ensure_default_roles
-from app.ui.design_system import surface_card
-from app.ui.hedron_styles import desktop_default_styles
-from app.ui.interactions import (
-    ERROR_RESPONSE_POLICY,
-    htmx_redirect,
-    interaction_response,
-    ok_fragment,
-    request_feedback,
-    request_feedback_oob,
-)
-from app.ui.layout import alert_box, app_shell
-from app.ui.partials import request_error
-from app.ui.routes import register_routes
-from app.ui.security_policy import access_registry_security_policy
-from app.ui.urls import USER_PROMOTION_PATH, htmx_redirect_path, redirect_path
+from app.services.submission_admission import SubmissionsPaused
+from app.ui.react_shell import react_shell_response, should_serve_react
 
 settings = get_settings()
 configure_logging(level=settings.log_level, log_format=settings.log_format)
@@ -148,12 +132,8 @@ def _service_unavailable_response(request: Request) -> Response:
     )
 
 
-# Data Mover owns CSRF; disable Hedron's Starlette-session CSRF.
-AR_SECURITY = access_registry_security_policy()
-
-
 @asynccontextmanager
-async def lifespan(app: HedronPosit) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from app.database import engine, stable_session_factory
     from app.infrastructure.runtime import ExecutionRuntime
     from app.services.pipeline_tasks import abort_legacy_startup, begin_legacy_startup
@@ -262,74 +242,7 @@ async def lifespan(app: HedronPosit) -> AsyncIterator[None]:
             app.state.runtime_lifecycle = "closed"
 
 
-app = HedronPosit(
-    title=settings.app_name,
-    version=APP_VERSION,
-    docs_url=None if settings.is_production else "/docs",
-    redoc_url=None,
-    lifespan=lifespan,
-    security=AR_SECURITY,
-    session_secret=settings.csrf_secret,
-    enable_sessions=False,
-    explorer="off",
-    theme="folio",
-    default_styles=False,
-    external_base_url=settings.public_base_url,
-    posit=PositConfig(
-        connect=ConnectConfig(
-            trusted_peers=tuple(sorted({"127.0.0.1", "::1", *settings.trusted_proxy_ip_set})),
-            owned_cookie_names=tuple(sorted(APPLICATION_COOKIE_NAMES)),
-        )
-    ),
-)
-app.state.settings = settings
-app.state.ready = False
-app.state.execution = None
-app.state.runtime_lifecycle = "not_started"
-
-static_directory = Path(__file__).resolve().parent / "static"
-
-
-@app.get("/app-assets/hedron-desktop.css", include_in_schema=False)
-def hedron_desktop_styles() -> Response:
-    """Serve Hedron's native stylesheet, including responsive viewport rules."""
-
-    return Response(
-        desktop_default_styles(),
-        media_type="text/css",
-        headers={"Cache-Control": "public, max-age=3600"},
-    )
-
-
-app.mount("/assets", StaticFiles(directory=static_directory), name="assets")
-
-
-def _request_execution(request: Request):
-    """Resolve the runtime admitted for this request."""
-
-    state = request.app.state
-    request_execution = getattr(getattr(request, "state", None), "execution", None)
-    lifecycle = getattr(state, "runtime_lifecycle", None)
-    if request_execution is not None:
-        return request_execution
-    if lifecycle in {"accepting", "draining", "fixture"}:
-        execution = getattr(state, "execution", None)
-        if execution is not None:
-            return execution
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
-    raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
-
-
-register_routes(
-    app,
-    catalog_runner_factory=lambda request: build_catalog_runner(_request_execution(request)),
-    authoring_operation_factory=lambda request: build_pipeline_authoring_operation(
-        _request_execution(request)
-    ),
-)
-
-
-def create_app(settings_override=None) -> HedronPosit:
+def create_app(settings_override=None) -> FastAPI:
     """Compose an independent app instance for tests and embedded deployments.
 
     ``app.main:app`` remains the production entrypoint. A caller that needs a
@@ -350,7 +263,7 @@ def create_app(settings_override=None) -> HedronPosit:
     composition = compose_application(settings_override)
 
     @asynccontextmanager
-    async def composed_lifespan(instance: HedronPosit):
+    async def composed_lifespan(instance: FastAPI):
         from app.services.pipeline_tasks import (
             drain_background_runtime,
             raise_runtime_shutdown_outcome,
@@ -426,82 +339,257 @@ def create_app(settings_override=None) -> HedronPosit:
             finally:
                 instance.state.runtime_lifecycle = "closed"
 
-    instance = HedronPosit(
-        title=settings_override.app_name,
-        version=APP_VERSION,
-        docs_url=None if settings_override.is_production else "/docs",
-        redoc_url=None,
-        lifespan=composed_lifespan,
-        security=AR_SECURITY,
-        session_secret=settings_override.csrf_secret,
-        enable_sessions=False,
-        explorer="off",
-        theme="folio",
-        default_styles=False,
-        external_base_url=settings_override.public_base_url,
-        posit=PositConfig(
-            connect=ConnectConfig(
-                trusted_peers=tuple(
-                    sorted({"127.0.0.1", "::1", *settings_override.trusted_proxy_ip_set})
-                ),
-                owned_cookie_names=tuple(sorted(APPLICATION_COOKIE_NAMES)),
-            )
-        ),
-    )
+    instance = _build_app(settings_override, composed_lifespan)
     instance.state.composition = composition
-    instance.state.settings = settings_override
-    instance.state.ready = False
-    instance.state.execution = None
-    instance.state.runtime_lifecycle = "not_started"
 
     def composed_settings(request: Request):
         return getattr(request.state, "settings", settings_override)
 
     instance.dependency_overrides[settings_dependency] = composed_settings
-    instance.mount("/assets", StaticFiles(directory=static_directory), name="assets")
-    register_routes(
-        instance,
-        catalog_runner_factory=lambda request: build_catalog_runner(_request_execution(request)),
-        authoring_operation_factory=lambda request: build_pipeline_authoring_operation(
-            _request_execution(request)
-        ),
-    )
-    instance.middleware("http")(security_and_session_middleware)
-    instance.add_exception_handler(HTTPException, cast(Any, friendly_http_errors))
-    instance.add_exception_handler(RequestValidationError, cast(Any, friendly_validation_errors))
-    instance.add_exception_handler(Exception, cast(Any, friendly_unexpected_errors))
-
-    @instance.get("/health", include_in_schema=False, response_model=HealthStatus)
-    def composed_health() -> HealthStatus:
-        return HealthStatus(status="ok")
-
-    @instance.get("/ready", include_in_schema=False, response_model=ReadyStatus)
-    def composed_ready(request: Request, response: Response) -> ReadyStatus:
-        if not getattr(instance.state, "ready", False):
-            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-            return ReadyStatus(status="unavailable")
-        execution = getattr(request.state, "execution", None)
-        if execution is None:
-            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-            return ReadyStatus(status="unavailable")
-        try:
-            with execution.sessions() as db:
-                db.execute(text("SELECT 1"))
-        except Exception:
-            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-            return ReadyStatus(status="unavailable")
-        return ReadyStatus(status="ready")
-
-    @instance.get("/app-assets/hedron-desktop.css", include_in_schema=False)
-    def composed_hedron_desktop_styles() -> Response:
-        return Response(
-            desktop_default_styles(),
-            media_type="text/css",
-            headers={"Cache-Control": "public, max-age=3600"},
-        )
-
-    instance.add_middleware(RuntimeOwnershipMiddleware)
     return instance
+
+
+UI_API_PREFIX = "/api/ui/v1"
+API_MULTIPART_PARTS_LIMIT = 16
+API_FORM_FIELDS_LIMIT = 256
+API_REQUEST_BODY_LIMIT = 10 * 1024 * 1024
+API_MULTIPART_BODY_LIMIT = 6 * 1024 * 1024
+API_RESPONSE_BODY_LIMIT = 10 * 1024 * 1024
+API_REQUEST_DEADLINE_SECONDS = 120
+
+
+def _is_ui_api_path(path: str) -> bool:
+    return path == UI_API_PREFIX or path.startswith(UI_API_PREFIX + "/")
+
+
+class _MultipartPartsExceeded(MultiPartException):
+    pass
+
+
+class _BudgetedMultipartParser(MultiPartParser):
+    """Count both file and field parts at the parser's part boundary."""
+
+    _part_count = 0
+
+    def on_part_begin(self) -> None:
+        self._part_count += 1
+        if self._part_count > API_MULTIPART_PARTS_LIMIT:
+            raise _MultipartPartsExceeded("Too many multipart parts.")
+        super().on_part_begin()
+
+
+async def _send_api_budget_error(scope, send, *, status_code: int, code: str, message: str) -> None:
+    reference_id = f"ref-{uuid.uuid4().hex[:16]}"
+    request_id = _safe_request_id(
+        next(
+            (
+                value.decode("latin-1", errors="ignore")
+                for name, value in scope.get("headers", ())
+                if bytes(name).lower() == b"x-request-id"
+            ),
+            "",
+        )
+    )
+    body = json.dumps({"detail": message, "error_code": code, "reference_id": reference_id}).encode(
+        "utf-8"
+    )
+    headers = [
+        (b"content-type", b"application/json; charset=utf-8"),
+        (b"content-length", str(len(body)).encode("ascii")),
+        (b"cache-control", b"no-store"),
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"DENY"),
+        (b"referrer-policy", b"no-referrer"),
+        (b"x-request-id", request_id.encode("ascii")),
+        (b"x-support-reference", reference_id.encode("ascii")),
+        (
+            b"content-security-policy",
+            b"default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    ]
+    await send({"type": "http.response.start", "status": status_code, "headers": headers})
+    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
+async def _buffer_api_request(scope, receive, send):
+    """Bound API bodies before FastAPI or multipart parsing consumes them."""
+    path = get_route_path(scope)
+    if not _is_ui_api_path(path) or scope.get("method") in {"GET", "HEAD", "OPTIONS"}:
+        return receive, False
+    headers = [(bytes(name).lower(), bytes(value)) for name, value in scope.get("headers", ())]
+    lengths = [value for name, value in headers if name == b"content-length"]
+    content_type = next(
+        (value.decode("latin-1").lower() for name, value in headers if name == b"content-type"), ""
+    )
+    media_type = content_type.split(";", 1)[0].strip()
+    is_multipart = media_type == "multipart/form-data"
+    maximum = (
+        API_MULTIPART_BODY_LIMIT
+        if is_multipart and path == UI_API_PREFIX + "/uploads/csv"
+        else API_REQUEST_BODY_LIMIT
+    )
+    if lengths:
+        try:
+            declared = [int(value) for value in lengths]
+        except ValueError:
+            await _send_api_budget_error(
+                scope,
+                send,
+                status_code=400,
+                code="invalid_content_length",
+                message="The request could not be read.",
+            )
+            return None, True
+        if len(set(declared)) != 1 or declared[0] < 0:
+            await _send_api_budget_error(
+                scope,
+                send,
+                status_code=400,
+                code="invalid_content_length",
+                message="The request could not be read.",
+            )
+            return None, True
+        if declared[0] > maximum:
+            await _send_api_budget_error(
+                scope,
+                send,
+                status_code=413,
+                code="request_too_large",
+                message="The request is larger than the allowed size.",
+            )
+            return None, True
+
+    messages = []
+    size = 0
+    while True:
+        message = await receive()
+        if message.get("type") == "http.disconnect":
+            messages.append(message)
+            break
+        if message.get("type") != "http.request":
+            messages.append(message)
+            continue
+        size += len(message.get("body", b""))
+        if size > maximum:
+            await _send_api_budget_error(
+                scope,
+                send,
+                status_code=413,
+                code="request_too_large",
+                message="The request is larger than the allowed size.",
+            )
+            return None, True
+        messages.append(message)
+        if not message.get("more_body", False):
+            break
+
+    def replay_receive():
+        index = 0
+
+        async def replay():
+            nonlocal index
+            if index < len(messages):
+                message = messages[index]
+                index += 1
+                return message
+            return await receive()
+
+        return replay
+
+    if is_multipart:
+        parsed_request = Request(scope, receive=replay_receive())
+        parser = _BudgetedMultipartParser(
+            parsed_request.headers,
+            parsed_request.stream(),
+            max_files=API_MULTIPART_PARTS_LIMIT,
+            max_fields=API_FORM_FIELDS_LIMIT,
+            max_part_size=maximum,
+        )
+        try:
+            form = await parser.parse()
+        except _MultipartPartsExceeded:
+            await _send_api_budget_error(
+                scope,
+                send,
+                status_code=413,
+                code="too_many_multipart_parts",
+                message="The multipart request contains too many parts.",
+            )
+            return None, True
+        except (MultiPartException, ValueError):
+            await _send_api_budget_error(
+                scope,
+                send,
+                status_code=400,
+                code="invalid_multipart",
+                message="The multipart request could not be read.",
+            )
+            return None, True
+        await form.close()
+    return replay_receive(), False
+
+
+async def _run_api_with_budget(scope, receive, send, application, *, timeout: float) -> None:
+    complete = asyncio.Event()
+    response_messages = []
+    response_size = 0
+
+    async def buffered_send(message) -> None:
+        nonlocal response_size
+        message_type = message.get("type")
+        if message_type == "http.response.start":
+            response_messages.append(message)
+            return
+        if message_type == "http.response.body":
+            response_messages.append(message)
+            response_size += len(message.get("body", b""))
+            if message.get("more_body", False):
+                return
+            if response_size > API_RESPONSE_BODY_LIMIT:
+                response_messages.clear()
+                await _send_api_budget_error(
+                    scope,
+                    send,
+                    status_code=500,
+                    code="response_too_large",
+                    message="The response exceeded the allowed size.",
+                )
+            else:
+                for item in response_messages:
+                    await send(item)
+            complete.set()
+            return
+        await send(message)
+
+    task = asyncio.create_task(application(scope, receive, buffered_send))
+    completion = asyncio.create_task(complete.wait())
+    done, _ = await asyncio.wait(
+        {task, completion},
+        timeout=timeout,
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    if completion in done:
+        # A response has reached the client. Durable background work scheduled
+        # after the response body is no longer covered by the HTTP deadline.
+        await task
+        return
+    if task in done:
+        completion.cancel()
+        await task
+        return
+    task.cancel()
+    completion.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    await _send_api_budget_error(
+        scope,
+        send,
+        status_code=504,
+        code="request_timeout",
+        message="The request exceeded its time limit. Retry after checking the current operation status.",
+    )
 
 
 class RuntimeOwnershipMiddleware:
@@ -565,7 +653,47 @@ class RuntimeOwnershipMiddleware:
                 operation_entered = True
             with collect_operational_errors() as errors:
                 try:
-                    await self.application(scope, receive, send)
+                    try:
+                        request_started = asyncio.get_running_loop().time()
+                        async with asyncio.timeout(API_REQUEST_DEADLINE_SECONDS):
+                            bounded_receive, rejected = await _buffer_api_request(
+                                scope, receive, send
+                            )
+                    except TimeoutError:
+                        await _send_api_budget_error(
+                            scope,
+                            send,
+                            status_code=504,
+                            code="request_timeout",
+                            message="The request exceeded its time limit.",
+                        )
+                        return
+                    if rejected:
+                        return
+                    if _is_ui_api_path(path):
+                        remaining = max(
+                            0.0,
+                            API_REQUEST_DEADLINE_SECONDS
+                            - (asyncio.get_running_loop().time() - request_started),
+                        )
+                        if remaining <= 0:
+                            await _send_api_budget_error(
+                                scope,
+                                send,
+                                status_code=504,
+                                code="request_timeout",
+                                message="The request exceeded its time limit.",
+                            )
+                        else:
+                            await _run_api_with_budget(
+                                scope,
+                                bounded_receive,
+                                send,
+                                self.application,
+                                timeout=remaining,
+                            )
+                    else:
+                        await self.application(scope, bounded_receive, send)
                 finally:
                     if errors is not None and errors.has_events() and operation_entered:
                         from app.services.audit import client_ip
@@ -590,7 +718,6 @@ class RuntimeOwnershipMiddleware:
             unbind_registry(registry_token)
 
 
-@app.middleware("http")
 async def security_and_session_middleware(request: Request, call_next):
     state = request.app.state
     lifecycle = getattr(state, "runtime_lifecycle", None)
@@ -598,6 +725,8 @@ async def security_and_session_middleware(request: Request, call_next):
     execution = getattr(request.state, "execution", None)
     if execution is None:
         execution = getattr(state, "execution", None) if owner_active else None
+    if not validate_connect_request(request):
+        return PlainTextResponse("Invalid Posit Connect application mount.", status_code=400)
     route_path = get_route_path(request.scope)
     is_liveness = route_path == "/health"
     if lifecycle not in {"accepting", "draining", "fixture"} and not is_liveness:
@@ -626,10 +755,6 @@ async def security_and_session_middleware(request: Request, call_next):
         else None
     )
     request.state.execution = execution
-    budget_limits = getattr(AR_SECURITY, "request_budget_limits", None)
-    budget_token = (
-        set_request_budget(RequestBudget(limits=budget_limits)) if budget_limits else None
-    )
     supplied_request_id = request.headers.get("x-request-id", "")
     request.state.request_id = (
         supplied_request_id
@@ -642,7 +767,11 @@ async def security_and_session_middleware(request: Request, call_next):
     started = time.perf_counter()
     request.state.request_started_at = started
     try:
-        response = await call_next(request)
+        response = (
+            react_shell_response(request)
+            if should_serve_react(request)
+            else await call_next(request)
+        )
         rotated = getattr(request.state, "rotated_tokens", None)
         if not getattr(request.state, "auth_cookies_cleared", False):
             if rotated:
@@ -663,9 +792,7 @@ async def security_and_session_middleware(request: Request, call_next):
             "font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; "
             "form-action 'self'"
         )
-        if not route_path.startswith(
-            ("/assets/", "/app-assets/", "/hedron-static/", "/hedron-assets/")
-        ):
+        if not route_path.startswith("/assets/"):
             response.headers["Cache-Control"] = "no-store"
         if active_settings.is_production:
             hsts = "max-age=31536000"
@@ -689,169 +816,71 @@ async def security_and_session_middleware(request: Request, call_next):
         return await friendly_unexpected_errors(request, exc)
     finally:
         clear_request_id()
-        if budget_token is not None:
-            reset_request_budget(budget_token)
         if owns_binding:
             unbind_runtime(runtime_token)
             unbind_registry(registry_token)
 
 
-app.add_middleware(RuntimeOwnershipMiddleware)
-
-
 def _is_promotion_request(request: Request) -> bool:
     return (
         request.method == "POST"
-        and getattr(request.scope.get("route"), "path", None) == USER_PROMOTION_PATH
+        and getattr(request.scope.get("route"), "path", None)
+        == "/api/ui/v1/admin/users/{user_id}/promote"
     )
 
 
-async def _htmx_error_response(
+def _browser_request(request: Request) -> bool:
+    return not _is_ui_api_path(get_route_path(request.scope)) and (
+        "text/html" in request.headers.get("accept", "")
+    )
+
+
+def _request_error(
     request: Request,
-    *,
     message: str,
-    title: str,
-    reference_id: str,
+    *,
     status_code: int,
     headers: Mapping[str, str] | None = None,
+    reference_id: str | None = None,
 ) -> Response:
-    if _is_promotion_request(request):
-        # Put focusable feedback in the primary swap. An out-of-band update to
-        # the same host would otherwise be overwritten by the primary content.
-        content = request_feedback(message, title=title, reference_id=reference_id)
-        oob = ()
-    else:
-        content = html.div(
-            request_error(message),
-            html.p(f"Reference: {reference_id}", role="caption") if reference_id else None,
-        )
-        oob = (request_feedback_oob(message, title=title, reference_id=reference_id),)
-    return await interaction_response(
-        request,
-        ok_fragment(
-            content,
-            oob=oob,
-            status_code=status_code,
-            headers=headers,
-            retarget="#hedron-toast",
-            reswap="innerHTML",
-            policy=ERROR_RESPONSE_POLICY,
-        ),
-        authenticated=bool(getattr(request.state, "hedron_authenticated", False)),
-        allow_undeclared_targets=True,
+    reference_id = reference_id or getattr(request.state, "support_reference", "")
+    if _browser_request(request):
+        text_body = f"{message} Reference: {reference_id}." if reference_id else message
+        return PlainTextResponse(text_body, status_code=status_code, headers=headers)
+    return JSONResponse(
+        {"detail": message, "reference_id": reference_id},
+        status_code=status_code,
+        headers=headers,
     )
 
 
-@app.exception_handler(HTTPException)
-async def friendly_http_errors(request: Request, exc: HTTPException):
+async def friendly_http_errors(request: Request, exc: StarletteHTTPException) -> Response:
     request.state.operational_error_facts = {
         "exception_type": type(exc).__name__,
         "error_code": f"http_{exc.status_code}",
     }
-    active_settings = getattr(request.state, "settings", None) or getattr(
-        request.app.state, "settings", settings
-    )
-    is_htmx = is_htmx_request(request)
-    accepts_html = "text/html" in request.headers.get("accept", "")
-    if exc.status_code == status.HTTP_401_UNAUTHORIZED and (accepts_html or is_htmx):
-        if _is_promotion_request(request):
-            next_path = "/admin/users"
-        else:
-            next_path = get_route_path(request.scope)
-            if request.url.query:
-                next_path += f"?{request.url.query}"
+    if exc.status_code == 401 and _browser_request(request):
+        next_path = get_route_path(request.scope)
+        if request.url.query:
+            next_path += f"?{request.url.query}"
         login_path = f"/login?{urlencode({'next': next_path})}"
-        if is_htmx:
-            response = await interaction_response(
-                request,
-                htmx_redirect(htmx_redirect_path(login_path)),
-                authenticated=False,
-            )
-        else:
-            response = RedirectResponse(
-                redirect_path(request, login_path),
-                status_code=status.HTTP_303_SEE_OTHER,
-            )
-        clear_auth_cookies(response, active_settings, request)
+        response = RedirectResponse(redirect_path(request, login_path), status_code=303)
+        clear_auth_cookies(response, request.state.settings, request)
         return response
-    reference_id = getattr(request.state, "support_reference", "")
     detail = exc.detail if isinstance(exc.detail, str) else "The request could not be completed."
-    if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
-        retry_after = max(1, int((exc.headers or {}).get("Retry-After", "60")))
-        detail = f"Too many requests. Please wait {retry_after} seconds before trying again."
-    outcome = None
-    if exc.status_code >= 500:
-        outcome = request_failure(reference_id=reference_id)
-        detail = _PROMOTION_OUTCOME_UNKNOWN if _is_promotion_request(request) else outcome.message
-    if is_htmx:
-        feedback_title = (
-            "Too many requests"
-            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS
-            else "Request could not be completed."
+    if exc.status_code >= 500 and (_browser_request(request) or _is_promotion_request(request)):
+        detail = (
+            _PROMOTION_OUTCOME_UNKNOWN
+            if _is_promotion_request(request)
+            else request_failure().message
         )
-        if outcome is not None:
-            feedback_title = outcome.title
-        return await _htmx_error_response(
-            request,
-            message=detail,
-            title=feedback_title,
-            reference_id=reference_id,
-            status_code=exc.status_code,
-            headers=exc.headers,
-        )
-    if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS and accepts_html:
-        page = app_shell(
-            surface_card(
-                Heading("Too many requests", level=1),
-                html.p(
-                    f"Please wait {(exc.headers or {}).get('Retry-After', '60')} seconds and try again."
-                ),
-                html.p(f"Reference: {reference_id}", role="caption") if reference_id else None,
-                recipe="data-mover-auth-panel",
-                class_="auth-card",
-            ),
-            request=request,
-            settings=active_settings,
-            auth=None,
-            page_title="Too many requests",
-        )
-        return render_component_response(
-            page,
-            request=request,
-            mode=RenderMode.PAGE,
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            extra_headers=exc.headers,
-        )
-    if accepts_html and 400 <= exc.status_code < 600:
-        if exc.status_code == status.HTTP_403_FORBIDDEN:
-            detail = "You do not have permission to perform this action."
-        elif exc.status_code == status.HTTP_404_NOT_FOUND:
-            detail = "The requested page or record was not found."
-        page = app_shell(
-            surface_card(
-                Heading("Request error", level=1),
-                alert_box(detail),
-                html.p(f"Reference: {reference_id}", role="caption") if reference_id else None,
-                html.p(f"Status {exc.status_code}"),
-                recipe="data-mover-auth-panel",
-                class_="auth-card",
-            ),
-            request=request,
-            settings=active_settings,
-            auth=None,
-            page_title="Request error",
-        )
-        return render_component_response(
-            page,
-            request=request,
-            mode=RenderMode.PAGE,
-            status_code=exc.status_code,
-            extra_headers=exc.headers,
-        )
-    return await http_exception_handler(request, exc)
+    return _request_error(request, detail, status_code=exc.status_code, headers=exc.headers)
 
 
-@app.exception_handler(RequestValidationError)
+async def submissions_paused_error(request: Request, exc: SubmissionsPaused) -> Response:
+    return await friendly_http_errors(request, HTTPException(status_code=409, detail=str(exc)))
+
+
 async def friendly_validation_errors(request: Request, exc: RequestValidationError):
     errors = exc.errors()
     # These are Pydantic error codes, never the submitted input or raw message.
@@ -873,52 +902,9 @@ async def friendly_validation_errors(request: Request, exc: RequestValidationErr
         "validation_error_types": ", ".join(error_types[:20]),
         "validation_missing_fields": ", ".join(missing_fields[:20]),
     }
-    active_settings = getattr(request.state, "settings", None) or getattr(
-        request.app.state, "settings", settings
-    )
-    reference_id = getattr(request.state, "support_reference", "")
-    if not is_htmx_request(request) and "text/html" not in request.headers.get("accept", ""):
-        return JSONResponse(
-            {"detail": "Check the submitted values and try again.", "reference_id": reference_id},
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            headers={"X-Support-Reference": reference_id} if reference_id else None,
-        )
-    message = "Check the submitted values and try again."
-    if is_htmx_request(request):
-        return await _htmx_error_response(
-            request,
-            message=message,
-            title="Check the submitted values",
-            reference_id=reference_id,
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-        )
-    page = app_shell(
-        surface_card(
-            Heading("Request error", level=1),
-            alert_box(message),
-            html.p(
-                f"Reference: {reference_id}",
-                role="caption",
-            )
-            if reference_id
-            else None,
-            recipe="data-mover-auth-panel",
-            class_="auth-card",
-        ),
-        request=request,
-        settings=active_settings,
-        auth=None,
-        page_title="Request error",
-    )
-    return render_component_response(
-        page,
-        request=request,
-        mode=RenderMode.PAGE,
-        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-    )
+    return _request_error(request, "Check the submitted values and try again.", status_code=422)
 
 
-@app.exception_handler(Exception)
 async def friendly_unexpected_errors(request: Request, exc: Exception):
     """Return a safe support reference when an unexpected request error escapes a route."""
 
@@ -943,48 +929,13 @@ async def friendly_unexpected_errors(request: Request, exc: Exception):
     )
     outcome = request_failure(reference_id=reference_id)
     message = _PROMOTION_OUTCOME_UNKNOWN if _is_promotion_request(request) else outcome.message
-    active_settings = getattr(request.state, "settings", None) or getattr(
-        request.app.state, "settings", settings
+    return _request_error(
+        request,
+        message,
+        status_code=500,
+        headers={"X-Request-ID": request_id, "X-Support-Reference": reference_id},
+        reference_id=reference_id,
     )
-    accepts_html = "text/html" in request.headers.get("accept", "")
-    if is_htmx_request(request):
-        response = await _htmx_error_response(
-            request,
-            message=message,
-            title=outcome.title,
-            reference_id=reference_id,
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        )
-    elif accepts_html:
-        response = render_component_response(
-            app_shell(
-                surface_card(
-                    Heading(outcome.title, level=1),
-                    alert_box(message),
-                    html.p(f"Reference: {reference_id}", role="caption"),
-                    recipe="data-mover-auth-panel",
-                    class_="auth-card",
-                ),
-                request=request,
-                settings=active_settings,
-                auth=None,
-                page_title=outcome.title,
-            ),
-            request=request,
-            mode=RenderMode.PAGE,
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        )
-    else:
-        response = JSONResponse(
-            {
-                "detail": message,
-                "reference_id": reference_id,
-            },
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        )
-    response.headers["X-Request-ID"] = request_id
-    response.headers["X-Support-Reference"] = reference_id
-    return response
 
 
 class HealthStatus(BaseModel):
@@ -995,12 +946,10 @@ class ReadyStatus(BaseModel):
     status: Literal["ready", "unavailable"]
 
 
-@app.get("/health", include_in_schema=False, response_model=HealthStatus)
 def health() -> HealthStatus:
     return HealthStatus(status="ok")
 
 
-@app.get("/ready", include_in_schema=False, response_model=ReadyStatus)
 def ready(request: Request, response: Response) -> ReadyStatus:
     if not getattr(request.app.state, "ready", False):
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
@@ -1017,3 +966,40 @@ def ready(request: Request, response: Response) -> ReadyStatus:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return ReadyStatus(status="unavailable")
     return ReadyStatus(status="ready")
+
+
+def _build_app(configuration: Settings, app_lifespan) -> FastAPI:
+    instance = FastAPI(
+        title=configuration.app_name,
+        version=APP_VERSION,
+        docs_url=None if configuration.is_production else "/docs",
+        redoc_url=None,
+        openapi_url=None if configuration.is_production else "/openapi.json",
+        lifespan=app_lifespan,
+        root_path=resolve_deployment(compatibility_aliases=False).browser_mount,
+    )
+    instance.state.settings = configuration
+    instance.state.ready = False
+    instance.state.execution = None
+    instance.state.runtime_lifecycle = "not_started"
+    static = Path(__file__).resolve().parent / "static"
+    instance.mount("/assets", StaticFiles(directory=static), name="assets")
+    instance.include_router(react_api_router)
+    instance.add_api_route("/health", health, include_in_schema=False)
+    instance.add_api_route("/ready", ready, include_in_schema=False)
+    instance.add_api_route(
+        "/admin/diagnostics/runs/{run_id}/report",
+        diagnostic_report_api,
+        methods=["GET"],
+        include_in_schema=False,
+    )
+    instance.middleware("http")(security_and_session_middleware)
+    instance.add_exception_handler(StarletteHTTPException, cast(Any, friendly_http_errors))
+    instance.add_exception_handler(SubmissionsPaused, cast(Any, submissions_paused_error))
+    instance.add_exception_handler(RequestValidationError, cast(Any, friendly_validation_errors))
+    instance.add_exception_handler(Exception, cast(Any, friendly_unexpected_errors))
+    instance.add_middleware(RuntimeOwnershipMiddleware)
+    return instance
+
+
+app = _build_app(settings, lifespan)

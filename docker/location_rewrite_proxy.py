@@ -27,7 +27,7 @@ LISTEN_PORT = int(os.environ.get("REWRITE_PORT", "8788"))
 def _upstream_parts():
     parsed = urlsplit(UPSTREAM)
     try:
-        parsed.port
+        _ = parsed.port
     except ValueError as exc:
         raise ValueError("REWRITE_UPSTREAM must have a valid port") from exc
     if (
@@ -62,8 +62,12 @@ def _rewrite_location(value: str) -> str:
     return candidate
 
 
-async def proxy(request: Request) -> Response:  # skylos: ignore[SKY-D216] The upstream origin is fixed by validated deployment configuration; request input can only set its relative path and query.
+async def proxy(
+    request: Request,
+) -> Response:  # skylos: ignore[SKY-D216] The upstream origin is fixed by validated deployment configuration; request input can only set its relative path and query.
     request_path = request.url.path
+    if request_path == PROXY_PREFIX or request_path.startswith(PROXY_PREFIX + "/"):
+        request_path = request_path.removeprefix(PROXY_PREFIX) or "/"
     parsed_path = urlsplit(request_path)
     if not request_path.startswith("/") or parsed_path.scheme or parsed_path.netloc:
         raise ValueError("The proxy request path must be origin-relative.")

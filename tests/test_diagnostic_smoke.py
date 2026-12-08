@@ -3,7 +3,6 @@
 import json
 import uuid
 from decimal import Decimal
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from psycopg import sql
@@ -29,7 +28,7 @@ from app.services.pipeline_tasks import (
     process_pending_pipeline_run_background,
 )
 from app.services.secrets import store_user_credentials
-from tests.helpers import ADMIN_EMAIL, csrf_from, web_login
+from tests.helpers import ADMIN_EMAIL, API, csrf_headers, web_login
 from tests.test_diagnostic_scratch import tls_postgres_credentials  # noqa: F401
 
 
@@ -123,29 +122,24 @@ def test_smoke_end_to_end(
             db, settings, user=owner, provider="postgres", credentials=credentials
         )
     web_login(client)
-    csrf = csrf_from(client.get("/admin/diagnostics").text)
+    headers = csrf_headers(client)
+    root = f"{API}/admin/diagnostics/scratch/previews"
     response = client.post(
-        "/admin/diagnostics/scratch/preview",
-        data={
-            "approval_id": approval.approval_id,
-            "submission_key": str(uuid.uuid4()),
-            "csrf_token": csrf,
-        },
+        root,
+        headers=headers,
+        json={"approval_id": approval.approval_id, "submission_key": str(uuid.uuid4())},
     )
-    assert response.status_code == 303
-    preview_id = parse_qs(urlsplit(response.headers["location"]).query)["preview_id"][0]
-    url = f"/admin/diagnostics/scratch/previews/{preview_id}"
-    assert client.post(f"{url}/run", data={"csrf_token": csrf}).status_code == 409
-    assert client.post(f"{url}/accept", data={"csrf_token": csrf}).status_code == 303
-    page = client.get(response.headers["location"])
-    assert "Run CSV to PostgreSQL smoke transfer" in page.text
-    launched = client.post(f"{url}/run", data={"csrf_token": csrf})
-    assert launched.status_code == 303, launched.text
-    suite_id = parse_qs(urlsplit(launched.headers["location"]).query)["run_id"][0]
-    assert (
-        client.post(f"{url}/run", data={"csrf_token": csrf}).headers["location"]
-        == launched.headers["location"]
-    )
+    assert response.status_code == 200, response.text
+    preview_id = response.json()["id"]
+    url = f"{root}/{preview_id}"
+    assert client.post(f"{url}/run", headers=headers).status_code == 409
+    accepted = client.post(f"{url}/accept", headers=headers)
+    assert accepted.status_code == 200 and accepted.json()["can_run"]
+    launched = client.post(f"{url}/run", headers=headers)
+    assert launched.status_code == 200, launched.text
+    suite_id = launched.json()["run"]["id"]
+    replay = client.post(f"{url}/run", headers=headers)
+    assert replay.json()["replayed"] and replay.json()["run"]["id"] == suite_id
     with SessionLocal() as db:
         preview = db.get(LiveDiagnosticPreview, preview_id)
         assert preview is not None and preview.accepted_suite_id == suite_id
@@ -229,10 +223,8 @@ def test_smoke_end_to_end(
             db.commit()
     if outcome == "cancel":
         assert (
-            client.post(
-                f"/admin/diagnostics/runs/{suite_id}/cancel", data={"csrf_token": csrf}
-            ).status_code
-            == 303
+            client.post(f"{API}/admin/diagnostics/{suite_id}/cancel", headers=headers).status_code
+            == 200
         )
     if outcome == "occupied":
         with connect(credentials, settings) as remote:
@@ -459,11 +451,13 @@ def test_smoke_end_to_end(
     if outcome == "incomplete":
         assert "SQLSTATE: 42501" in report.text
     assert "synthetic-only" not in report.text
-    from tests.test_diagnostic_reports import preview_text
-
-    page = client.get(f"/admin/diagnostics?run_id={suite_id}")
-    assert preview_text(page.text) == report.text
     assert locator["table"] not in report.text
+    suite_json = client.get(f"/api/ui/v1/admin/diagnostics?run_id={suite_id}")
+    assert suite_json.status_code == 200
+    transfers = suite_json.json()["child_runs"]
+    assert [transfer["id"] for transfer in transfers] == [child_id]
+    assert "Readback:" in transfers[0]["readback"]
+    assert client.get(f"/api/ui/v1/runs/{child_id}").status_code == 200
     if backend == "demo" and cleanup == "automatic" and outcome == "verified":
         from datetime import timedelta
 
@@ -515,99 +509,3 @@ def test_smoke_end_to_end(
         assert (actual is None) == (cleanup == "automatic" and outcome != "cleanup_failure")
         with connect(credentials, settings) as remote:
             assert remote.execute("SELECT value FROM scratch.sibling").fetchone() == (7,)
-
-
-def test_mounted_smoke_launch_requires_owner_and_csrf(
-    access_app, request_settings_override, monkeypatch, make_user, tmp_path
-):
-    from contextlib import closing
-
-    from fastapi.testclient import TestClient
-
-    from tests.helpers import ADMIN_PASSWORD, USER_PASSWORD, login_csrf_from
-
-    credentials = {
-        "host": "postgres.demo.invalid",
-        "port": "5432",
-        "database": "smoke",
-        "username": "smoke",
-        "password": "synthetic-only",
-        "sslmode": "require",
-    }
-    approval = ScratchApproval(
-        approval_id="pg-smoke",
-        provider="postgres",
-        endpoint_fingerprint=endpoint_fingerprint("postgres", credentials),
-        namespace={"schema": "staging"},
-    )
-    settings = get_settings().model_copy(
-        update={
-            "diagnostic_scratch_approvals": json.dumps([approval.model_dump(mode="json")]),
-            "pipeline_spool_root": str(tmp_path),
-        }
-    )
-    request_settings_override(settings)
-    monkeypatch.setattr(access_app.state.execution, "execution_settings", settings)
-    with SessionLocal() as db:
-        owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
-        assert owner is not None
-        store_user_credentials(
-            db, settings, user=owner, provider="postgres", credentials=credentials
-        )
-    other = make_user("smoke-other@example.gov", roles=("administrator",))
-    regular = make_user("smoke-regular@example.gov", roles=("user",))
-    mount = "/content/data-mover"
-
-    def login(c, email, password):
-        page = c.get(f"{mount}/login")
-        response = c.post(
-            f"{mount}/login",
-            data={
-                "email": email,
-                "password": password,
-                "next": "/profile",
-                "preauth_csrf_token": login_csrf_from(page.text),
-            },
-        )
-        assert response.status_code == 303
-
-    with closing(
-        TestClient(access_app, root_path=mount, follow_redirects=False, client=("127.0.0.1", 50000))
-    ) as mounted:
-        login(mounted, ADMIN_EMAIL, ADMIN_PASSWORD)
-        csrf = csrf_from(mounted.get(f"{mount}/admin/diagnostics").text)
-        response = mounted.post(
-            f"{mount}/admin/diagnostics/scratch/preview",
-            data={
-                "approval_id": approval.approval_id,
-                "submission_key": str(uuid.uuid4()),
-                "csrf_token": csrf,
-            },
-        )
-        assert response.status_code == 303
-        assert response.headers["location"].startswith(mount)
-        preview_id = parse_qs(urlsplit(response.headers["location"]).query)["preview_id"][0]
-        url = f"{mount}/admin/diagnostics/scratch/previews/{preview_id}"
-        assert mounted.post(f"{url}/accept", data={"csrf_token": csrf}).status_code == 303
-        page = mounted.get(response.headers["location"])
-        assert f'action="{url}/run"' in page.text
-        assert mounted.post(f"{url}/run", data={"csrf_token": "invalid"}).status_code in {403, 422}
-        for email in (other.email, regular.email):
-            with closing(
-                TestClient(
-                    access_app, root_path=mount, follow_redirects=False, client=("127.0.0.1", 50000)
-                )
-            ) as denied:
-                login(denied, email, USER_PASSWORD)
-                # A regular user's profile carries their valid application CSRF token.
-                own_csrf = csrf_from(denied.get(f"{mount}/profile").text)
-                assert denied.post(f"{url}/run", data={"csrf_token": own_csrf}).status_code in {
-                    403,
-                    404,
-                }
-        launched = mounted.post(f"{url}/run", data={"csrf_token": csrf})
-        assert launched.status_code == 303 and launched.headers["location"].startswith(mount)
-        assert (
-            mounted.post(f"{url}/run", data={"csrf_token": csrf}).headers["location"]
-            == launched.headers["location"]
-        )

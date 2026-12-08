@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "access-registry"
 version = "021226.2"
-description = "Data Mover — saved pipelines with encrypted user-owned connection credentials (Hedron + HTMX UI)"
+description = "Data Mover — React frontend and FastAPI backend for secure, durable data transfers"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -16,8 +16,7 @@ keywords = [
   "data-movement",
   "pipelines",
   "fastapi",
-  "hedron",
-  "htmx",
+  "react",
   "authentication",
   "connection-credentials",
 ]
@@ -40,8 +39,7 @@ dependencies = [
   "cryptography>=42.0.8",
   "email-validator>=2.0.0",
   "fastapi>=0.133.0",
-  "hedron>=1.1.1,<2",
-  "hedron-posit>=1.0.10,<2",
+  "fastapi-workbench>=1.0.11,<2",
   "httpx2>=2.9.1",
   "pyjwt>=2.8",
   "pydantic-settings>=2.0.0",
@@ -75,11 +73,11 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/eddiethedean/user-token-management-app"
-Repository = "https://github.com/eddiethedean/user-token-management-app"
-Issues = "https://github.com/eddiethedean/user-token-management-app/issues"
-Documentation = "https://github.com/eddiethedean/user-token-management-app#readme"
-Changelog = "https://github.com/eddiethedean/user-token-management-app/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/eddiethedean/react-data-management-app"
+Repository = "https://github.com/eddiethedean/react-data-management-app"
+Issues = "https://github.com/eddiethedean/react-data-management-app/issues"
+Documentation = "https://github.com/eddiethedean/react-data-management-app#readme"
+Changelog = "https://github.com/eddiethedean/react-data-management-app/blob/main/CHANGELOG.md"
 
 [project.scripts]
 access-registry = "app.cli:main"
@@ -88,7 +86,7 @@ access-registry = "app.cli:main"
 include = ["app*", "migrations*"]
 
 [tool.setuptools.package-data]
-app = ["static/**/*"]
+app = ["static/**/*", "static/react/index.html", "static/react/react-assets.json", "static/react/assets/*"]
 migrations = ["README.md", "script.py.mako"]
 
 [tool.pytest.ini_options]
@@ -138,8 +136,3 @@ extraPaths = ["."]
 include = ["app", "tests", "scripts"]
 exclude = ["**/__pycache__", "access_registry.egg-info", ".venv"]
 reportMissingTypeStubs = false
-
-[tool.hedron]
-format_version = 1
-explorer = "off"
-plugins = []

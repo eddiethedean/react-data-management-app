@@ -1,11 +1,11 @@
-"""HedronPosit-backed application launcher."""
+"""Data Mover application launcher."""
 
 from __future__ import annotations
 
 import os
 
-from hedron_posit import WorkbenchConfig
-from hedron_posit.runner import run_target
+from fastapi_workbench import WorkbenchConfig
+from fastapi_workbench.runner import run_target
 
 _EXPLICIT_WORKBENCH_PUBLIC_BASE_ENV_NAMES = (
     "HEDRON_WORKBENCH_PUBLIC_BASE_URL",
@@ -16,12 +16,7 @@ _EXPLICIT_WORKBENCH_PUBLIC_BASE_ENV_NAMES = (
 
 
 def run_server(*, host: str, port: int, reload: bool = False, discover: bool = False) -> None:
-    """Run Data Mover through HedronPosit's supported launcher.
-
-    ``run_target`` owns Workbench discovery, root-path normalization, environment
-    handoff, cookie-path adaptation, and application wrapping. Keeping this
-    adapter declarative avoids duplicating those rules in the application.
-    """
+    """Run Data Mover with Workbench mount discovery when configured."""
 
     config = WorkbenchConfig(
         host=host,
@@ -33,7 +28,7 @@ def run_server(*, host: str, port: int, reload: bool = False, discover: bool = F
 
     # A Workbench restart can leave UVICORN_ROOT_PATH pointing at the previous
     # session while the explicit public-base handoff has already been refreshed.
-    # Let the explicit handoff win; otherwise Hedron rejects the two mounts
+    # Let the explicit handoff win; otherwise Workbench discovery rejects the two mounts
     # before --discover has a chance to start the application.
     stale_runtime_root = None
     runtime_root = os.environ.get("UVICORN_ROOT_PATH", "").strip()

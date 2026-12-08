@@ -72,7 +72,7 @@ services:
       ADMIN_BOOTSTRAP_PASSWORD: ${ADMIN_BOOTSTRAP_PASSWORD:?Run docker/workbench-compose.sh so an admin password is generated}
       # Public origin used for scheme-absolute Locations (must not be path-absolute).
       RS_SERVER_URL: http://127.0.0.1:8787/
-      HEDRON_WORKBENCH_MOUNT: /s/docker-session/p/8000
+      FASTAPI_WORKBENCH_MOUNT: /s/docker-session/p/8000
       PORT: "8000"
       ACCESS_REGISTRY_DEV_TRACE: "1"
     ports:

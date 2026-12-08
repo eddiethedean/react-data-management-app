@@ -1,6 +1,6 @@
 # Upgrade guide
 
-Use this checklist when upgrading Python, dependencies, Hedron, HedronPosit, or provider libraries.
+Use this checklist when upgrading Python, the React toolchain, FastAPI, Workbench integration, or provider libraries.
 The goal is to keep the application contract explicit while making a small upgrade easy to review
 or roll back.
 
@@ -8,8 +8,8 @@ or roll back.
 
 1. Check the current bounds in `pyproject.toml` and the resolved versions in `uv.lock`.
 2. Read upstream release notes for breaking changes, security fixes, and Python-version support.
-3. Capture a baseline with `make check` and `make hedron-build`.
-4. For a framework upgrade, read [Hedron integration](../hedron.md) and the [stability contract](../api/STABILITY.md).
+3. Capture a baseline with `make check`.
+4. For a framework upgrade, read the [stability contract](../api/STABILITY.md).
 
 ## Make the upgrade
 
@@ -27,11 +27,8 @@ or roll back.
 ```bash
 make lint
 make typecheck
-make test-file FILE=tests/test_ui_interactions.py   # replace with the affected suite
-make hedron-check
-make posit-check
+make test-file FILE=tests/test_react_migration.py   # replace with the affected suite
 make check
-make hedron-build
 git diff --check
 ```
 
@@ -41,7 +38,7 @@ For a live provider or licensed deployment change, use the opt-in checks in the 
 For visible UI changes, refresh the [desktop light/dark gallery](../screenshots/README.md#reproduce)
 and affected [guardrail story panels](../screenshots/stories/README.md#reproduce), then run
 `make docs-check`. Inspect loading and terminal transfer states in both modes. Preserve the
-application's reduced-motion and forced-colors behavior when replacing CSS with native Hedron features.
+application's reduced-motion and forced-colors behavior.
 
 When upgrading an older Databricks demo database, reselect and save any Delta table in routes
 created before stable seed identities were introduced. Built-in table IDs now survive process

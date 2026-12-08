@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import json
 import os
 import re
 import secrets
@@ -66,16 +65,6 @@ def compose(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
 def docker_exec(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["docker", "exec", WORKBENCH_CONTAINER, *args],
-        check=check,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-
-def app_exec(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["docker", "exec", APP_CONTAINER, *args],
         check=check,
         capture_output=True,
         text=True,
@@ -190,78 +179,6 @@ def rewrite_location_rule(value: str, *, proxy_prefix: str = "/proxy/8000") -> s
     return candidate
 
 
-def login_csrf_from(html: str) -> str:
-    match = re.search(r'name="preauth_csrf_token"\s+value="([^"]+)"', html)
-    if match is None:
-        match = re.search(r'name="preauth_csrf_token" value="([^"]+)"', html)
-    if match is None:
-        raise AssertionError("preauth_csrf_token missing from HTML")
-    return match.group(1)
-
-
-def csrf_from(html: str) -> str:
-    match = re.search(r'name="csrf_token"\s+value="([^"]+)"', html)
-    if match is None:
-        match = re.search(r'name="csrf_token" value="([^"]+)"', html)
-    if match is None:
-        raise AssertionError("csrf_token missing from HTML")
-    return match.group(1)
-
-
-def latest_outbox_token(recipient: str, *, subject_like: str | None = None) -> str:
-    """Read the newest EmailOutbox link token from the app container SQLite DB."""
-    payload = json.dumps({"recipient": recipient, "subject_like": subject_like})
-    script = f"""
-import json, re, sys
-from urllib.parse import parse_qs, urlparse
-from sqlalchemy import select
-from app.database import SessionLocal
-from app.models import EmailOutbox
-
-payload = json.loads({payload!r})
-with SessionLocal() as db:
-    statement = select(EmailOutbox).where(EmailOutbox.recipient == payload["recipient"])
-    if payload.get("subject_like"):
-        statement = statement.where(EmailOutbox.subject.like(payload["subject_like"]))
-    message = db.scalar(statement.order_by(EmailOutbox.created_at.desc()))
-    if message is None:
-        raise SystemExit("no-email")
-    match = re.search(r"https?://[^\\s]+", message.body_text)
-    if match is None:
-        raise SystemExit("no-link")
-    print(parse_qs(urlparse(match.group(0)).query)["token"][0])
-"""
-    result = app_exec("python", "-c", script, check=False)
-    token = result.stdout.strip()
-    if result.returncode != 0 or not token:
-        raise AssertionError(
-            f"Failed to read outbox token for {recipient}: "
-            f"rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
-    return token
-
-
-def user_id_for_email(email: str) -> str:
-    script = f"""
-from sqlalchemy import select
-from app.database import SessionLocal
-from app.models import User
-with SessionLocal() as db:
-    user = db.scalar(select(User).where(User.email == {email!r}))
-    if user is None:
-        raise SystemExit("missing")
-    print(user.id)
-"""
-    result = app_exec("python", "-c", script, check=False)
-    user_id = result.stdout.strip()
-    if result.returncode != 0 or not user_id:
-        raise AssertionError(
-            f"Failed to resolve user id for {email}: "
-            f"rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
-    return user_id
-
-
 def widen_cookie_paths(http: httpx2.Client) -> None:
     """Re-scope jar cookies to ``/`` so bare app paths receive Workbench-scoped cookies.
 
@@ -276,50 +193,6 @@ def widen_cookie_paths(http: httpx2.Client) -> None:
             http.cookies.set(name, value, domain=domain, path="/")  # pyright: ignore[reportArgumentType]
         else:
             http.cookies.set(name, value, path="/")  # pyright: ignore[reportArgumentType]
-
-
-def app_login(
-    http: httpx2.Client,
-    *,
-    email: str = DEFAULT_APP_EMAIL,
-    password: str = DEFAULT_APP_PASSWORD,
-    next_path: str = "/profile",
-    login_path: str = "/login",
-) -> httpx2.Response:
-    """Sign into Data Mover with real email/password credentials (+ CSRF)."""
-    page = http.get(login_path, follow_redirects=False)
-    page.raise_for_status()
-    widen_cookie_paths(http)
-    token = login_csrf_from(page.text)
-    response = http.post(
-        login_path,
-        data={
-            "email": email,
-            "password": password,
-            "next": next_path,
-            "preauth_csrf_token": token,
-        },
-        follow_redirects=False,
-    )
-    widen_cookie_paths(http)
-    return response
-
-
-def preauth_post(
-    http: httpx2.Client,
-    path: str,
-    data: dict[str, str],
-    *,
-    page_path: str | None = None,
-) -> httpx2.Response:
-    """GET a public form for preauth CSRF, widen cookie paths, then POST."""
-    page = http.get(page_path or path, follow_redirects=False)
-    page.raise_for_status()
-    widen_cookie_paths(http)
-    payload = {**data, "preauth_csrf_token": login_csrf_from(page.text)}
-    response = http.post(path, data=payload, follow_redirects=False)
-    widen_cookie_paths(http)
-    return response
 
 
 def mounted(mount: str, path: str) -> str:

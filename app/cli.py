@@ -125,6 +125,10 @@ def main() -> None:
         help="Stamp a verified pre-Alembic Data Mover schema before upgrading",
     )
     subparsers.add_parser("schema-status", help="Show the current and expected schema revisions")
+    submissions_parser = subparsers.add_parser(
+        "submissions", help="Control new transfer and diagnostic submissions for this database"
+    )
+    submissions_parser.add_argument("action", choices=("status", "pause", "resume"))
     subparsers.add_parser("send-email", help="Deliver queued email")
     retry_parser = subparsers.add_parser(
         "retry-email", help="Requeue dead-lettered email for another delivery cycle"
@@ -140,7 +144,7 @@ def main() -> None:
     serve_parser.add_argument(
         "--discover",
         action="store_true",
-        help="Request bind-then-discover from supported hedron-posit releases",
+        help="Request bind-then-discover from Posit Workbench",
     )
     args = parser.parse_args()
 
@@ -160,6 +164,30 @@ def main() -> None:
     if args.command == "schema-status":
         print(f"Current: {current_revision() or 'none'}")
         print(f"Head:    {head_revision()}")
+    if args.command == "submissions":
+        from sqlalchemy import func
+
+        from app.models import LiveDiagnosticRun, PipelineRun
+        from app.services.pipeline_state import ACTIVE_STATUSES
+        from app.services.submission_admission import set_submissions_paused, submissions_paused
+
+        assert_schema_current()
+        with SessionLocal() as db:
+            if args.action != "status":
+                set_submissions_paused(db, paused=args.action == "pause")
+            paused = submissions_paused(db)
+            transfers = db.scalar(
+                select(func.count())
+                .select_from(PipelineRun)
+                .where(PipelineRun.status.in_(ACTIVE_STATUSES))
+            )
+            diagnostics = db.scalar(
+                select(func.count())
+                .select_from(LiveDiagnosticRun)
+                .where(LiveDiagnosticRun.active_slot == "deployment")
+            )
+        print("New submissions are paused." if paused else "New submissions are open.")
+        print(f"Queued or active transfers: {transfers}. Active diagnostic suites: {diagnostics}.")
     if args.command == "send-email":
         assert_schema_current()
         settings = get_settings()

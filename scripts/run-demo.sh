@@ -18,7 +18,7 @@ DEMO_PUBLIC_URL="${DEMO_PUBLIC_URL:-}"
 # Prefer a public base already supplied by the current Hedron launcher. When
 # Workbench exposes only rserver-url, resolve it here so the app settings and
 # printed browser link share the same canonical URL; the app launcher then
-# delegates mount/root-path handling to hedron-posit.
+# delegates mount discovery to fastapi-workbench.
 DEMO_WORKBENCH_URL="${HEDRON_WORKBENCH_PUBLIC_BASE_URL:-${FASTAPI_WORKBENCH_PUBLIC_BASE_URL:-${HEDRON_WORKBENCH_RESOLVED_PUBLIC_BASE:-${FASTAPI_WORKBENCH_RESOLVED_PUBLIC_BASE:-}}}}"
 DEMO_REQUEST_DISCOVERY="false"
 DEMO_RSERVER_URL_BIN="${DEMO_RSERVER_URL_BIN:-}"
@@ -58,7 +58,7 @@ fi
 
 if [[ -n "${DEMO_WORKBENCH_URL}" ]]; then
   DEMO_WORKBENCH_URL="${DEMO_WORKBENCH_URL%/}"
-  export HEDRON_WORKBENCH_PUBLIC_BASE_URL="${DEMO_WORKBENCH_URL}"
+  export FASTAPI_WORKBENCH_PUBLIC_BASE_URL="${DEMO_WORKBENCH_URL}"
   DEMO_PUBLIC_URL="${DEMO_PUBLIC_URL:-${DEMO_WORKBENCH_URL}}"
 fi
 DEMO_PUBLIC_URL="${DEMO_PUBLIC_URL:-http://127.0.0.1:${DEMO_PORT}}"

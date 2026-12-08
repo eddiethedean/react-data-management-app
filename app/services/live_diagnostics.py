@@ -332,6 +332,11 @@ def create_diagnostic_run(
         SUITE,
         manifest_matches,
     )
+    from app.services.submission_admission import (
+        SubmissionsPaused,
+        require_new_submission,
+        submissions_paused,
+    )
 
     preview = None
     approval = None
@@ -394,6 +399,8 @@ def create_diagnostic_run(
     )
     if existing is not None:
         return existing
+    if submissions_paused(db):
+        raise SubmissionsPaused()
     reconcile_stale_diagnostic_runs(db)
     active = active_diagnostic_run(db, user_id=user.id)
     if active is not None:
@@ -461,6 +468,7 @@ def create_diagnostic_run(
         planned_checks.append(
             {"key": CHECK, "label": "CSV to PostgreSQL smoke transfer", "status": "pending"}
         )
+    require_new_submission(db)
     run = LiveDiagnosticRun(
         id=str(uuid.uuid4()),
         suite_version=SUITE if preview is not None else "readiness-v1",

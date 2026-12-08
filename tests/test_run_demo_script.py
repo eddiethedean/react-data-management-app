@@ -39,7 +39,7 @@ with open(os.environ["DEMO_TEST_CALLS"], "a", encoding="utf-8") as stream:
         "public_base_url": os.environ.get("PUBLIC_BASE_URL"),
         "data_mover_mode": os.environ.get("DATA_MOVER_MODE"),
         "databricks_enabled": os.environ.get("PIPELINE_ENABLE_DATABRICKS"),
-        "workbench_public_base_url": os.environ.get("HEDRON_WORKBENCH_PUBLIC_BASE_URL"),
+        "workbench_public_base_url": os.environ.get("FASTAPI_WORKBENCH_PUBLIC_BASE_URL"),
         "uvicorn_root_path": os.environ.get("UVICORN_ROOT_PATH"),
         "hedron_workbench_mount": os.environ.get("HEDRON_WORKBENCH_MOUNT"),
         "fastapi_resolved_mount": os.environ.get("FASTAPI_WORKBENCH_RESOLVED_MOUNT"),

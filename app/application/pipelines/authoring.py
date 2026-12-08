@@ -27,6 +27,10 @@ class SavePipelineAuthoringCommand:
     source_upload_id: str = ""
     pipeline_id: str = ""
     guardrail_actions: list[GuardrailAction] = field(default_factory=list)
+    guardrail_source_key: str | None = None
+    source_branch: str = ""
+    destination_branch: str = ""
+    upsert_action: str = "ignore"
 
 
 class PipelineAuthoringOperation(Protocol):

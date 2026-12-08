@@ -8,10 +8,9 @@ and Delta create/append/replace require explicit metadata visibility verificatio
 `main.data_mover_staging` by default; see the [operator guide](docs/providers/databricks.md) for
 workspace setup and live acceptance status.
 
-It is a **browser UI** (FastAPI + [Hedron](https://github.com/eddiethedean/hedron) + HTMX),
-**not a public REST API**. Auth is either local passwords or a trusted identity header behind
+The **React browser UI** uses a same-origin FastAPI backend. Auth is either local passwords or a trusted identity header behind
 an approved CAC/MFA proxy. Set `DATA_MOVER_MODE=demo` for offline fake connectors, or
-`DATA_MOVER_MODE=real` for live transfers executed by the Hedron app's in-process background runtime.
+`DATA_MOVER_MODE=real` for live transfers executed by the FastAPI app's in-process background runtime.
 Production refuses demo mode.
 
 This software does **not** by itself constitute an ATO, FedRAMP package, or FIPS validation.
@@ -21,7 +20,7 @@ See [SECURITY.md](SECURITY.md).
 |--|--|
 | Product name | Data Mover |
 | Python package / CLI | `access-registry` (`python -m app`) |
-| GitHub repository | `user-token-management-app` |
+| GitHub repository | `react-data-management-app` |
 | ASGI entrypoint | `app.main:app` |
 | Default local URL | http://127.0.0.1:8000 |
 | Default local DB | `./access-registry.db` (SQLite) |
@@ -34,7 +33,7 @@ See [SECURITY.md](SECURITY.md).
 - Databricks Unity Catalog browsing and Delta create, append, and replace, with an offline demo
 - In-app Foundry dataset creation for MSS and MCS-COP destination folders
 - Owner-scoped CSV sources with header discovery and inferred column data types
-- Durable pipeline runs with enqueue, cancel, and HTMX polling against persisted events
+- Durable pipeline runs with idempotent enqueue, cancellation, reconciliation, retry, and event polling
 - Self-registration (email verify → admin approve) or admin invitations
 - Local password sign-in **or** trusted-header federated sign-in
 - User profile, session list/revoke, and password change
@@ -53,13 +52,13 @@ implementation review and links the current credential, data-integrity, and reco
 
 ## Runtime model
 
-The Hedron app process owns authentication, the UI, persistence, audit records, email delivery,
+The FastAPI app process owns authentication, the React UI, persistence, audit records, email delivery,
 pipeline execution, and retention cleanup. Work is queued transactionally and handled by lightweight
 in-process FastAPI background tasks:
 
 | Process | Responsibility |
 |---|---|
-| Hedron app (`serve`) | Render the UI, validate requests, enqueue and execute runs, retain state, and expose `/health` |
+| FastAPI app (`serve`) | Serve the bundled React UI, validate requests, enqueue and execute runs, retain state, and expose `/health` |
 | In-process email delivery | Drain verification, invitation, registration, password-reset, and account-security messages after email-producing requests |
 | In-process transfer task | Claim and continuously renew a lease, decrypt only the selected run credentials, execute the transfer, and persist progress/events |
 | In-process maintenance task | Recover queued/expired runs and periodically retain run history, events, catalogs, and spool files |
@@ -68,13 +67,32 @@ Email delivery does not use a separate worker process. If the web process restar
 finishes, pending rows remain in the outbox; a later email-producing request or `send-email` drains
 them, and `retry-email` requeues dead-lettered messages. Pipeline runs remain durable in the database;
 the in-process supervisor recovers queued or expired runs after an app restart. In demo mode,
-connectors are fake and stay local. In real mode, the Hedron app is the only process that contacts
+connectors are fake and stay local. In real mode, the FastAPI app is the only process that contacts
 configured providers.
+
+## React frontend build
+
+The React, TypeScript, and Vite source lives in `frontend/`. To build and try it locally:
+
+```bash
+make serve
+```
+
+The build uses the lockfile and writes the deployment bundle to `app/static/react/`. The server runs the generated assets with Python.
 
 ## Screenshots
 
-The gallery includes the November 16, 2026 Folio desktop baseline and refreshed December 2
-administrator views in the current build. All captures use synthetic credentials and local
+The React sign-in and Pipelines workspace below use synthetic data from the local demo.
+
+![Data Mover React sign-in](docs/screenshots/react-login.jpg)
+
+![Data Mover React Pipelines workspace](docs/screenshots/react-pipelines.jpg)
+
+[Light mode](docs/screenshots/react-pipelines-light.jpg)
+
+### Previous interface
+
+This gallery records the previous interface before the React cutover. All captures use synthetic credentials and local
 emulators; no remote endpoints were contacted.
 The [screenshot gallery](docs/screenshots/README.md) includes matching light and dark views,
 focused transfer panels, live diagnostics, and capture/reproduction details.
@@ -107,8 +125,7 @@ lifecycle in both modes.
 
 ![Dark Pipeline route setup with expanded desktop navigation and PostgreSQL-to-Databricks selectors](docs/screenshots/navigation-expanded.jpg)
 
-The desktop navigation gives access to Pipeline, Connections, Account, Team, Diagnostics, and Audit log.
-Hedron owns its collapse behavior. Pipeline tabs separate route setup, live monitoring, and saved
+The screenshot shows the previous desktop navigation and transfer workspace. Pipeline tabs separate route setup, live monitoring, and saved
 routes; the schema tab previews the target before a transfer creates or changes it.
 
 ### Connection status
@@ -150,7 +167,7 @@ Administrators can filter security-relevant events by type and outcome and expan
 
 ## Non-goals
 
-- Not a public JSON/OpenAPI resource API (cookie-session HTMX UI only)
+- The versioned browser API is internal to the React UI
 - Not identity proofing, clearance verification, or CAC replacement by itself
 - Demo mode does not contact remote endpoints; production real mode requires PostgreSQL, a spool
   directory, and an HTTPS host allowlist
@@ -182,8 +199,8 @@ Administrators can filter security-relevant events by type and outcome and expan
 | [docs/providers/postgres-credentials.md](docs/providers/postgres-credentials.md) | Find host, database, login, and SSL settings in pgAdmin and obtain the database password |
 | [docs/providers/databricks.md](docs/providers/databricks.md) | Offline demo, live operator gates, and Delta acceptance/recovery |
 | [docs/providers/databricks-credentials.md](docs/providers/databricks-credentials.md) | Where to find workspace, token, and compute connection details |
-| [docs/screenshots/README.md](docs/screenshots/README.md) | Current desktop gallery and screenshot reproduction |
-| [docs/hedron.md](docs/hedron.md) | Hedron integration and feature coverage |
+| [docs/screenshots/README.md](docs/screenshots/README.md) | Historical desktop captures and reproduction |
+| [docs/hedron.md](docs/hedron.md) | Historical Hedron implementation |
 | [docs/plans/README.md](docs/plans/README.md) | Roadmap artifacts, ETL/security contracts, ADE learning path, and delivery evidence |
 | [examples/no_node_data_app/README.md](examples/no_node_data_app/README.md) | Runnable FastAPI + Hedron + HTMX example without Node.js or Streamlit |
 | [SECURITY.md](SECURITY.md) | Decision register + production gate |
@@ -238,7 +255,7 @@ make demo
 
 Open the URL printed by the script and use its email/password. On a local machine this is
 `http://127.0.0.1:8765/login`; in Workbench the launcher asks `rserver-url` for the exact session URL
-for port 8765 and configures Hedron with the same mount. Do not reuse a session URL created for port
+for port 8765 and serves React at that mount. Do not reuse a session URL created for port
 8000. The script migrates a local SQLite database, creates the demo administrator, stores encrypted
 values under reserved `.demo.invalid` hosts, and starts Data Mover. These values are intentionally
 fake and the seeding command refuses to run in production.
@@ -306,11 +323,7 @@ Schema must be current before `create-admin` or `serve` (startup checks).
 | `make test-file FILE=…` | Run one focused pytest file using the repository interpreter |
 | `make docs-check` | Check local Markdown link paths and section anchors |
 | `make browser-check` | Run the isolated desktop Chromium workflow (requires Playwright Chromium) |
-| `make check` | Run the complete CI-quality gate: lint, formatting, types, docs, Hedron/Posit checks, pytest (80% aggregate plus critical-module coverage gates), demo-app tests, and desktop Chromium regression tests |
-| `make hedron-check` | Validate Hedron routes and interaction contracts |
-| `make hedron-security-check` | Write the strict Hedron security posture report |
-| `make posit-check` | Validate HedronPosit deployment and cookie-path matrix |
-| `make hedron-build` | Build the production Hedron asset manifest |
+| `make check` | Run the complete CI-quality gate: lint, formatting, types, docs, React build, pytest (80% aggregate plus critical-module coverage gates), demo-app tests, and desktop Chromium regression tests |
 | `make demo-check` | Run the dependency-isolated demo-app tests |
 | `make databricks-check` | Run Databricks regression tests and local MiniLake SDK management integration tests |
 | `make workbench-up` | Start licensed Posit Workbench + app Docker stack (needs `PWB_LICENSE`) |
@@ -359,7 +372,7 @@ Details: [docker/README.md](docker/README.md).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests, and how to add an HTMX page. The
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests, and how to add a React page. The
 [documentation guide](docs/README.md) is the quickest way to find the right code, test, or runbook
 when fixing a problem.
 

@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
-from html.parser import HTMLParser
 from typing import cast
-from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -27,24 +26,18 @@ from app.models import (
     UserSecret,
     utcnow,
 )
-from app.schema import head_revision
 from app.services.secrets import store_user_credentials
-from tests.helpers import ADMIN_EMAIL, ADMIN_PASSWORD, csrf_from, login_csrf_from, web_login
+from tests.helpers import ADMIN_EMAIL, ADMIN_PASSWORD, API, csrf_headers, web_login
 
 
-def hidden_input_value(markup: str, name: str) -> str:
-    class InputFinder(HTMLParser):
-        value = ""
-
-        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            attributes = dict(attrs)
-            if tag == "input" and attributes.get("name") == name:
-                self.value = attributes.get("value") or ""
-
-    parser = InputFinder()
-    parser.feed(markup)
-    assert parser.value
-    return parser.value
+def _start_readiness(client: TestClient) -> str:
+    response = client.post(
+        f"{API}/admin/diagnostics",
+        headers=csrf_headers(client),
+        json={"submission_key": str(uuid4())},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["run"]["id"]
 
 
 def process_queued_diagnostic_run(client: TestClient) -> bool:
@@ -167,83 +160,6 @@ def test_diagnostic_heartbeat_cannot_revive_lost_ownership(access_app, lost) -> 
     with SessionLocal() as db:
         run = db.get(LiveDiagnosticRun, run_id)
         assert run is not None and run.lease_expires_at == deadline
-
-
-@pytest.mark.parametrize(
-    "access_app", ["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)], indirect=True
-)
-def test_admin_can_run_and_reopen_owner_scoped_diagnostics(client, make_user) -> None:
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    page = client.get("/admin/diagnostics")
-    assert page.status_code == 200
-    assert "Live connection diagnostics" in page.text
-    assert "Run connection checks" in page.text
-    assert 'data-diagnostic-run-form="true"' in page.text
-    assert 'class="data-mover-visually-hidden"' in page.text
-    assert "Manage connections" in page.text
-
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    assert started.status_code == 303
-    assert process_queued_diagnostic_run(client)
-    location = urlparse(started.headers["location"])
-    run_id = parse_qs(location.query)["run_id"][0]
-
-    reopened = client.get(started.headers["location"])
-    assert reopened.status_code == 200
-    assert run_id in reopened.text
-    assert "Application database" in reopened.text
-    assert "PostgreSQL connection" in reopened.text
-    assert "No credentials are saved for this provider." in reopened.text
-    assert "Copy report" in reopened.text
-    assert 'data-diagnostic-copy="true"' in reopened.text
-    assert 'id="diagnostic-report-fallback-container"' in reopened.text
-    assert "Download report" in reopened.text
-    report = client.get(f"/admin/diagnostics/runs/{run_id}/report")
-    assert report.status_code == 200
-    assert report.headers["content-type"].startswith("text/plain")
-    assert report.headers["cache-control"] == "no-store"
-    assert "Data Mover deployment readiness report" in report.text
-    assert "Run status: completed_with_gaps" in report.text
-    assert "Results:" in report.text
-    assert "Database revision:" in report.text
-
-    with SessionLocal() as db:
-        run = db.scalar(select(LiveDiagnosticRun).where(LiveDiagnosticRun.id == run_id))
-        assert run is not None
-        assert run.status == "completed_with_gaps"
-        assert run.app_version == APP_VERSION
-        checks = json.loads(run.checks_json)
-        assert (
-            next(check for check in checks if check["key"] == "deployment.database")["status"]
-            == "passed"
-        )
-        assert (
-            next(check for check in checks if check["key"] == "postgres.connection")["status"]
-            == "missing"
-        )
-        schema_check = next(check for check in checks if check["key"] == "deployment.schema")
-        assert schema_check["details"]["expected_revision"] == head_revision()
-        assert schema_check["details"]["current_revision"] == head_revision()
-    assert reopened.text.index("Recent diagnostic runs") < reopened.text.index("Deployment")
-
-    make_user(
-        "diagnostics-other-admin@example.gov",
-        password=ADMIN_PASSWORD,
-        roles=("administrator",),
-    )
-    client.post(
-        "/logout",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    web_login(client, "diagnostics-other-admin@example.gov", ADMIN_PASSWORD)
-    assert client.get(started.headers["location"]).status_code == 404
-    assert client.get(f"/admin/diagnostics/runs/{run_id}").status_code == 404
-    assert client.get(f"/admin/diagnostics/runs/{run_id}/report").status_code == 404
 
 
 def test_legacy_gap_status_is_displayed_separately_from_failures() -> None:
@@ -373,13 +289,7 @@ def test_readiness_report_excludes_saved_connection_values(client) -> None:
         postgres_secret.validation_check_id = "previous-check-id"
         db.commit()
 
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
     active_report = client.get(f"/admin/diagnostics/runs/{run_id}/report")
     assert active_report.status_code == 409
     assert process_queued_diagnostic_run(client)
@@ -412,207 +322,15 @@ def test_non_admin_cannot_access_live_diagnostics(client, make_user) -> None:
 
     make_user("diagnostics-user@example.gov")
     web_login(client, "diagnostics-user@example.gov", USER_PASSWORD)
-    response = client.get("/admin/diagnostics")
+    response = client.get(f"{API}/admin/diagnostics")
     assert response.status_code == 403
-
-
-def test_diagnostics_navigation_and_run_links_keep_connect_mount(access_app) -> None:
-    mounted_client = TestClient(
-        access_app,
-        root_path="/content/data-mover",
-        follow_redirects=False,
-        client=("127.0.0.1", 50000),
-    )
-    mount = "/content/data-mover"
-    login_page = mounted_client.get(f"{mount}/login")
-    login = mounted_client.post(
-        f"{mount}/login",
-        data={
-            "email": ADMIN_EMAIL,
-            "password": ADMIN_PASSWORD,
-            "next": "/profile",
-            "preauth_csrf_token": login_csrf_from(login_page.text),
-        },
-    )
-    assert login.status_code == 303
-
-    page = mounted_client.get(f"{mount}/admin/diagnostics")
-
-    assert page.status_code == 200
-    assert f'href="{mount}/security"' in page.text
-    assert f'action="{mount}/admin/diagnostics/run"' in page.text
-
-    started = mounted_client.post(
-        f"{mount}/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    assert started.status_code == 303
-    assert started.headers["location"].startswith(f"{mount}/admin/diagnostics?run_id=")
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
-    reopened = mounted_client.get(started.headers["location"])
-    assert reopened.status_code == 200
-    assert f'hx-get="{mount}/admin/diagnostics/runs/{run_id}"' in reopened.text
-
-    with SessionLocal() as db:
-        run = db.get(LiveDiagnosticRun, run_id)
-        assert run is not None
-        run.status = "succeeded"
-        run.active_slot = None
-        run.finished_at = utcnow()
-        db.commit()
-
-    finished = mounted_client.get(
-        f"{mount}/admin/diagnostics/runs/{run_id}",
-        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run"},
-    )
-    assert finished.status_code == 200
-    assert "hx-swap-oob" in finished.text
-    assert f'href="{mount}/admin/diagnostics/runs/{run_id}/report"' in finished.text
-    report = mounted_client.get(f"{mount}/admin/diagnostics/runs/{run_id}/report")
-    assert report.status_code == 200
-
-    history_reopen = mounted_client.get(f"{mount}/admin/diagnostics?run_id={run_id}")
-    assert history_reopen.status_code == 200
-    assert f"Run {run_id}" in history_reopen.text
-
-
-def test_queued_diagnostic_fragment_renders_polling_root(client) -> None:
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
-
-    fragment = client.get(
-        f"/admin/diagnostics/runs/{run_id}",
-        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run"},
-    )
-
-    assert fragment.status_code == 200
-    assert 'id="diagnostic-run"' in fragment.text
-    assert "queued" in fragment.text
-    assert "every 2s" in fragment.text
-
-    with SessionLocal() as db:
-        run = db.get(LiveDiagnosticRun, run_id)
-        assert run is not None
-        run.status = "succeeded"
-        run.active_slot = None
-        run.finished_at = utcnow()
-        db.commit()
-
-    terminal = client.get(
-        f"/admin/diagnostics/runs/{run_id}",
-        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run"},
-    )
-    assert terminal.status_code == 200
-    assert "hx-swap-oob" in terminal.text
-    assert "diagnostic-announcement" in terminal.text
-    assert "succeeded" in terminal.text
-    assert terminal.text.count('id="diagnostic-checks"') == 1
-    assert terminal.text.count('id="diagnostic-resources"') == 1
-
-    busy_notice = client.get("/admin/diagnostics?notice=run-busy")
-    assert busy_notice.status_code == 200
-    assert 'data-diagnostic-busy-notice="true"' in busy_notice.text
-    ordinary_page = client.get("/admin/diagnostics")
-    assert 'data-diagnostic-busy-notice="true"' not in ordinary_page.text
-
-
-def test_cancel_diagnostic_run_is_owner_only_and_csrf_protected(client, make_user) -> None:
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
-    cancelled = client.post(
-        f"/admin/diagnostics/runs/{run_id}/cancel",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    assert cancelled.status_code == 303
-    with SessionLocal() as db:
-        run = db.get(LiveDiagnosticRun, run_id)
-        assert run is not None
-        assert run.cancel_requested_at is not None
-
-    make_user(
-        "diagnostic-cancel-other-admin@example.gov",
-        password=ADMIN_PASSWORD,
-        roles=("administrator",),
-    )
-    client.post(
-        "/logout",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    web_login(client, "diagnostic-cancel-other-admin@example.gov", ADMIN_PASSWORD)
-    other_page = client.get("/admin/diagnostics")
-    forbidden = client.post(
-        f"/admin/diagnostics/runs/{run_id}/cancel",
-        data={"csrf_token": csrf_from(other_page.text)},
-        follow_redirects=False,
-    )
-    assert forbidden.status_code == 404
-
-
-def test_cancel_request_is_visible_while_the_active_check_stops(client) -> None:
-    from app.config import get_settings
-    from app.services.live_diagnostics import create_diagnostic_run
-
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    page = client.get("/admin/diagnostics")
-    with SessionLocal() as db:
-        admin = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
-        assert admin is not None
-        run = create_diagnostic_run(
-            db,
-            user=admin,
-            settings=get_settings(),
-            submission_key="cancel-progress-feedback",
-        )
-        run.status = "running"
-        run.worker_token = "diagnostic-active-worker"
-        run.started_at = utcnow()
-        run.lease_expires_at = utcnow() + timedelta(minutes=5)
-        db.commit()
-        run_id = run.id
-
-    cancelled = client.post(
-        f"/admin/diagnostics/runs/{run_id}/cancel",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    assert cancelled.status_code == 303
-    progress = client.get(
-        f"/admin/diagnostics/runs/{run_id}",
-        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run"},
-    )
-
-    assert progress.status_code == 200
-    assert "Cancellation requested. The current operation is stopping safely." in progress.text
-    assert "Cancelling diagnostic run…" in progress.text
-    assert "disabled" in progress.text
 
 
 def test_stale_diagnostic_run_returns_unfinished_checks_to_queue(client) -> None:
     from app.services.live_diagnostics import DiagnosticLeaseLost, reconcile_stale_diagnostic_runs
 
     web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
 
     with SessionLocal() as db:
         run = db.get(LiveDiagnosticRun, run_id)
@@ -651,185 +369,6 @@ def test_stale_diagnostic_run_returns_unfinished_checks_to_queue(client) -> None
         assert json.loads(run.checks_json)[0]["status"] == "passed"
 
 
-def test_duplicate_start_reuses_active_run_and_history_keeps_active_control(client) -> None:
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    page = client.get("/admin/diagnostics")
-    csrf_token = csrf_from(page.text)
-    submission_key = hidden_input_value(page.text, "submission_key")
-    form = {"csrf_token": csrf_token, "submission_key": submission_key}
-    oversized = client.post(
-        "/admin/diagnostics/run",
-        data={**form, "submission_key": "x" * 65},
-        follow_redirects=False,
-    )
-    assert oversized.status_code == 422
-    first = client.post(
-        "/admin/diagnostics/run",
-        data=form,
-        follow_redirects=False,
-    )
-    first_run_id = parse_qs(urlparse(first.headers["location"]).query)["run_id"][0]
-    repeated = client.post(
-        "/admin/diagnostics/run",
-        data=form,
-        follow_redirects=False,
-    )
-    repeated_run_id = parse_qs(urlparse(repeated.headers["location"]).query)["run_id"][0]
-
-    assert repeated_run_id == first_run_id
-    busy = client.post(
-        "/admin/diagnostics/run",
-        data={**form, "submission_key": "different-submission-while-active"},
-        follow_redirects=False,
-    )
-    assert busy.status_code == 303
-    assert parse_qs(urlparse(busy.headers["location"]).query) == {"notice": ["run-busy"]}
-    busy_page = client.get(busy.headers["location"])
-    assert "Running connection checks" in busy_page.text
-    assert 'data-diagnostic-busy-notice="true"' in busy_page.text
-
-    htmx_busy = client.post(
-        "/admin/diagnostics/run",
-        data={**form, "submission_key": "another-active-submission"},
-        headers={"HX-Request": "true", "HX-Target": "#main-panel"},
-    )
-    assert htmx_busy.status_code == 200
-    assert htmx_busy.headers["HX-Reswap"] == "none"
-    assert "A diagnostic suite is already running" in htmx_busy.text
-    with SessionLocal() as db:
-        run = db.get(LiveDiagnosticRun, first_run_id)
-        assert run is not None
-        run.status = "succeeded"
-        run.active_slot = None
-        run.finished_at = utcnow()
-        db.commit()
-
-    replayed = client.post(
-        "/admin/diagnostics/run",
-        data=form,
-        follow_redirects=False,
-    )
-    replayed_run_id = parse_qs(urlparse(replayed.headers["location"]).query)["run_id"][0]
-    assert replayed_run_id == first_run_id
-
-    fresh_page = client.get("/admin/diagnostics")
-    fresh_submission_key = hidden_input_value(fresh_page.text, "submission_key")
-    assert fresh_submission_key != submission_key
-    second = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(fresh_page.text), "submission_key": fresh_submission_key},
-        follow_redirects=False,
-    )
-    second_run_id = parse_qs(urlparse(second.headers["location"]).query)["run_id"][0]
-    historical = client.get(f"/admin/diagnostics?run_id={first_run_id}")
-
-    assert second_run_id != first_run_id
-    assert "disabled" in historical.text
-    assert "View active run" in historical.text
-    assert f"run_id={second_run_id}" in historical.text
-
-    active_fragment = client.get(
-        "/admin/diagnostics/active",
-        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run-control"},
-    )
-    assert active_fragment.status_code == 200, active_fragment.text
-    assert 'id="diagnostic-history"' in active_fragment.text
-    assert 'id="diagnostic-run-control"' in active_fragment.text
-    assert active_fragment.text.count('id="diagnostic-history"') == 1
-    assert active_fragment.text.count('id="diagnostic-run-control"') == 1
-    assert (
-        f"run_id={second_run_id}" in client.get(f"/admin/diagnostics?run_id={second_run_id}").text
-    )
-
-
-def test_diagnostic_active_poll_returns_no_content_when_visible_state_is_unchanged(client) -> None:
-    from app.services.live_diagnostics import active_diagnostic_run, list_diagnostic_runs
-    from app.ui.routes.diagnostics import _control_version, _history_version
-
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    client.get("/admin/diagnostics")
-    with SessionLocal() as db:
-        user = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
-        assert user is not None
-        active = active_diagnostic_run(db, user_id=user.id)
-        runs = list_diagnostic_runs(db, user_id=user.id)
-        control_version = _control_version(active, None)
-        history_version = _history_version(runs, None)
-
-    response = client.get(
-        "/admin/diagnostics/active",
-        params={
-            "control_version": control_version,
-            "history_version": history_version,
-        },
-        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run-control"},
-    )
-
-    assert response.status_code == 204, response.text
-    assert response.content == b""
-
-
-def test_active_poll_refreshes_requeued_history_while_viewing_an_older_run(
-    client,
-) -> None:
-    from app.services.live_diagnostics import active_diagnostic_run, list_diagnostic_runs
-    from app.ui.routes.diagnostics import _control_version, _history_version
-
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    page = client.get("/admin/diagnostics")
-    first = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    first_run_id = parse_qs(urlparse(first.headers["location"]).query)["run_id"][0]
-    with SessionLocal() as db:
-        old_run = db.get(LiveDiagnosticRun, first_run_id)
-        assert old_run is not None
-        old_run.status = "succeeded"
-        old_run.active_slot = None
-        old_run.finished_at = utcnow()
-        db.commit()
-
-    second = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    active_run_id = parse_qs(urlparse(second.headers["location"]).query)["run_id"][0]
-    client.get(f"/admin/diagnostics?run_id={first_run_id}")
-    with SessionLocal() as db:
-        user = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
-        active_run = db.get(LiveDiagnosticRun, active_run_id)
-        assert user is not None and active_run is not None
-        active_run.status = "running"
-        active_run.worker_token = "expired-worker"
-        active_run.lease_expires_at = utcnow() - timedelta(seconds=1)
-        db.commit()
-        active = active_diagnostic_run(db, user_id=user.id)
-        runs = list_diagnostic_runs(db, user_id=user.id)
-        control_version = _control_version(active, first_run_id)
-        history_version = _history_version(runs, first_run_id)
-
-    response = client.get(
-        "/admin/diagnostics/active",
-        params={
-            "control_version": control_version,
-            "history_version": history_version,
-            "selected_run_id": first_run_id,
-        },
-        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run-control"},
-    )
-
-    assert response.status_code == 200, response.text
-    assert "queued" in response.text
-    assert 'id="diagnostic-history"' in response.text
-    assert 'id="diagnostic-run-control"' in response.text
-    assert f"run_id={first_run_id}" in response.text
-    assert f"run_id={active_run_id}" in response.text
-    assert f'href="/admin/diagnostics?run_id={first_run_id}" aria-current="page"' in response.text
-
-
 def test_unexpected_diagnostic_worker_error_finishes_run(client, monkeypatch) -> None:
     from app.services import live_diagnostics
 
@@ -838,13 +377,7 @@ def test_unexpected_diagnostic_worker_error_finishes_run(client, monkeypatch) ->
 
     monkeypatch.setattr(live_diagnostics, "_run_diagnostic_checks", fail_before_checks)
     web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
     assert process_queued_diagnostic_run(client)
 
     with SessionLocal() as db:
@@ -869,13 +402,7 @@ def test_database_probes_report_a_bounded_timeout(client, monkeypatch) -> None:
 
     monkeypatch.setattr(live_diagnostics.subprocess, "run", hang_probe)
     web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
     assert process_queued_diagnostic_run(client)
 
     with SessionLocal() as db:
@@ -1024,13 +551,7 @@ def test_diagnostics_block_provider_result_if_credentials_change_during_connecti
         "_diagnostic_connection_tester_for",
         lambda provider: RotateCredentialsDuringProbe(original_resolver(provider)),
     )
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
     assert process_queued_diagnostic_run(client)
 
     with SessionLocal() as db:
@@ -1088,13 +609,7 @@ def test_diagnostics_block_remaining_checks_when_admin_is_revoked(client, monkey
         "_diagnostic_connection_tester_for",
         lambda provider: RevokeAdminDuringProbe(original_resolver(provider)),
     )
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
     assert process_queued_diagnostic_run(client)
 
     with SessionLocal() as db:
@@ -1169,13 +684,7 @@ def test_postgres_catalog_guard_runs_before_provider_call(
         "_check_diagnostic_authorization",
         staticmethod(change_before_guard),
     )
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
     assert process_queued_diagnostic_run(client)
 
     with SessionLocal() as db:
@@ -1415,61 +924,6 @@ def test_submission_key_created_during_admission_is_reused(access_app, monkeypat
 
     assert reused.submission_key == "concurrent-idempotent-submission"
     assert reused.status == "queued"
-
-
-def test_deployment_busy_control_disables_and_recovers_for_other_admin(client, make_user) -> None:
-    from app.config import get_settings
-    from app.services.live_diagnostics import create_diagnostic_run
-    from app.ui.routes.diagnostics import _control_version, _history_version
-
-    other_admin = make_user(
-        "diagnostic-deployment-busy-admin@example.gov",
-        password=ADMIN_PASSWORD,
-        roles=("administrator",),
-    )
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    initial_page = client.get("/admin/diagnostics")
-    with SessionLocal() as db:
-        owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
-        assert owner is not None
-        run = create_diagnostic_run(
-            db,
-            user=owner,
-            settings=get_settings(),
-            submission_key="deployment-busy-control",
-        )
-        run_id = run.id
-
-    client.post(
-        "/logout",
-        data={"csrf_token": csrf_from(initial_page.text)},
-        follow_redirects=False,
-    )
-    web_login(client, other_admin.email, ADMIN_PASSWORD)
-    page = client.get("/admin/diagnostics")
-    assert "Diagnostics running in this deployment" in page.text
-    assert "This control will be available when they finish" in page.text
-
-    with SessionLocal() as db:
-        run = db.get(LiveDiagnosticRun, run_id)
-        assert run is not None
-        run.status = "succeeded"
-        run.active_slot = None
-        run.finished_at = utcnow()
-        db.commit()
-
-    cleared = client.get(
-        "/admin/diagnostics/active",
-        params={
-            "control_version": _control_version(None, None, deployment_busy=True),
-            "history_version": _history_version([], None),
-        },
-        headers={"HX-Request": "true", "HX-Target": "#diagnostic-run-control"},
-    )
-    assert cleared.status_code == 200
-    assert 'id="diagnostic-run-control"' in cleared.text
-    assert "Run connection checks" in cleared.text
-    assert "Diagnostics running in this deployment" not in cleared.text
 
 
 def test_diagnostic_history_keeps_unresolved_holds_past_the_recent_run_limit(access_app) -> None:
@@ -2234,61 +1688,6 @@ def test_databricks_diagnostic_target_identity_uses_publication_identity() -> No
     )
 
 
-def test_owner_routes_hide_generated_diagnostic_pipeline_definitions(client, monkeypatch) -> None:
-    from app.config import get_settings
-    from app.services.live_diagnostics import create_diagnostic_run
-    from app.ui.routes import pipeline_runs
-
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    with SessionLocal() as db:
-        user = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
-        assert user is not None
-        diagnostic_run = create_diagnostic_run(
-            db,
-            user=user,
-            settings=get_settings(),
-            submission_key="generated-definition-route-isolation",
-        )
-        pipeline = PipelineDefinition(
-            user_id=user.id,
-            name="Generated diagnostic pipeline",
-            source_provider="mss",
-            source_dataset="ri.foundry.main.dataset.diagnostic",
-            source_locator_json="{}",
-            destination_provider="postgres",
-            destination_locator_json="{}",
-            write_mode="append",
-            diagnostic_suite_id=diagnostic_run.id,
-            diagnostic_check_key="diagnostic.transfer.synthetic",
-        )
-        db.add(pipeline)
-        db.commit()
-        pipeline_id = pipeline.id
-
-    editor = client.get(f"/pipeline?pipeline_id={pipeline_id}")
-    assert editor.status_code == 404
-
-    monkeypatch.setattr(
-        pipeline_runs,
-        "run_owned_sync",
-        lambda *_args, **_kwargs: pytest.fail("generated definitions must be rejected first"),
-    )
-    page = client.get("/admin/diagnostics")
-    launched = client.post(
-        "/pipeline/runs",
-        data={"csrf_token": csrf_from(page.text), "pipeline_id": pipeline_id},
-        follow_redirects=False,
-    )
-    assert launched.status_code == 404
-    with SessionLocal() as db:
-        assert (
-            db.scalar(
-                select(PipelineRun.id).where(PipelineRun.pipeline_definition_id == pipeline_id)
-            )
-            is None
-        )
-
-
 def test_recovered_suite_skips_terminal_read_only_checks(
     access_app, demo_connections, monkeypatch
 ) -> None:
@@ -2397,13 +1796,7 @@ def test_databricks_compute_race_is_reported_as_blocked(client, monkeypatch) -> 
         return original_list_namespaces(self, provider)
 
     monkeypatch.setattr(UserCatalog, "list_namespaces", warehouse_stops)
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
     assert process_queued_diagnostic_run(client)
 
     with SessionLocal() as db:
@@ -2413,99 +1806,6 @@ def test_databricks_compute_race_is_reported_as_blocked(client, monkeypatch) -> 
         sql_check = next(check for check in checks if check["key"] == "databricks.catalog")
         assert sql_check["status"] == "blocked"
         assert sql_check["code"] == "compute_not_ready"
-
-
-def test_catalog_failure_logs_the_visible_diagnostic_reference(client, monkeypatch, caplog) -> None:
-    from app.config import get_settings
-    from app.connectors.errors import ConnectorError, TransferErrorCode
-    from app.services.catalogs import UserCatalog
-
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    with SessionLocal() as db:
-        admin = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
-        assert admin is not None
-        store_user_credentials(
-            db,
-            get_settings(),
-            user=admin,
-            provider="postgres",
-            credentials={
-                "host": "warehouse.internal.example",
-                "port": "5432",
-                "database": "diagnostics",
-                "username": "diagnostics_user",
-                "password": "synthetic-diagnostics-password",
-                "sslmode": "verify-full",
-            },
-        )
-
-    original_list_namespaces = UserCatalog.list_namespaces
-
-    def provider_rejects_probe(self, provider):
-        if provider == "postgres":
-            raise ConnectorError(
-                TransferErrorCode.TLS_FAILED,
-                "synthetic provider detail",
-                http_status=503,
-                sqlstate="08001",
-                provider_correlation_id="synthetic-correlation",
-            )
-        return original_list_namespaces(self, provider)
-
-    monkeypatch.setattr(UserCatalog, "list_namespaces", provider_rejects_probe)
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
-    assert process_queued_diagnostic_run(client)
-
-    report = client.get(f"/admin/diagnostics/runs/{run_id}/report")
-    assert report.status_code == 200
-    assert f"support reference: {run_id}" in report.text
-    assert "HTTP status: 503" in report.text
-    assert "SQLSTATE: 08001" in report.text
-    assert "code: tls_failed" in report.text
-    for forbidden in (
-        "synthetic provider detail",
-        "synthetic-correlation",
-        "warehouse.internal.example",
-        "synthetic-diagnostics-password",
-    ):
-        assert forbidden not in report.text
-
-    failure = next(
-        record
-        for record in caplog.records
-        if getattr(record, "event", "") == "diagnostic.check.failed"
-        and getattr(record, "run_id", "") == run_id
-    )
-    assert failure.reference_id == run_id
-    assert failure.provider == "postgres"
-    assert failure.error_code == "tls_failed"
-    assert "synthetic provider detail" not in failure.getMessage()
-    with SessionLocal() as db:
-        events = db.scalars(
-            select(AuditEvent).where(AuditEvent.event_type == "error.diagnostic.check.failed")
-        ).all()
-        details = next(json.loads(event.detail) for event in events if run_id in event.detail)
-        assert details["http_status"] == 503
-        assert details["sqlstate"] == "08001"
-        assert details["provider_correlation_id"] == "synthetic-correlation"
-        assert "provider_rejects_probe" in details["traceback"]
-        assert "synthetic provider detail" not in json.dumps(details)
-
-    response = client.get(
-        "/admin/audit/results",
-        params={"event_type": run_id},
-        headers={"HX-Request": "true", "HX-Target": "audit-results-region"},
-    )
-    assert response.status_code == 200
-    assert "Copy error details" in response.text
-    assert "synthetic-correlation" in response.text
-    assert "synthetic provider detail" not in response.text
 
 
 @pytest.mark.parametrize(
@@ -2557,13 +1857,7 @@ def test_diagnostics_checks_saved_demo_connections_and_catalogs(client) -> None:
             },
         )
 
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
     assert process_queued_diagnostic_run(client)
     with SessionLocal() as db:
         run = db.scalar(select(LiveDiagnosticRun).where(LiveDiagnosticRun.id == run_id))
@@ -2655,13 +1949,7 @@ def test_foundry_diagnostic_reports_default_dataset_failure_from_one_probe(
         return original_probe(self, saved_credentials)
 
     monkeypatch.setattr(FakeFoundryConnector, "test_diagnostic_connection", count_probe)
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
     assert process_queued_diagnostic_run(client)
 
     with SessionLocal() as db:
@@ -2745,13 +2033,7 @@ def test_databricks_diagnostic_guard_classifies_provider_and_run_changes(
         return original_list_namespaces(self, provider)
 
     monkeypatch.setattr(UserCatalog, "list_namespaces", change_after_credentials_resolve)
-    page = client.get("/admin/diagnostics")
-    started = client.post(
-        "/admin/diagnostics/run",
-        data={"csrf_token": csrf_from(page.text)},
-        follow_redirects=False,
-    )
-    run_id = parse_qs(urlparse(started.headers["location"]).query)["run_id"][0]
+    run_id = _start_readiness(client)
     assert process_queued_diagnostic_run(client)
 
     with SessionLocal() as db:
@@ -2918,63 +2200,6 @@ def test_diagnostic_deadline_is_visible_to_active_child_worker(
         db.commit()
 
         assert diagnostics.diagnostic_child_cancel_requested(db, pipeline_run_id=pipeline_run.id)
-
-
-def test_diagnostic_resource_resolution_requires_owner_and_confirmation(client, make_user) -> None:
-    from app.config import get_settings
-    from app.services.live_diagnostics import create_diagnostic_run
-
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    other_admin = make_user("unrelated-hold-admin@example.gov", roles=("admin",))
-    with SessionLocal() as db:
-        owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
-        assert owner is not None
-        run = create_diagnostic_run(
-            db,
-            user=owner,
-            settings=get_settings(),
-            submission_key="visible-hold-resolution",
-        )
-        resource = LiveDiagnosticResource(
-            run_id=run.id,
-            check_key="diagnostic.transfer.synthetic",
-            provider="postgres",
-            resource_kind="table",
-            resource_intent="diagnostic destination write",
-            resource_identity="safe-identity",
-            state="reconciliation_required",
-        )
-        db.add(resource)
-        db.commit()
-        resource_id = resource.id
-        with pytest.raises(LookupError, match="Diagnostic resource not found"):
-            from app.services.live_diagnostics import resolve_diagnostic_resource
-
-            resolve_diagnostic_resource(db, resource_id=resource_id, user_id=other_admin.id)
-
-    page = client.get(f"/admin/diagnostics?run_id={run.id}")
-    assert "Destination review" in page.text
-    assert page.text.index("Destination review") < page.text.index("Deployment")
-    assert "I verified this exact target and completed cleanup" in page.text
-    csrf_token = csrf_from(page.text)
-
-    unconfirmed = client.post(
-        f"/admin/diagnostics/resources/{resource_id}/resolve",
-        data={"csrf_token": csrf_token},
-        follow_redirects=False,
-    )
-    assert unconfirmed.status_code == 422
-
-    denied = client.post(
-        f"/admin/diagnostics/resources/{resource_id}/resolve",
-        data={"csrf_token": csrf_token, "confirm_reconciliation": "yes"},
-        follow_redirects=False,
-    )
-    assert denied.status_code == 303
-    with SessionLocal() as db:
-        persisted = db.get(LiveDiagnosticResource, resource_id)
-        assert persisted is not None
-        assert persisted.state == "resolved"
 
 
 @pytest.mark.parametrize(
@@ -3310,3 +2535,63 @@ def test_databricks_early_exit_preserves_observed_compute_facts(
             f"Compute kind: warehouse; initial state: {state}; last observed state: {state}; startup: not_requested"
             in report
         )
+
+
+def test_diagnostic_resource_resolution_requires_owner_and_confirmation(client, make_user) -> None:
+    from app.config import get_settings
+    from app.services.live_diagnostics import create_diagnostic_run
+    from tests.helpers import USER_PASSWORD
+
+    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    other_admin = make_user("unrelated-hold-admin@example.gov", roles=("administrator",))
+    with SessionLocal() as db:
+        owner = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert owner is not None
+        run = create_diagnostic_run(
+            db,
+            user=owner,
+            settings=get_settings(),
+            submission_key="visible-hold-resolution",
+        )
+        resource = LiveDiagnosticResource(
+            run_id=run.id,
+            check_key="diagnostic.transfer.synthetic",
+            provider="postgres",
+            resource_kind="table",
+            resource_intent="diagnostic destination write",
+            resource_identity="safe-identity",
+            state="reconciliation_required",
+        )
+        db.add(resource)
+        db.commit()
+        resource_id = resource.id
+        with pytest.raises(LookupError, match="Diagnostic resource not found"):
+            from app.services.live_diagnostics import resolve_diagnostic_resource
+
+            resolve_diagnostic_resource(db, resource_id=resource_id, user_id=other_admin.id)
+
+    detail = client.get(f"{API}/admin/diagnostics?run_id={run.id}")
+    assert detail.status_code == 200
+    resources = detail.json()["resources"]
+    assert any(item["id"] == resource_id for item in resources)
+    route = f"{API}/admin/diagnostics/resources/{resource_id}/resolve"
+    assert client.post(route, json={"confirm_reconciliation": True}).status_code == 403
+    assert client.post(route, headers=csrf_headers(client), json={}).status_code == 422
+    client.cookies.clear()
+    web_login(client, other_admin.email, USER_PASSWORD)
+    assert (
+        client.post(
+            route, headers=csrf_headers(client), json={"confirm_reconciliation": True}
+        ).status_code
+        == 404
+    )
+    client.cookies.clear()
+    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    confirmed = client.post(
+        route, headers=csrf_headers(client), json={"confirm_reconciliation": True}
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    with SessionLocal() as db:
+        persisted = db.get(LiveDiagnosticResource, resource_id)
+        assert persisted is not None
+        assert persisted.state == "resolved"

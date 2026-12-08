@@ -1,12 +1,11 @@
-"""Shared helpers for Hedron web-flow tests."""
+"""Shared credentials and helpers for browser API tests."""
 
 from __future__ import annotations
 
 import re
 import secrets
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, urlparse
 
-from hedron.testing import AdapterResponse, AppScenario
 from sqlalchemy import select
 
 from app.database import SessionLocal
@@ -19,53 +18,26 @@ NEW_PASSWORD = f"Test!{secrets.token_urlsafe(24)}"
 ADVANA_TOKEN = secrets.token_urlsafe(32)
 MSS_TOKEN = secrets.token_urlsafe(32)
 
-HX_FRAGMENT = {"HX-Request": "true", "Accept": "text/html"}
+API = "/api/ui/v1"
 
 
-def csrf_from(html: str) -> str:
-    match = re.search(r'name="csrf_token"\s+value="([^"]+)"', html)
-    if match is None:
-        match = re.search(r'name="csrf_token" value="([^"]+)"', html)
-    assert match is not None, "csrf_token missing from HTML"
-    return match.group(1)
+def preauth_proof(client, *, mount: str = "", headers=None) -> str:
+    response = client.get(f"{mount}{API}/auth/preauth", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()["csrf_token"]
 
 
-def login_csrf_from(html: str) -> str:
-    match = re.search(r'name="preauth_csrf_token"\s+value="([^"]+)"', html)
-    if match is None:
-        match = re.search(r'name="preauth_csrf_token" value="([^"]+)"', html)
-    assert match is not None, "preauth_csrf_token missing from HTML"
-    return match.group(1)
-
-
-def preauth_post(client, path: str, data: dict, *, page_path: str | None = None):
-    """GET the form page for a preauth CSRF cookie/field, then POST with both."""
-    page = client.get(page_path or path)
-    token = login_csrf_from(page.text)
-    payload = {**data, "preauth_csrf_token": token}
-    return client.post(path, data=payload)
-
-
-def as_adapter(response) -> AdapterResponse:
-    """Wrap a Starlette/TestClient response for Hedron assert helpers."""
-    return AdapterResponse(
-        response.status_code,
-        response.text,
-        dict(response.headers),
-        {str(k): str(v) for k, v in response.cookies.items()},
+def preauth_post(client, path: str, data: dict, *, mount: str = "", headers=None):
+    proof = preauth_proof(client, mount=mount, headers=headers)
+    return client.post(
+        f"{mount}{API}/auth{path}", json={**data, "csrf_token": proof}, headers=headers
     )
 
 
-def assert_redirect_path(response, path: str, *, query: dict[str, list[str]] | None = None) -> None:
-    """Resolve the redirect as a browser would and verify the app-local destination."""
-    location = response.headers.get("location")
-    assert location, f"expected redirect location, got headers={dict(response.headers)}"
-    origin = urlparse(str(response.request.url))
-    parsed = urlparse(urljoin(origin.geturl(), location))
-    assert (parsed.scheme, parsed.netloc) == (origin.scheme, origin.netloc), location
-    assert parsed.path == path, f"expected redirect path {path!r}, got {location!r}"
-    if query is not None:
-        assert parse_qs(parsed.query, keep_blank_values=True) == query
+def csrf_headers(client, *, mount: str = "") -> dict[str, str]:
+    response = client.get(f"{mount}{API}/session")
+    assert response.status_code == 200 and response.json()["authenticated"], response.text
+    return {"X-CSRF-Token": response.json()["csrf_token"]}
 
 
 def copy_cookies(source, target) -> None:
@@ -80,108 +52,18 @@ def web_login(
     password: str = ADMIN_PASSWORD,
     *,
     next_path: str = "/profile",
+    mount: str = "",
+    headers=None,
 ) -> None:
-    preauth = login_csrf_from(client.get("/login").text)
-    response = client.post(
+    response = preauth_post(
+        client,
         "/login",
-        data={
-            "email": email,
-            "password": password,
-            "next": next_path,
-            "preauth_csrf_token": preauth,
-        },
+        {"email": email, "password": password, "next": next_path},
+        mount=mount,
+        headers=headers,
     )
-    assert response.status_code == 303, response.text
-    parsed_next = urlparse(next_path)
-    assert_redirect_path(
-        response,
-        parsed_next.path,
-        query=parse_qs(parsed_next.query, keep_blank_values=True),
-    )
-
-
-def htmx_login(
-    htmx,
-    email: str = ADMIN_EMAIL,
-    password: str = ADMIN_PASSWORD,
-    *,
-    next_path: str = "/profile",
-) -> AdapterResponse:
-    """Sign in on a fragment_client and return the followed landing response."""
-    login_page = htmx.get("/login")
-    token = login_csrf_from(login_page.text)
-    signed_in = htmx.post(
-        "/login",
-        data={
-            "email": email,
-            "password": password,
-            "next": next_path,
-            "preauth_csrf_token": token,
-        },
-        follow_redirects=True,
-    )
-    assert signed_in.status_code == 200, signed_in.text
-    return as_adapter(signed_in)
-
-
-def fixture_login(
-    fixture,
-    email: str = ADMIN_EMAIL,
-    password: str = ADMIN_PASSWORD,
-    *,
-    next_path: str = "/profile",
-) -> AdapterResponse:
-    """Sign in through Hedron's fastapi_fixture (follows redirects, keeps cookies)."""
-    login_page = fixture.get("/login")
-    token = login_csrf_from(login_page.body)
-    return fixture.post(
-        "/login",
-        data={
-            "email": email,
-            "password": password,
-            "next": next_path,
-            "preauth_csrf_token": token,
-        },
-        cookies=login_page.cookies,
-    )
-
-
-def scenario_login(
-    scenario: AppScenario,
-    email: str = ADMIN_EMAIL,
-    password: str = ADMIN_PASSWORD,
-    *,
-    next_path: str = "/profile",
-) -> AdapterResponse:
-    """Sign in through AppScenario and return the landing document."""
-    login_page = scenario.get("/login")
-    token = login_csrf_from(login_page.body)
-    return scenario.post(
-        "/login",
-        data={
-            "email": email,
-            "password": password,
-            "next": next_path,
-            "preauth_csrf_token": token,
-        },
-        cookies=login_page.cookies,
-    )
-
-
-def assert_no_document_shell(response: AdapterResponse) -> None:
-    """Fragment responses must not re-emit authenticated shell chrome."""
-    lower = response.body.lower()
-    assert "<html" not in lower
-
-
-def assert_hx_redirect(response: AdapterResponse, contains: str) -> None:
-    location = response.headers.get("HX-Redirect") or response.headers.get("hx-redirect") or ""
-    assert contains in location, f"expected HX-Redirect containing {contains!r}, got {location!r}"
-
-
-def assert_hx_push_url(response: AdapterResponse) -> None:
-    push = response.headers.get("HX-Push-Url") or response.headers.get("hx-push-url")
-    assert push, f"expected HX-Push-Url, got headers={dict(response.headers)}"
+    assert response.status_code == 200, response.text
+    assert response.json()["next"] == next_path
 
 
 def latest_email_token(recipient: str, *, subject_like: str | None = None) -> str:

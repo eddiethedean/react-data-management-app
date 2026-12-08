@@ -10,10 +10,14 @@ from app.application.dto import ActorContext, PipelineSummary
 from app.application.pipelines import PipelineAuthoringOperation, SavePipelineAuthoringCommand
 from app.application.ports import RequestMetadata
 from app.connectors.errors import ConnectorError, TransferErrorCode
-from app.connectors.locators import parse_write_policy, postgres_table
+from app.connectors.locators import (
+    normalize_foundry_source_paths,
+    parse_write_policy,
+    postgres_table,
+)
 from app.connectors.registry import capabilities_for, route_allowed, writer_enabled
 from app.domain.pipelines import PipelineDraft, PipelinePolicy, PipelinePolicyError
-from app.domain.pipelines.guardrails import databricks_guardrail_source_key
+from app.domain.pipelines.guardrails import databricks_guardrail_source_key, guardrail_source_key
 from app.infrastructure.catalog_factory import build_user_catalog_with_metadata
 from app.infrastructure.runtime import ExecutionRuntime
 from app.services.catalogs import CREATE_TABLE_VALUE, NEW_TABLE_VALUE_PREFIX
@@ -110,6 +114,30 @@ class SqlAlchemyPipelineAuthoringOperation(PipelineAuthoringOperation):
                         if destination_provider in available_providers
                         else ""
                     )
+                    if source_provider in {"mss", "mcscop"}:
+                        source_branch = command.source_branch or source_branch
+                    if destination_provider in {"mss", "mcscop"}:
+                        destination_branch = command.destination_branch or destination_branch
+
+                    if (
+                        command.guardrail_source_key is not None
+                        and command.guardrail_actions
+                        and source_provider != "databricks"
+                    ):
+                        reviewed_object = command.source_table
+                        if source_provider in {"mss", "mcscop"}:
+                            paths = normalize_foundry_source_paths(reviewed_object)
+                            reviewed_object = ", ".join(paths) if isinstance(paths, list) else paths
+                        if command.guardrail_source_key != guardrail_source_key(
+                            source_provider,
+                            command.source_schema,
+                            reviewed_object,
+                            command.source_upload_id,
+                        ):
+                            raise ValueError(
+                                "Review decisions belong to a different source selection."
+                            )
+
                     source_locator = None
                     destination_locator = None
                     if source_provider == "databricks":
@@ -262,6 +290,7 @@ class SqlAlchemyPipelineAuthoringOperation(PipelineAuthoringOperation):
                         guardrail_actions=command.guardrail_actions,
                         primary_key_columns=command.primary_key_columns,
                         auto_increment_primary_key=command.auto_increment_primary_key,
+                        upsert_action=command.upsert_action,
                         available_providers=available_providers,
                         pipeline_id=command.pipeline_id,
                         source_locator=source_locator,
