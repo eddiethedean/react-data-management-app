@@ -58,6 +58,8 @@ def test_connect_deployment_has_direct_publish_safeguards() -> None:
     assert "git archive HEAD app migrations alembic.ini requirements.txt" in deploy
     assert deploy.count('"$bundle_dir/manifest.json"') == 3
     assert '--python "$(command -v python)"' in deploy
+    assert '--title "Data Mover" --new --no-verify' in deploy
+    assert "--guid YOUR_EXISTING_CONTENT_GUID --no-verify" in deploy
     assert "Review the printed file list before publishing." in deploy
     assert "deployment/spool/.keep" in deploy
     assert "No separate worker, email service, janitor, cookie proxy, or Nginx rule" in deploy

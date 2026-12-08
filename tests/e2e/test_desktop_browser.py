@@ -674,6 +674,32 @@ def test_react_audit_filters_follow_bookmarks_history_and_current_request(demo_s
         expect(page).to_have_url(f"{demo_server}/admin/audit?event_type=auth.login")
 
 
+def test_react_new_postgres_connection_uses_port_and_ssl_defaults(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.get_by_role("link", name="Connections", exact=True).click()
+        card = page.locator(".connection-card").filter(
+            has=page.get_by_role("heading", name="PostgreSQL", exact=True)
+        )
+        card.get_by_text("Edit credentials", exact=True).click()
+        page.once("dialog", lambda dialog: dialog.accept())
+        card.get_by_role("button", name="Delete", exact=True).click()
+        expect(card.get_by_text("Set up connection", exact=True)).to_be_visible()
+        editor = card.locator(".connection-editor")
+        if editor.get_attribute("open") is None:
+            editor.locator("summary").click()
+
+        expect(card.get_by_placeholder("5432", exact=True)).to_have_value("5432")
+        expect(card.locator("select[required]")).to_have_value("require")
+        card.get_by_placeholder("db.example.internal", exact=True).fill("postgres.demo.invalid")
+        card.get_by_placeholder("analytics", exact=True).fill("analytics")
+        card.get_by_placeholder("user.name.ctr", exact=True).fill("demo")
+        card.get_by_placeholder("Enter database password", exact=True).fill("local-demo-fixture")
+        card.get_by_role("button", name="Save connection", exact=True).click()
+        expect(card.get_by_text("connected", exact=True)).to_be_visible()
+
+
 def test_react_audit_reapplies_current_filter_after_error(demo_server) -> None:
     requests: list[str] = []
     failure = "Audit temporarily unavailable."

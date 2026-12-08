@@ -40,9 +40,10 @@ if you need new keys.
 
 ### 1. Configure the session
 
-Open a Bash terminal inside the Workbench session. Complete [Before you start](#before-you-start)
-in that terminal, then add the following settings to `.env`. Replace the spool path with an
-absolute path to a private directory you control.
+In Workbench, choose **New Session → VS Code → Launch**. Open a Bash terminal in the session
+with the Workbench extension enabled. Complete [Before you start](#before-you-start) in that
+terminal, then add the following settings to `.env`. Replace the spool path with an absolute path
+to a private directory you control.
 
 ```dotenv
 APP_ENV=development
@@ -139,7 +140,7 @@ For an authenticated SMTP relay, add `-E SMTP_USERNAME -E SMTP_PASSWORD`.
 
 ```bash
 rsconnect deploy manifest \
-  --name my-connect --title "Data Mover" --new \
+  --name my-connect --title "Data Mover" --new --no-verify \
   -E APP_ENV -E PUBLIC_BASE_URL -E DATABASE_URL \
   -E JWT_SECRET -E SESSION_PEPPER -E CSRF_SECRET \
   -E API_TOKEN_ENCRYPTION_KEYS -E API_TOKEN_ACTIVE_KEY_ID \
@@ -152,21 +153,22 @@ rsconnect deploy manifest \
 
 Connect installs dependencies from `requirements.txt` and serves the bundled React assets.
 The `-E NAME` options send settings from the shell to Connect's content environment.
-Add `--no-verify` only if the publishing host cannot reach the content URL, then verify from a
-browser with access.
+The command activates the bundle. Verify the mounted app in step 4 before granting users access.
+This also works when Connect's draft URL fails the CLI startup check.
 [Posit's FastAPI publishing guide](https://docs.posit.co/connect/user/fastapi/) ·
 [Posit's CLI environment settings](https://docs.posit.co/connect/user/publishing-cli/#environment-variables).
 
 ### 4. Set access and verify
 
-1. In Connect, restrict access to the intended users or groups and confirm the Python 3.11 runtime.
-2. Set `PUBLIC_BASE_URL` in the content environment to the exact external content URL. Restart
-   after changing settings. Use the same URL in your private maintenance configuration.
-3. Open the content URL and sign in. Append `/health` and `/ready` to the content URL to confirm
+1. In Connect, confirm the Python 3.11 runtime. Set `PUBLIC_BASE_URL` in the content environment to
+   the exact external content URL, then restart. Use the same URL in your private maintenance
+   configuration.
+2. Open the content URL and sign in. Append `/health` and `/ready` to the content URL to confirm
    they return `{"status":"ok"}` and `{"status":"ready"}`.
-4. Test an approved connection in **Connections**. An administrator can select **Start readiness
+3. Test an approved connection in **Connections**. An administrator can select **Start readiness
    suite** in **Diagnostics** and review the saved results. Review the Databricks cost notice
    before starting the suite. Run a test transfer only with an approved source and destination.
+4. Set access to the intended users or groups.
 
 <a id="redeployment-preserve-existing-secrets"></a>
 
@@ -183,7 +185,7 @@ browser with access.
 
 ```bash
 rsconnect deploy manifest \
-  --name my-connect --guid YOUR_EXISTING_CONTENT_GUID \
+  --name my-connect --guid YOUR_EXISTING_CONTENT_GUID --no-verify \
   "$bundle_dir/manifest.json"
 ```
 

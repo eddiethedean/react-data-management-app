@@ -894,11 +894,15 @@ function ConnectionsPage() {
     setClears(current => ({ ...current, [provider]: checked ? [...new Set([...(current[provider] || []), field])] : (current[provider] || []).filter(name => name !== field) }));
     if (checked) setValues(current => ({ ...current, [provider]: { ...current[provider], [field]: '' } }));
   }
+  function fieldValue(item: any, field: any) {
+    const defaultValue = !item.configured && field.required ? field.default : '';
+    return values[item.provider]?.[field.name] ?? defaultValue ?? '';
+  }
   function requiredFieldsPresent(item: any) {
     return item.fields.filter((field: any) => field.required).every((field: any) =>
       item.configured && item.edit_hints?.readable && field.present
         ? true
-        : Boolean((values[item.provider]?.[field.name] || '').trim()),
+        : Boolean(fieldValue(item, field).trim()),
     );
   }
   function hasEdits(item: any) {
@@ -964,7 +968,7 @@ function ConnectionsPage() {
       {item.configured && !item.edit_hints?.readable && <Notice tone="danger">The saved values cannot be read. Re-enter the required fields and select “Replace entire connection” to securely replace them.</Notice>}
       <div className="form-stack connection-fields">{item.fields.map((field: any) => <div className="connection-field" key={field.name}>
         <Field label={field.label} hint={item.configured && field.present ? (field.input_type === 'password' ? 'Saved securely. Leave blank to keep the saved value.' : 'Saved value is protected. Leave blank to keep it.') : field.placeholder}>
-          {field.options.length ? <SelectInput value={values[item.provider]?.[field.name] ?? ''} required={field.required && (!item.configured || !item.edit_hints?.readable || !field.present)} onChange={event => setField(item.provider, field.name, event.target.value)}><option value="">{item.configured ? (field.name === 'startup_policy' && item.edit_hints?.startup_policy ? `Keep saved: ${item.edit_hints.startup_policy === 'allow_start' ? 'Allow automatic startup' : 'Start manually'}` : field.present ? 'Keep saved value' : 'Leave unchanged') : field.placeholder || 'Select an option'}</option>{field.options.map((option: any) => <option key={option.value} value={option.value}>{option.label}</option>)}</SelectInput> : <TextInput type={field.input_type === 'password' ? 'password' : field.input_type === 'url' ? 'url' : field.input_type === 'date' ? 'date' : 'text'} placeholder={item.configured && field.present ? (field.input_type === 'password' ? 'Saved securely' : 'Saved value · blank keeps it') : field.placeholder} autoComplete={item.configured ? 'off' : field.autocomplete || 'off'} required={field.required && (!item.configured || !item.edit_hints?.readable || !field.present)} value={values[item.provider]?.[field.name] ?? ''} onChange={event => setField(item.provider, field.name, event.target.value)} />}
+          {field.options.length ? <SelectInput value={fieldValue(item, field)} required={field.required && (!item.configured || !item.edit_hints?.readable || !field.present)} onChange={event => setField(item.provider, field.name, event.target.value)}><option value="">{item.configured ? (field.name === 'startup_policy' && item.edit_hints?.startup_policy ? `Keep saved: ${item.edit_hints.startup_policy === 'allow_start' ? 'Allow automatic startup' : 'Start manually'}` : field.present ? 'Keep saved value' : 'Leave unchanged') : 'Select an option'}</option>{field.options.map((option: any) => <option key={option.value} value={option.value}>{option.label}</option>)}</SelectInput> : <TextInput type={field.input_type === 'password' ? 'password' : field.input_type === 'url' ? 'url' : field.input_type === 'date' ? 'date' : 'text'} placeholder={item.configured && field.present ? (field.input_type === 'password' ? 'Saved securely' : 'Saved value · blank keeps it') : field.placeholder} autoComplete={item.configured ? 'off' : field.autocomplete || 'off'} required={field.required && (!item.configured || !item.edit_hints?.readable || !field.present)} value={fieldValue(item, field)} onChange={event => setField(item.provider, field.name, event.target.value)} />}
         </Field>
         {item.configured && item.edit_hints?.readable && field.present && !field.required && !field.options.length && <label className="connection-clear"><input type="checkbox" checked={(clears[item.provider] || []).includes(field.name)} onChange={event => setFieldCleared(item.provider, field.name, event.target.checked)} />{field.name === 'token_expires_at' ? 'Clear entered expiry' : field.default ? 'Reset to default' : 'Clear saved value'}</label>}
       </div>)}</div>
