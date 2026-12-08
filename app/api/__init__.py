@@ -31,10 +31,15 @@ from app.application.pipelines import SavePipelineAuthoringCommand
 from app.config import Settings
 from app.connectors.errors import ConnectorError
 from app.connectors.locators import (
+    CsvUploadLocator,
+    DatabricksTableLocator,
     FoundryDatasetFilesLocator,
+    FoundryUploadLocator,
     Locator,
     PostgresTableLocator,
+    parse_locator,
 )
+from app.connectors.redaction import redact_text
 from app.connectors.registry import provider_specifications, route_allowed, writer_enabled
 from app.dependencies import (
     AdminAuth,
@@ -615,9 +620,16 @@ class RunEventResponse(BaseModel):
     detail: dict[str, Any]
 
 
+class RunEndpointResponse(BaseModel):
+    provider: str
+    object_label: str
+
+
 class PipelineRunSummaryResponse(BaseModel):
     schema_evidence: dict[str, Any] | None = None
     publication: PublicationEvidence | None = None
+    source_endpoint: RunEndpointResponse | None = None
+    destination_endpoint: RunEndpointResponse | None = None
 
     id: str
     pipeline_id: str | None
@@ -796,13 +808,61 @@ def _run_start_response(db: Session, run: PipelineRun, *, replayed: bool) -> dic
     return {"run": _run_dto(run, events_after(db, run=run), db=db), "replayed": replayed}
 
 
+def _run_endpoint(
+    snapshot: dict[str, Any], side: Literal["source", "destination"], db: Session, user_id: str
+) -> RunEndpointResponse | None:
+    provider = snapshot.get(f"{side}_provider")
+    if not isinstance(provider, str):
+        return None
+    specification = next(
+        (item for item in provider_specifications() if item.name == provider), None
+    )
+    if specification is None:
+        return None
+    try:
+        locator = parse_locator(snapshot.get(side))
+    except ValueError:
+        return None
+
+    if isinstance(locator, CsvUploadLocator):
+        filename = db.scalar(
+            select(PipelineUpload.filename).where(
+                PipelineUpload.id == locator.upload_id, PipelineUpload.user_id == user_id
+            )
+        )
+        label = filename or f"Upload {locator.upload_id}"
+    elif isinstance(locator, DatabricksTableLocator):
+        label = f"{locator.catalog}.{locator.schema_name}.{locator.table}"
+    elif isinstance(locator, PostgresTableLocator):
+        label = f"{locator.schema_name}.{locator.table}"
+    elif isinstance(locator, FoundryDatasetFilesLocator):
+        paths = locator.file_paths
+        files = "All supported files" if paths == "all_supported" else ", ".join(paths)
+        label = f"{locator.dataset_rid} · {locator.branch} · {files}"
+    elif isinstance(locator, FoundryUploadLocator):
+        label = f"{locator.dataset_rid} · {locator.branch} · {locator.file_name}"
+    else:
+        return None
+    return RunEndpointResponse(
+        provider=specification.capabilities.label, object_label=redact_text(label)
+    )
+
+
 def _run_dto(
     run: PipelineRun, events: list[PipelineRunEvent] | None = None, *, db: Session | None = None
 ) -> dict[str, Any]:
     source = _safe_json(run.source_manifest_json)
     destination = _safe_json(run.destination_manifest_json)
     verification = _safe_json(run.verification_json)
+    # Only project browser labels from the run's frozen route. Never send the snapshot itself.
+    snapshot = _safe_json_object(run.definition_snapshot_json) if db is not None else None
     return {
+        "source_endpoint": _run_endpoint(snapshot, "source", db, run.user_id)
+        if snapshot and db is not None
+        else None,
+        "destination_endpoint": _run_endpoint(snapshot, "destination", db, run.user_id)
+        if snapshot and db is not None
+        else None,
         "schema_evidence": schema_evidence(source, destination, verification)
         if db is not None
         else None,

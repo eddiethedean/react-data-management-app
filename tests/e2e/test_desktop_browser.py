@@ -214,6 +214,8 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server) -> None
         # A run can be restored before the separate saved pipeline list returns.
         page.reload()
         expect(monitor.get_by_role("heading", name="succeeded", exact=True)).to_be_visible()
+        expect(monitor.get_by_text("desktop.csv", exact=True)).to_be_visible()
+        expect(monitor.get_by_text("public.desktop_react_transfer", exact=True)).to_be_visible()
         expect(history).to_have_count(0)
         held[0].continue_()
         expect(history).to_be_visible()
@@ -294,6 +296,52 @@ def test_react_desktop_inline_audit_and_account_feedback(demo_server) -> None:
         expect(confirmation).to_have_attribute("aria-invalid", "true")
         confirmation.fill("Desktop-48!New-Password")
         expect(page.get_by_role("alert")).to_have_count(0)
+
+
+def test_react_desktop_small_workspace_and_account_recovery(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1024, "height": 768})
+        _react_login(page, demo_server)
+        expect(page.get_by_text("DEMO", exact=True)).to_be_visible()
+        page.goto(f"{demo_server}/admin/audit")
+        detail = page.get_by_role("button", name="Details", exact=True).first
+        expect(detail).to_be_in_viewport()
+        assert detail.evaluate(
+            "(button) => button.getBoundingClientRect().right <= "
+            "button.closest('.table-wrap').getBoundingClientRect().right"
+        )
+
+        page.goto(f"{demo_server}/security")
+        databricks = page.locator(".connection-card").filter(
+            has=page.get_by_role("heading", name="Databricks", exact=True)
+        )
+        expect(databricks.get_by_role("button", name="Test connection")).to_be_in_viewport()
+        editor = databricks.locator(".connection-editor")
+        expect(editor).not_to_have_attribute("open", "")
+        editor.get_by_text("Edit credentials").click()
+        expect(editor.get_by_role("button", name="Save changes")).to_be_visible()
+        editor.get_by_role("button", name="Save changes").scroll_into_view_if_needed()
+        expect(page.get_by_role("link", name="Account", exact=True)).to_be_in_viewport()
+
+        page.route(
+            "**/api/ui/v1/account",
+            lambda route: route.fulfill(status=503, json={"detail": "Account unavailable."}),
+            times=1,
+        )
+        page.goto(f"{demo_server}/profile")
+        expect(page.get_by_role("heading", name="Account", exact=True)).to_be_visible()
+        expect(page.get_by_role("alert")).to_have_text("Account unavailable.")
+        page.get_by_role("button", name="Retry loading Account").click()
+        expect(page.get_by_role("heading", name="Personal details")).to_be_visible()
+        expect(page.get_by_role("alert")).to_have_count(0)
+
+        page.get_by_role("button", name="Toggle color theme").click()
+        expect(page.locator("html")).to_have_attribute("data-theme", "light")
+        page.get_by_role("button", name="Sign out").click()
+        expect(page.get_by_role("heading", name="Welcome back")).to_be_visible()
+        page.reload()
+        expect(page.get_by_role("heading", name="Welcome back")).to_be_visible()
+        expect(page.locator("html")).to_have_attribute("data-theme", "light")
 
 
 def test_react_admin_promotion_confirmation_refresh_and_focus(demo_server) -> None:

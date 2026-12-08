@@ -10,6 +10,11 @@
 ### Fixed
 
 - Keep the sign-in password field flexible while sizing the visibility button to its label.
+- Preserve the signed-out color theme on reload and show a retry when Account fails to load.
+- Show each run's saved source and destination, keep Audit log actions visible at desktop widths,
+  and keep the Demo badge and navigation available in the workspace.
+- Bring diagnostic results and route plan actions into view, and give connection checks and Team
+  invitations more room on smaller desktop windows.
 
 ## [021226.2] — 2026-12-02
 

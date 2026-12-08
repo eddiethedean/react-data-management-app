@@ -10,6 +10,7 @@ from fastapi import Request, Response, status
 from starlette._utils import get_route_path
 
 from app.infrastructure.http_mount import mounted_path
+from app.security.cookies import COLOR_MODE_COOKIE, request_cookie_values
 
 _REACT_PATHS = {
     "/",
@@ -56,12 +57,20 @@ def react_shell_response(request: Request) -> Response:
         )
     mount = mounted_path(request, "/").rstrip("/")
     page_path = get_route_path(request.scope).rstrip("/") or "/"
+    color_mode = next(
+        (
+            value
+            for value in request_cookie_values(request, COLOR_MODE_COOKIE)
+            if value in {"light", "dark"}
+        ),
+        "dark",
+    )
     title = html.escape(getattr(request.app.state.settings, "app_name", "Data Mover"), quote=True)
     links = "".join(
         f'<link rel="stylesheet" href="{html.escape(url, quote=True)}">' for url in styles
     )
     document = (
-        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        f'<!doctype html><html lang="en" data-theme="{color_mode}"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f'<meta name="app-mount" content="{html.escape(mount, quote=True)}">'
         f'<meta name="app-page-path" content="{html.escape(page_path, quote=True)}">'

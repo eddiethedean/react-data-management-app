@@ -16,6 +16,7 @@ function App() {
   const [loading, setLoading] = useState(true);
   const refresh = async () => {
     const session = await api<SessionBootstrap>('/session');
+    if (session.user) document.documentElement.dataset.theme = session.user.preferred_color_mode;
     setApiSession(session);
     setValue(session);
     setLoading(false);
@@ -246,7 +247,6 @@ function AppShell() {
   const { value, refresh } = useSession(); const navigate = useNavigate(); const [logoutError, setLogoutError] = useState<unknown>(null);
   const mainContent = useRef<HTMLElement>(null);
   const user = value!.user!; const isAdmin = user.roles.includes('administrator');
-  useEffect(() => { document.documentElement.dataset.theme = user.preferred_color_mode; }, [user.preferred_color_mode]);
   async function toggleTheme() {
     const color_mode = user.preferred_color_mode === 'dark' ? 'light' : 'dark';
     try { await put('/account/theme', { color_mode }); await refresh(); }
@@ -257,12 +257,12 @@ function AppShell() {
     catch (error) { setLogoutError(error); }
   }
   return <div className="app-frame"><a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); mainContent.current?.focus(); mainContent.current?.scrollIntoView({ block: 'start' }); }}>Skip to main content</a><header className="topbar"><Link className="brand" to="/pipeline"><span className="brand-symbol">DM</span><span>Data Mover<small>Workspace</small></span></Link><div className="topbar-right"><span className="environment-tag">{value?.features.demo ? 'DEMO' : 'SECURE WORKSPACE'}</span><button className="icon-button" onClick={() => void toggleTheme()} aria-label="Toggle color theme">{user.preferred_color_mode === 'dark' ? '☼' : '◐'}</button><div className="user-chip"><span className="avatar">{(user.full_name || user.email).slice(0, 1).toUpperCase()}</span><span className="user-name">{user.full_name || user.email}<small>{isAdmin ? 'Administrator' : 'Member'}</small></span></div><Button kind="ghost" onClick={() => void logout()}>Sign out</Button></div></header>
-    <div className="workspace"><aside className="sidebar"><div className="nav-label">WORKSPACE</div><NavLink to="/pipeline" icon="↗" label="Pipelines" /><NavLink to="/security" icon="◈" label="Connections" /><NavLink to="/profile" icon="◎" label="Account" />{isAdmin && <><div className="nav-label nav-spaced">ADMINISTRATION</div><NavLink to="/admin/users" icon="♙" label="Team" /><NavLink to="/admin/audit" icon="≋" label="Audit log" /><NavLink to="/admin/diagnostics" icon="⌁" label="Diagnostics" /></>}<div className="sidebar-foot"><span className="status-light" /> Runtime healthy</div></aside><main id="main-content" className="main-content" tabIndex={-1} ref={mainContent}><ErrorText error={logoutError} /><Outlet /></main></div>
+    <div className="workspace"><aside className="sidebar"><div className="nav-label">WORKSPACE</div><NavLink to="/pipeline" icon="↗" label="Pipelines" /><NavLink to="/security" icon="◈" label="Connections" /><NavLink to="/profile" icon="◎" label="Account" />{isAdmin && <><div className="nav-label nav-spaced">ADMINISTRATION</div><NavLink to="/admin/users" icon="♙" label="Team" /><NavLink to="/admin/audit" icon="≋" label="Audit log" /><NavLink to="/admin/diagnostics" icon="⌁" label="Diagnostics" /></>}</aside><main id="main-content" className="main-content" tabIndex={-1} ref={mainContent}><ErrorText error={logoutError} /><Outlet /></main></div>
   </div>;
 }
 function NavLink({ to, icon, label }: { to: string; icon: string; label: string }) {
   const location = useLocation(); const active = location.pathname === to || (to === '/pipeline' && location.pathname.startsWith('/pipeline'));
-  return <Link className={`nav-link ${active ? 'active' : ''}`} to={to}><span className="nav-icon">{icon}</span>{label}{active && <span className="nav-active" />}</Link>;
+  return <Link className={`nav-link ${active ? 'active' : ''}`} to={to} aria-current={active ? 'page' : undefined}><span className="nav-icon" aria-hidden="true">{icon}</span>{label}{active && <span className="nav-active" />}</Link>;
 }
 
 type RouteSide = 'source' | 'destination';
@@ -738,6 +738,18 @@ function PipelinePage() {
     <ErrorText error={error} />
     {run && <section className="panel run-panel">
       <div className="panel-heading"><div><div className="eyebrow">LIVE TRANSFER · {run.id.slice(0, 8)}</div><h2>{run.status.replaceAll('_', ' ')}</h2></div><StatusPill status={run.status} /><Button kind="ghost" onClick={() => { setRun(null); runSequence.current = 0; setRunInUrl(null); }}>Close</Button></div>
+      <dl className="run-endpoints" aria-label="Transfer endpoints">
+        <div>
+          <dt>Source</dt>
+          <dd>{run.source_endpoint?.provider || 'Source details unavailable'}</dd>
+          {run.source_endpoint && <dd className="run-object-label">{run.source_endpoint.object_label}</dd>}
+        </div>
+        <div>
+          <dt>Destination</dt>
+          <dd>{run.destination_endpoint?.provider || 'Destination details unavailable'}</dd>
+          {run.destination_endpoint && <dd className="run-object-label">{run.destination_endpoint.object_label}</dd>}
+        </div>
+      </dl>
       {(!terminalRun || run.status === 'succeeded') && <TransferStages status={run.status} />}
       <div className="run-metrics">
         <Metric label="Stage" value={run.stage?.replaceAll('_', ' ') || '—'} />
@@ -944,6 +956,10 @@ function ConnectionsPage() {
       {item.status_message && <p className="connection-message">{item.status_message}</p>}
       {item.runtime_status && <p className="connection-message">Runtime: <b>{item.runtime_status.replaceAll('_', ' ')}</b></p>}
       {item.token_expires_at && <p className="connection-message">Token expires {new Date(item.token_expires_at).toLocaleString()} · {item.token_expiry_source || 'expiry source unknown'}</p>}
+      {item.checked_at && <small className="checked-date">Last checked {new Date(item.checked_at).toLocaleString()}</small>}
+      {item.configured && <Button kind="secondary" disabled={busy === item.provider} onClick={() => void test(item)}>Test connection</Button>}
+      <details className="connection-editor">
+        <summary>{item.configured ? 'Edit credentials' : 'Set up connection'}</summary>
       {item.setup_hint && <details className="connection-help"><summary>Where to find connection details</summary><p>{item.setup_hint}</p></details>}
       {item.configured && !item.edit_hints?.readable && <Notice tone="danger">The saved values cannot be read. Re-enter the required fields and select “Replace entire connection” to securely replace them.</Notice>}
       <div className="form-stack connection-fields">{item.fields.map((field: any) => <div className="connection-field" key={field.name}>
@@ -953,9 +969,9 @@ function ConnectionsPage() {
         {item.configured && item.edit_hints?.readable && field.present && !field.required && !field.options.length && <label className="connection-clear"><input type="checkbox" checked={(clears[item.provider] || []).includes(field.name)} onChange={event => setFieldCleared(item.provider, field.name, event.target.checked)} />{field.name === 'token_expires_at' ? 'Clear entered expiry' : field.default ? 'Reset to default' : 'Clear saved value'}</label>}
       </div>)}</div>
       {item.configured && !item.edit_hints?.readable && <label className="connection-clear replace-connection"><input type="checkbox" checked={Boolean(replaceAll[item.provider])} onChange={event => setReplaceAll(current => ({ ...current, [item.provider]: event.target.checked }))} />Replace entire connection</label>}
-      <div className="connection-actions"><Button disabled={busy === item.provider || !requiredFieldsPresent(item) || (item.configured && !item.edit_hints?.readable && !replaceAll[item.provider]) || (item.configured && item.edit_hints?.readable && !hasEdits(item))} onClick={() => void save(item)}>{busy === item.provider ? 'Saving…' : item.configured ? 'Save changes' : 'Save connection'}</Button>{item.configured && <><Button kind="secondary" disabled={busy === item.provider} onClick={() => void test(item)}>Test</Button><Button kind="ghost" disabled={busy === item.provider} onClick={() => void remove(item)}>Delete</Button></>}</div>
-      {item.checked_at && <small className="checked-date">Last checked {new Date(item.checked_at).toLocaleString()}</small>}
-      {item.provider === 'databricks' && item.configured && <section className="compute-panel"><div className="eyebrow">COMPUTE READINESS</div><h3>Start and monitor compute</h3><p className="muted">Starting compute is an explicit provider action. Stopping readiness checks never stops the cluster.</p><Button disabled={busy !== '' || starting} onClick={() => void startCompute()}>{busy === 'databricks-compute' ? 'Submitting…' : starting ? 'Readiness check active' : 'Start compute and check readiness'}</Button>{computeAttempts.map(attempt => <div className="compute-attempt" key={attempt.id}><div><StatusPill status={attempt.status} /><b>{attempt.last_state.replaceAll('_', ' ')}</b><small>Requested {new Date(attempt.requested_at).toLocaleString()} · checked {attempt.poll_count} times</small>{attempt.error_summary && <small>{attempt.error_summary}</small>}</div><div>{attempt.status === 'starting' && <Button kind="secondary" disabled={busy !== ''} onClick={() => void computeAction(attempt.id, 'cancel')}>Stop checks</Button>}{attempt.status === 'cancelled' && <Button kind="secondary" disabled={busy !== ''} onClick={() => void computeAction(attempt.id, 'resume')}>Resume checks</Button>}</div></div>)}</section>}
+      <div className="connection-actions"><Button disabled={busy === item.provider || !requiredFieldsPresent(item) || (item.configured && !item.edit_hints?.readable && !replaceAll[item.provider]) || (item.configured && item.edit_hints?.readable && !hasEdits(item))} onClick={() => void save(item)}>{busy === item.provider ? 'Saving…' : item.configured ? 'Save changes' : 'Save connection'}</Button>{item.configured && <Button kind="ghost" disabled={busy === item.provider} onClick={() => void remove(item)}>Delete</Button>}</div>
+      </details>
+      {item.provider === 'databricks' && item.configured && <details className="compute-panel"><summary>Start and monitor compute</summary><p className="muted">Starting compute is an explicit provider action. Stopping readiness checks never stops the cluster.</p><Button disabled={busy !== '' || starting} onClick={() => void startCompute()}>{busy === 'databricks-compute' ? 'Submitting…' : starting ? 'Readiness check active' : 'Start compute and check readiness'}</Button>{computeAttempts.map(attempt => <div className="compute-attempt" key={attempt.id}><div><StatusPill status={attempt.status} /><b>{attempt.last_state.replaceAll('_', ' ')}</b><small>Requested {new Date(attempt.requested_at).toLocaleString()} · checked {attempt.poll_count} times</small>{attempt.error_summary && <small>{attempt.error_summary}</small>}</div><div>{attempt.status === 'starting' && <Button kind="secondary" disabled={busy !== ''} onClick={() => void computeAction(attempt.id, 'cancel')}>Stop checks</Button>}{attempt.status === 'cancelled' && <Button kind="secondary" disabled={busy !== ''} onClick={() => void computeAction(attempt.id, 'resume')}>Resume checks</Button>}</div></div>)}</details>}
     </section>)}</div>}
   </>;
 }
@@ -972,6 +988,7 @@ function ProfilePage() {
   const [password, setPassword] = useState({ current_password: '', new_password: '', password_confirm: '' });
   async function load() {
     setLoading(true);
+    setError(null);
     try {
       const [account, sessionResult, activityResult] = await Promise.all([api<any>('/account'), api<any>('/account/sessions'), api<any>('/account/activity')]);
       setData(account); setSessions(sessionResult.items); setActivity(activityResult.items);
@@ -992,16 +1009,15 @@ function ProfilePage() {
     try { await post('/account/password', password); setPassword({ current_password: '', new_password: '', password_confirm: '' }); await refresh(); setNotice('Password updated. Sign in again with the new password.'); }
     catch (e) { setError(e); } finally { setBusy(false); }
   }
-  if (loading) return <LoadingState />;
   return <>
     <PageTitle eyebrow="PERSONAL SETTINGS" title="Account" description="Update your profile, review account activity, manage signed-in browsers, and change your password." />
     <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
-    <div className="account-grid">
+    {loading ? <LoadingState /> : !data ? <Button kind="secondary" onClick={() => void load()}>Retry loading Account</Button> : <div className="account-grid">
       <section className="panel"><div className="eyebrow">PROFILE</div><h2>Personal details</h2><form className="form-stack" onSubmit={save}><Field label="Email"><TextInput disabled value={data.user.email} /></Field><Field label="Full name"><TextInput value={data.user.full_name || ''} onChange={event => setData({ ...data, user: { ...data.user, full_name: event.target.value } })} /></Field><Field label="Organization"><TextInput value={data.user.organization || ''} onChange={event => setData({ ...data, user: { ...data.user, organization: event.target.value } })} /></Field><Field label="Job title"><TextInput value={data.user.job_title || ''} onChange={event => setData({ ...data, user: { ...data.user, job_title: event.target.value } })} /></Field><Field label="Phone"><TextInput value={data.user.phone || ''} onChange={event => setData({ ...data, user: { ...data.user, phone: event.target.value } })} /></Field><Button disabled={busy}>{busy ? 'Saving…' : 'Save profile'}</Button></form></section>
       <section className="panel"><div className="eyebrow">SECURITY</div><h2>Active sessions</h2><p className="muted">Revoke a browser you no longer use.</p>{sessions.length === 0 ? <Empty title="No active sessions" detail="Your active browser sessions will appear here." /> : <div className="session-list">{sessions.map((item: any) => <div className="session-item" key={item.id}><span className="session-icon">⌘</span><div><div className="session-name"><b title={item.user_agent || undefined}>{item.user_agent || 'Browser session'}</b>{item.current && <span className="current-tag">This device</span>}</div><small>{item.source_ip || 'Network address unavailable'} · Seen {new Date(item.last_seen_at).toLocaleString()}</small></div>{!item.current && <Button kind="ghost" onClick={() => void revoke(item.id)}>Revoke</Button>}</div>)}</div>}</section>
       <section className="panel"><div className="eyebrow">SECURITY ACTIVITY</div><h2>Recent account events</h2>{activity.length === 0 ? <p className="muted">No recent account-security events.</p> : <div className="session-list">{activity.map((item: any) => <div className="session-item" key={item.id}><span className="session-icon">≋</span><div><b>{item.event_type.replaceAll('_', ' ')}</b><small>{new Date(item.occurred_at).toLocaleString()} · {item.outcome || 'recorded'}{item.request_id ? ` · ${item.request_id}` : ''}</small></div></div>)}</div>}</section>
       {data.local_password && <section className="panel"><div className="eyebrow">CREDENTIALS</div><h2>Change password</h2><form className="form-stack" onSubmit={changePassword}><Field label="Current password"><TextInput type="password" autoComplete="current-password" value={password.current_password} onChange={event => setPassword({ ...password, current_password: event.target.value })} /></Field><Field label="New password"><TextInput type="password" autoComplete="new-password" value={password.new_password} onChange={event => setPassword({ ...password, new_password: event.target.value })} /></Field><Field label="Confirm new password"><TextInput type="password" autoComplete="new-password" value={password.password_confirm} onChange={event => setPassword({ ...password, password_confirm: event.target.value })} /></Field><Button disabled={busy}>{busy ? 'Updating…' : 'Update password'}</Button></form></section>}
-    </div>
+    </div>}
   </>;
 }
 
@@ -1176,6 +1192,13 @@ function AdminUsersPage() {
   </>;
 }
 
+function AuditIdentifier({ value }: { value: string }) {
+  const parts = value.split(/(?<=[.@_])/);
+  return <>{parts.map((part, index) =>
+    <React.Fragment key={index}>{index > 0 && <wbr />}{part}</React.Fragment>,
+  )}</>;
+}
+
 function AuditPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const searchString = searchParams.toString();
@@ -1240,15 +1263,17 @@ function AuditPage() {
     <ErrorText error={error} />
     <section className="panel"><div className="panel-heading"><div><div className="eyebrow">EVENT HISTORY</div><h2>Recent activity <span className="count-badge">{pageInfo.total}</span></h2></div><div className="filter-row"><TextInput placeholder="Event type or reference" value={filter} onChange={event => setFilter(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={outcome} onChange={event => setOutcome(event.target.value)}><option value="">All outcomes</option>{!['success', 'failure', 'denied', 'blocked'].includes(outcome) && outcome && <option value={outcome}>{outcome}</option>}<option value="success">Success</option><option value="failure">Failure</option><option value="denied">Denied</option><option value="blocked">Blocked</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
       {loading ? <LoadingState /> : items.length === 0 ? <Empty title="No matching events" detail="Try a broader event type or outcome filter." /> : <>
-        <div className="table-wrap"><table>
-          <thead><tr><th>Event</th><th>Outcome</th><th>Actor</th><th>Target</th><th>Time</th><th>Reference</th><th /></tr></thead>
+        <div className="table-wrap"><table className="audit-table">
+          <thead><tr><th>Event</th><th>Outcome</th><th>Actor</th><th>Target</th><th>Time</th><th>Reference</th><th scope="col">Actions</th></tr></thead>
           <tbody>{items.map(item => {
             const expanded = selectedId === item.id;
             const detailsId = `audit-details-${item.id}`;
             return <React.Fragment key={item.id}>
               <tr className={expanded ? 'row-selected' : ''}>
-                <td><b>{item.event_type}</b></td><td><StatusPill status={item.outcome || 'recorded'} /></td>
-                <td>{item.actor || 'System'}</td><td>{item.target || '—'}</td>
+                <td><b><AuditIdentifier value={item.event_type} /></b></td>
+                <td><StatusPill status={item.outcome || 'recorded'} /></td>
+                <td><AuditIdentifier value={item.actor || 'System'} /></td>
+                <td><AuditIdentifier value={item.target || '—'} /></td>
                 <td>{new Date(item.occurred_at).toLocaleString()}</td>
                 <td className="mono">{item.request_id || '—'}</td>
                 <td><Button kind="ghost" aria-expanded={expanded} aria-controls={expanded ? detailsId : undefined}
@@ -1277,6 +1302,15 @@ function AuditPage() {
   </>;
 }
 
+function unselectedMatrixCase(item: { status: string; code?: string }) {
+  return item.status === 'skipped' && item.code === 'matrix_case_unselected';
+}
+
+function focusDiagnosticHeading(heading: HTMLHeadingElement | null) {
+  heading?.focus({ preventScroll: true });
+  heading?.scrollIntoView({ block: 'start' });
+}
+
 function DiagnosticsPage() {
   const [state, setState] = useState<any>(null);
   const [catalog, setCatalog] = useState<any>(null);
@@ -1288,7 +1322,14 @@ function DiagnosticsPage() {
   const runSubmissionKey = useRef('');
   const scratchSubmissionKeys = useRef<Record<string, string>>({});
   const matrixSubmission = useRef<{ signature: string; key: string } | null>(null);
-  const selectedRun = state?.selected_run || null;
+  const loadOrder = useRef(0);
+  const lastAppliedLoad = useRef(0);
+  const currentQuery = useRef('');
+  const resultHeading = useRef<HTMLHeadingElement>(null);
+  const planHeading = useRef<HTMLHeadingElement>(null);
+  const requestedRunId = searchParams.get('run_id');
+  const requestedPlanId = searchParams.get('matrix_plan_id');
+  const selectedRun = state?.selected_run?.id === requestedRunId ? state.selected_run : null;
   const active = Boolean(state?.active_run_id);
   const approvals = state?.approvals || [];
   const [approvalId, setApprovalId] = useState('');
@@ -1308,26 +1349,53 @@ function DiagnosticsPage() {
   const visibleCases = (catalog?.cases || []).filter((item: any) =>
     selection === 'full' || (selection === 'fanout' && item.fanout) || (selection === 'remote' && item.remote_references.includes(reference)),
   );
-  const plan = state?.matrix_plan;
+  const plan = state?.matrix_plan?.id === requestedPlanId ? state.matrix_plan : null;
   const scratchPreview = state?.preview;
+  const matrixCases = plan?.manifest.cases || [];
+  const unselectedPlanCases = matrixCases.filter(unselectedMatrixCase);
+  const skippedRunCases = (selectedRun?.checks || []).filter(unselectedMatrixCase);
+  const selectedChecks = (selectedRun?.checks || []).filter(
+    (item: { status: string; code?: string }) => !unselectedMatrixCase(item),
+  );
+  const planExpired = plan?.status === 'previewed' && new Date(plan.expires_at) <= new Date();
   async function load() {
+    const request = ++loadOrder.current;
+    const canApply = () => queryKey === currentQuery.current && request > lastAppliedLoad.current;
     try {
       const result = await api<any>(`/admin/diagnostics${queryKey ? `?${queryKey}` : ''}`);
-      setState(result);
+      if (canApply()) {
+        lastAppliedLoad.current = request;
+        setState(result);
+        setLoading(false);
+      }
     }
-    catch (e) { setError(e); }
-    finally { setLoading(false); }
+    catch (e) {
+      if (canApply()) {
+        lastAppliedLoad.current = request;
+        setError(e);
+        setLoading(false);
+      }
+    }
   }
-  useEffect(() => { void load(); }, [queryKey]);
+  useEffect(() => {
+    currentQuery.current = queryKey;
+    void load();
+  }, [queryKey]);
   useEffect(() => { void api<any>('/admin/diagnostics/catalog').then(setCatalog).catch(setError); }, []);
+  useEffect(() => {
+    if (selectedRun?.id) focusDiagnosticHeading(resultHeading.current);
+  }, [selectedRun?.id]);
+  useEffect(() => {
+    if (plan?.id && !requestedRunId) focusDiagnosticHeading(planHeading.current);
+  }, [plan?.id, requestedRunId]);
   useEffect(() => {
     if (!active) return;
     const timer = window.setInterval(() => void load(), 3000);
     return () => window.clearInterval(timer);
   }, [state?.active_run_id, queryKey]);
   useEffect(() => {
+    setSupportReport('');
     if (!selectedRun || ['queued', 'running', 'waiting_child', 'cancelling'].includes(selectedRun.status)) {
-      setSupportReport('');
       return;
     }
     let current = true;
@@ -1432,7 +1500,10 @@ function DiagnosticsPage() {
     try { await navigator.clipboard.writeText(supportReport); setNotice('Sanitized support report copied.'); }
     catch { setError(new ApiError('Clipboard access is unavailable. Select and copy the report text manually.', 0)); }
   }
-  function openRun(item: any) { updateLocation({ run_id: item.id }); }
+  function openRun(runId: string) {
+    if (selectedRun?.id === runId) focusDiagnosticHeading(resultHeading.current);
+    else updateLocation({ run_id: runId });
+  }
   function toggleCase(key: string) { setCaseIds(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]); }
   function toggleProvision(provider: string) { setProvisions(current => current.includes(provider) ? current.filter(item => item !== provider) : [...current, provider]); }
   return <>
@@ -1441,44 +1512,16 @@ function DiagnosticsPage() {
     {state?.deployment_busy && <Notice tone="info">Another administrator has a deployment-wide diagnostics suite active. New suites are blocked until it settles.</Notice>}
     {loading ? <LoadingState /> : <>
       <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DURABLE SUITES</div><h2>Recent runs</h2></div><Button kind="secondary" onClick={() => void load()}>Refresh</Button></div>
-        {(state?.items || []).length === 0 ? <Empty title="No diagnostic runs" detail="Start a readiness suite or create an approved scratch preview." /> : <div className="table-wrap"><table><thead><tr><th>Suite</th><th>Status</th><th>Mode</th><th>Started</th><th>Finished</th><th>Checks</th><th /></tr></thead><tbody>{state.items.map((item: any) => <tr key={item.id} className={selectedRun?.id === item.id ? 'row-selected' : ''}><td><button className="table-primary" onClick={() => openRun(item)}>{item.suite_version}</button><small className="subcell mono">{item.id}</small></td><td><StatusPill status={item.status} /></td><td>{item.mode}</td><td>{item.started_at ? new Date(item.started_at).toLocaleString() : new Date(item.created_at).toLocaleString()}</td><td>{item.finished_at ? new Date(item.finished_at).toLocaleString() : '—'}</td><td>{item.checks.length}</td><td>{['queued', 'running', 'waiting_child', 'cancelling'].includes(item.status) && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void cancel(item.id)}>{busy === `cancel:${item.id}` ? 'Requesting…' : 'Cancel'}</Button>}</td></tr>)}</tbody></table></div>}
-      </section>
-
-      <section className="panel"><div className="panel-heading"><div><div className="eyebrow">APPROVED SCRATCH</div><h2>Preview one synthetic transfer</h2></div>{scratchPreview && <StatusPill status={scratchPreview.status} />}</div>
-        <p className="muted">Preview checks the exact operator-approved target without writing data or starting compute. Acceptance is separate from launch.</p>
-        {approvals.length ? <div className="diagnostic-planner-row"><Field label="Approved destination"><SelectInput value={approvalId} onChange={event => setApprovalId(event.target.value)}><option value="">Choose an approval</option>{approvals.map((item: any) => <option key={item.approval_id} value={item.approval_id}>{item.approval_id} · {item.provider} · {item.cleanup} cleanup</option>)}</SelectInput></Field><Button kind="secondary" disabled={Boolean(busy) || !approvalId} onClick={() => void createScratchPreview()}>{busy === 'scratch-preview' ? 'Checking target…' : 'Create preview'}</Button></div> : <Notice tone="info">No scratch approvals are configured. An operator must add a valid DIAGNOSTIC_SCRATCH_APPROVALS manifest before previewing a target.</Notice>}
-        {scratchPreview && <div className="diagnostic-review"><div className="diagnostic-summary-grid"><div><small>Source</small><b>{scratchPreview.source_label}</b></div><div><small>Approved target</small><b className="mono">{scratchPreview.target_label}</b></div><div><small>Transfer limit</small><b>{scratchPreview.rows_limit} rows · {scratchPreview.bytes_limit.toLocaleString()} bytes</b></div><div><small>Cleanup</small><b>{scratchPreview.cleanup}</b></div><div><small>Compute</small><b>{scratchPreview.compute_label}</b></div><div><small>Expires</small><b>{new Date(scratchPreview.expires_at).toLocaleString()}</b></div></div>
-          {scratchPreview.expected_rows && <p>Expected fixture: {scratchPreview.expected_rows} synthetic rows with exact typed values.</p>}
-          <div className="diagnostic-check-list">{scratchPreview.checks.map((check: any) => <div className="diagnostic-check" key={check.name}><StatusPill status={check.status} /><div><b>{check.name.replaceAll('_', ' ')}</b>{check.code && <small className="mono">{check.code}</small>}</div></div>)}</div>
-          {scratchPreview.accepted_run_id && <Button kind="secondary" onClick={() => updateLocation({ run_id: scratchPreview.accepted_run_id! })}>Open accepted smoke run</Button>}
-          {scratchPreview.can_accept && <Button disabled={Boolean(busy)} onClick={() => void acceptScratchPreview()}>{busy === 'scratch-accept' ? 'Accepting…' : 'Accept preview'}</Button>}
-      {scratchPreview.can_run && <Button disabled={Boolean(busy) || active || state?.deployment_busy} onClick={() => void runScratchPreview()}>{busy === 'scratch-run' ? 'Launching…' : 'Run CSV to PostgreSQL smoke transfer'}</Button>}
-          {scratchPreview.status === 'blocked' && <Notice tone="danger">Acceptance is unavailable because the target or connection preflight did not pass. Create a fresh preview after resolving the issue.</Notice>}
-        </div>}
-      </section>
-
-      <section className="panel"><div className="panel-heading"><div><div className="eyebrow">ROUTE COVERAGE</div><h2>Plan synthetic routes and write modes</h2></div>{plan && <StatusPill status={plan.status} />}</div>
-        <p className="muted">Plans bind selected cases and generated targets. Preview and acceptance do not write data; preflight runs when the accepted suite launches.</p>
-        <form className="form-stack diagnostic-matrix-form" onSubmit={event => void createMatrixPreview(event)}>
-          <div className="diagnostic-planner-row"><Field label="Coverage"><SelectInput value={selection} onChange={event => { setSelection(event.target.value); setCaseIds([]); }}><option value="fanout">CSV fan-out</option><option value="remote">Remote source verification</option><option value="full">Full route and write mode coverage</option></SelectInput></Field>{selection === 'remote' && <Field label="Reference destination"><SelectInput value={reference} onChange={event => setReference(event.target.value)}>{(catalog?.destinations || []).map((item: any) => <option key={item.value} value={item.value}>{item.label}</option>)}</SelectInput></Field>}<Field label="Case scope"><SelectInput value={caseScope} onChange={event => setCaseScope(event.target.value)}><option value="all">All compatible cases</option><option value="subset">Only checked cases</option></SelectInput></Field></div>
-          {caseScope === 'subset' && <div className="diagnostic-case-grid">{visibleCases.map((item: any) => <label className="diagnostic-case-option" key={item.key}><input type="checkbox" checked={caseIds.includes(item.key)} onChange={() => toggleCase(item.key)} /><span><b>{item.label}</b><small>{item.source} → {item.destination} · {item.mode}</small></span></label>)}</div>}
-          <label className="consent-row"><input type="checkbox" checked={startupConsent} onChange={event => setStartupConsent(event.target.checked)} />Allow this plan to start approved stopped Databricks compute. Provider consent and deployment gates still apply; startup may incur charges.</label>
-          <fieldset className="diagnostic-provisions"><legend>Optional Foundry dataset creation</legend>{(catalog?.provisions || []).map((item: any) => <label key={item.value}><input type="checkbox" checked={provisions.includes(item.value)} onChange={() => toggleProvision(item.value)} />Create scratch {item.label} dataset (manual cleanup).</label>)}</fieldset>
-          <div className="form-actions"><Button kind="secondary" disabled={Boolean(busy) || (caseScope === 'subset' && caseIds.length === 0)}>{busy === 'matrix-preview' ? 'Creating plan…' : 'Preview route plan'}</Button></div>
-        </form>
-        {plan && <div className="diagnostic-review"><div className="diagnostic-summary-grid"><div><small>Coverage</small><b>{plan.manifest.selection}{plan.manifest.reference ? ` · ${plan.manifest.reference}` : ''}</b></div><div><small>Execution mode</small><b>{plan.manifest.mode}</b></div><div><small>Databricks startup consent</small><b>{plan.manifest.startup ? 'Granted for this plan' : 'Not granted'}</b></div><div><small>Expires</small><b>{new Date(plan.expires_at).toLocaleString()}</b></div></div>
-          <p className="muted">{plan.case_previews.length} targets bound. Connection, exact fixture and target preflight checks are deferred until launch.</p>
-          {plan.case_previews.map((item: any) => <div className="diagnostic-plan-case" key={item.key}><div><StatusPill status={item.status} /><b>{item.label}</b><small>Source: {item.source_label}</small><small>Target: <span className="mono">{item.target_label}</span></small><small>{item.rows_limit} row limit · {item.bytes_limit.toLocaleString()} byte limit · {item.cleanup} cleanup</small></div></div>)}
-          {(plan.manifest.cases || []).filter((item: any) => item.status !== 'pending').map((item: any) => <div className="diagnostic-check" key={item.key}><StatusPill status={item.status} /><span>{catalog?.cases.find((item2: any) => item2.key === item.key)?.label || item.key} {item.code && <small className="mono">{item.code}</small>}</span></div>)}
-          {(plan.manifest.provision || []).filter((item: any) => item.status !== 'skipped').map((item: any) => <div className="diagnostic-check" key={item.key}><StatusPill status={item.status} /><span>{item.key.replaceAll('.', ' ')}{item.binding ? ` · ${item.binding.name} · parent ${item.binding.parent_folder}` : item.code ? ` · ${item.code}` : ''}</span></div>)}
-          <div className="run-actions">{plan.status === 'previewed' && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void acceptMatrixPlan()}>{busy === 'matrix-accept' ? 'Accepting…' : 'Accept route plan'}</Button>}{plan.status === 'accepted' && <Button disabled={Boolean(busy) || active || state?.deployment_busy} onClick={() => void runMatrixPlan()}>{busy === 'matrix-run' ? 'Launching…' : 'Run accepted route matrix'}</Button>}{plan.status === 'launched' && plan.accepted_run_id && <Button kind="secondary" onClick={() => updateLocation({ run_id: plan.accepted_run_id })}>Open matrix run</Button>}</div>
-          {plan.status === 'previewed' && new Date(plan.expires_at) <= new Date() && <Notice tone="danger">This plan expired. Create a fresh preview before accepting it.</Notice>}
-        </div>}
+        {(state?.items || []).length === 0 ? <Empty title="No diagnostic runs" detail="Start a readiness suite or create an approved scratch preview." /> : <div className="table-wrap"><table><thead><tr><th>Suite</th><th>Status</th><th>Mode</th><th>Started</th><th>Finished</th><th>Checks</th><th /></tr></thead><tbody>{state.items.map((item: any) => <tr key={item.id} className={selectedRun?.id === item.id ? 'row-selected' : ''}><td><button className="table-primary" onClick={() => openRun(item.id)}>{item.suite_version}</button><small className="subcell mono">{item.id}</small></td><td><StatusPill status={item.status} /></td><td>{item.mode}</td><td>{item.started_at ? new Date(item.started_at).toLocaleString() : new Date(item.created_at).toLocaleString()}</td><td>{item.finished_at ? new Date(item.finished_at).toLocaleString() : '—'}</td><td>{item.checks.length}</td><td>{['queued', 'running', 'waiting_child', 'cancelling'].includes(item.status) && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void cancel(item.id)}>{busy === `cancel:${item.id}` ? 'Requesting…' : 'Cancel'}</Button>}</td></tr>)}</tbody></table></div>}
       </section>
 
       {selectedRun && <>
-        <section className="panel"><div className="panel-heading"><div><div className="eyebrow">PERSISTED RESULTS</div><h2>Suite {selectedRun.id.slice(0, 8)} · {selectedRun.suite_version}</h2><small className="mono">{selectedRun.id} · {selectedRun.mode} mode</small></div><StatusPill status={selectedRun.status} /></div>
-          <div className="diagnostic-check-list">{selectedRun.checks?.length ? selectedRun.checks.map((check: any, index: number) => <div className="diagnostic-check" key={check.key || index}><StatusPill status={check.status || 'pending'} /><div><b>{check.label || check.key || `Check ${index + 1}`}</b><small className="mono">{check.code || '—'}</small></div></div>) : <p className="muted">Check results appear as the worker reaches persisted checkpoints.</p>}</div>
+        <section className="panel"><div className="panel-heading"><div><div className="eyebrow">PERSISTED RESULTS</div><h2 tabIndex={-1} ref={resultHeading} className="diagnostic-focus-heading">Suite {selectedRun.id.slice(0, 8)} · {selectedRun.suite_version}</h2><small className="mono">{selectedRun.id} · {selectedRun.mode} mode</small></div><StatusPill status={selectedRun.status} /></div>
+          <div className="diagnostic-check-list">{selectedChecks.length ? selectedChecks.map((check: any, index: number) => <div className="diagnostic-check" key={check.key || index}><StatusPill status={check.status || 'pending'} /><div><b>{check.label || check.key || `Check ${index + 1}`}</b><small className="mono">{check.code || '—'}</small></div></div>) : <p className="muted">Check results appear as the worker reaches persisted checkpoints.</p>}</div>
+          {skippedRunCases.length > 0 && <details className="diagnostic-skipped">
+            <summary>{skippedRunCases.length} cases outside this suite</summary>
+            <ul>{skippedRunCases.map((check: any) => <li key={check.key}>{catalog?.cases.find((item: any) => item.key === check.key)?.label || check.label}</li>)}</ul>
+          </details>}
           {!!state.child_runs?.length && <section className="run-evidence">
             <h3>Diagnostic transfers</h3>
             {state.child_runs.map((child: any) => <div className="diagnostic-check" key={child.id}>
@@ -1494,6 +1537,46 @@ function DiagnosticsPage() {
         </section>
         {state.resources?.length > 0 && <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DESTINATION REVIEW</div><h2>Tracked resources and reconciliation holds</h2></div></div><p className="muted">Verify each destination in the provider. Uncertain targets stay held until cleanup is complete or absence is confirmed.</p>{state.resources.map((resource: any) => <div className="diagnostic-plan-case" key={resource.id}><div><StatusPill status={resource.state} /><b>{resource.check_key.replaceAll('.', ' ')}</b><small>{resource.provider} · {resource.resource_kind} · cleanup {resource.cleanup_status.replaceAll('_', ' ')}</small><small className="mono">{resource.target_label}</small><div className="run-actions">{resource.can_cleanup && <Button kind="secondary" disabled={Boolean(busy) || state.active_run_id} onClick={() => void cleanupResource(resource)}>{busy === `cleanup:${resource.id}` ? 'Cleaning…' : 'Retry safe PostgreSQL cleanup'}</Button>}{resource.can_resolve && <Button kind="danger" disabled={Boolean(busy) || state.active_run_id} onClick={() => void resolveResource(resource)}>{busy === `resolve:${resource.id}` ? 'Recording…' : 'Confirm cleanup or absence'}</Button>}</div></div></div>)}</section>}
       </>}
+
+      <section className="panel"><div className="panel-heading"><div><div className="eyebrow">APPROVED SCRATCH</div><h2>Preview one synthetic transfer</h2></div>{scratchPreview && <StatusPill status={scratchPreview.status} />}</div>
+        <p className="muted">Preview checks the exact operator-approved target without writing data or starting compute. Acceptance is separate from launch.</p>
+        {approvals.length ? <div className="diagnostic-planner-row"><Field label="Approved destination"><SelectInput value={approvalId} onChange={event => setApprovalId(event.target.value)}><option value="">Choose an approval</option>{approvals.map((item: any) => <option key={item.approval_id} value={item.approval_id}>{item.approval_id} · {item.provider} · {item.cleanup} cleanup</option>)}</SelectInput></Field><Button kind="secondary" disabled={Boolean(busy) || !approvalId} onClick={() => void createScratchPreview()}>{busy === 'scratch-preview' ? 'Checking target…' : 'Create preview'}</Button></div> : <Notice tone="info">No scratch approvals are configured. An operator must add a valid DIAGNOSTIC_SCRATCH_APPROVALS manifest before previewing a target.</Notice>}
+        {scratchPreview && <div className="diagnostic-review"><div className="diagnostic-summary-grid"><div><small>Source</small><b>{scratchPreview.source_label}</b></div><div><small>Approved target</small><b className="mono">{scratchPreview.target_label}</b></div><div><small>Transfer limit</small><b>{scratchPreview.rows_limit} rows · {scratchPreview.bytes_limit.toLocaleString()} bytes</b></div><div><small>Cleanup</small><b>{scratchPreview.cleanup}</b></div><div><small>Compute</small><b>{scratchPreview.compute_label}</b></div><div><small>Expires</small><b>{new Date(scratchPreview.expires_at).toLocaleString()}</b></div></div>
+          {scratchPreview.expected_rows && <p>Expected fixture: {scratchPreview.expected_rows} synthetic rows with exact typed values.</p>}
+          <div className="diagnostic-check-list">{scratchPreview.checks.map((check: any) => <div className="diagnostic-check" key={check.name}><StatusPill status={check.status} /><div><b>{check.name.replaceAll('_', ' ')}</b>{check.code && <small className="mono">{check.code}</small>}</div></div>)}</div>
+          {scratchPreview.accepted_run_id && <Button kind="secondary" onClick={() => openRun(scratchPreview.accepted_run_id)}>Open accepted smoke run</Button>}
+          {scratchPreview.can_accept && <Button disabled={Boolean(busy)} onClick={() => void acceptScratchPreview()}>{busy === 'scratch-accept' ? 'Accepting…' : 'Accept preview'}</Button>}
+      {scratchPreview.can_run && <Button disabled={Boolean(busy) || active || state?.deployment_busy} onClick={() => void runScratchPreview()}>{busy === 'scratch-run' ? 'Launching…' : 'Run CSV to PostgreSQL smoke transfer'}</Button>}
+          {scratchPreview.status === 'blocked' && <Notice tone="danger">Acceptance is unavailable because the target or connection preflight did not pass. Create a fresh preview after resolving the issue.</Notice>}
+        </div>}
+      </section>
+
+      <section className="panel"><div className="panel-heading"><div><div className="eyebrow">ROUTE COVERAGE</div><h2>Plan synthetic routes and write modes</h2></div>{plan && <StatusPill status={plan.status} />}</div>
+        <p className="muted">Plans bind selected cases and generated targets. Preview and acceptance do not write data; preflight runs when the accepted suite launches.</p>
+        <form className="form-stack diagnostic-matrix-form" onSubmit={event => void createMatrixPreview(event)}>
+          <div className="diagnostic-planner-row"><Field label="Coverage"><SelectInput value={selection} onChange={event => { setSelection(event.target.value); setCaseIds([]); }}><option value="fanout">CSV fan-out</option><option value="remote">Remote source verification</option><option value="full">Full route and write mode coverage</option></SelectInput></Field>{selection === 'remote' && <Field label="Reference destination"><SelectInput value={reference} onChange={event => setReference(event.target.value)}>{(catalog?.destinations || []).map((item: any) => <option key={item.value} value={item.value}>{item.label}</option>)}</SelectInput></Field>}<Field label="Case scope"><SelectInput value={caseScope} onChange={event => setCaseScope(event.target.value)}><option value="all">All compatible cases</option><option value="subset">Only checked cases</option></SelectInput></Field></div>
+          {caseScope === 'subset' && <div className="diagnostic-case-grid">{visibleCases.map((item: any) => <label className="diagnostic-case-option" key={item.key}><input type="checkbox" checked={caseIds.includes(item.key)} onChange={() => toggleCase(item.key)} /><span><b>{item.label}</b><small>{item.source} → {item.destination} · {item.mode}</small></span></label>)}</div>}
+          <label className="consent-row"><input type="checkbox" checked={startupConsent} onChange={event => setStartupConsent(event.target.checked)} />Allow this plan to start approved stopped Databricks compute. Provider consent and deployment gates still apply; startup may incur charges.</label>
+          <fieldset className="diagnostic-provisions"><legend>Optional Foundry dataset creation</legend>{(catalog?.provisions || []).map((item: any) => <label key={item.value}><input type="checkbox" checked={provisions.includes(item.value)} onChange={() => toggleProvision(item.value)} />Create scratch {item.label} dataset (manual cleanup).</label>)}</fieldset>
+          <div className="form-actions"><Button kind="secondary" disabled={Boolean(busy) || (caseScope === 'subset' && caseIds.length === 0)}>{busy === 'matrix-preview' ? 'Creating plan…' : 'Preview route plan'}</Button></div>
+        </form>
+        {plan && <div className="diagnostic-review">
+          <h3 ref={planHeading} tabIndex={-1} className="diagnostic-focus-heading">Review route plan</h3>
+          <div className="diagnostic-summary-grid"><div><small>Coverage</small><b>{plan.manifest.selection}{plan.manifest.reference ? ` · ${plan.manifest.reference}` : ''}</b></div><div><small>Execution mode</small><b>{plan.manifest.mode}</b></div><div><small>Databricks startup consent</small><b>{plan.manifest.startup ? 'Granted for this plan' : 'Not granted'}</b></div><div><small>Expires</small><b>{new Date(plan.expires_at).toLocaleString()}</b></div></div>
+          <p className="muted">{plan.case_previews.length} targets bound. Connection, exact fixture and target preflight checks are deferred until launch.</p>
+          <div className="run-actions">{plan.status === 'previewed' && <Button kind="secondary" disabled={Boolean(busy) || planExpired} onClick={() => void acceptMatrixPlan()}>{busy === 'matrix-accept' ? 'Accepting…' : 'Accept route plan'}</Button>}{plan.status === 'accepted' && <Button disabled={Boolean(busy) || active || state?.deployment_busy} onClick={() => void runMatrixPlan()}>{busy === 'matrix-run' ? 'Launching…' : 'Run accepted route matrix'}</Button>}{plan.status === 'launched' && plan.accepted_run_id && <Button kind="secondary" onClick={() => openRun(plan.accepted_run_id)}>Open matrix run</Button>}</div>
+          {planExpired && <Notice tone="danger">This plan expired. Create a fresh preview before accepting it.</Notice>}
+          {plan.case_previews.map((item: any) => <div className="diagnostic-plan-case" key={item.key}><div><StatusPill status={item.status} /><b>{item.label}</b><small>Source: {item.source_label}</small><small>Target: <span className="mono">{item.target_label}</span></small><small>{item.rows_limit} row limit · {item.bytes_limit.toLocaleString()} byte limit · {item.cleanup} cleanup</small></div></div>)}
+          {matrixCases.filter((item: any) => item.status !== 'pending' && !unselectedMatrixCase(item)).map((item: any) => <div className="diagnostic-check" key={item.key}><StatusPill status={item.status} /><span>{catalog?.cases.find((item2: any) => item2.key === item.key)?.label || item.key} {item.code && <small className="mono">{item.code}</small>}</span></div>)}
+          {(plan.manifest.provision || []).filter((item: any) => item.status !== 'skipped').map((item: any) => <div className="diagnostic-check" key={item.key}><StatusPill status={item.status} /><span>{item.key.replaceAll('.', ' ')}{item.binding ? ` · ${item.binding.name} · parent ${item.binding.parent_folder}` : item.code ? ` · ${item.code}` : ''}</span></div>)}
+          {unselectedPlanCases.length > 0 && <details className="diagnostic-skipped">
+            <summary>{unselectedPlanCases.length} cases outside this plan</summary>
+            <ul>{unselectedPlanCases.map((item: any) => <li key={item.key}>{catalog?.cases.find((entry: any) => entry.key === item.key)?.label || item.key}</li>)}</ul>
+          </details>}
+        </div>}
+      </section>
+
+
     </>}
   </>;
 }

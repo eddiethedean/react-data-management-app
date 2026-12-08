@@ -48,7 +48,7 @@ continues, contact the deployment administrator because the frontend bundle may 
 1. Sign in with an approved Data Mover account.
 2. Open **Connections** and add the systems you want to use. Saving a new or changed bundle runs its
    connection check automatically; submitting an identical bundle does not retest it.
-3. Review the result on **Connections → Status**. Select **Test connection** whenever you want to
+3. Review the result on the provider's card in **Connections**. Select **Test connection** whenever you want to
    repeat the check without changing credentials.
 4. Open **Pipeline → Route setup → Configure route**, choose a source and destination, and select existing objects or
    create a new destination table or Foundry file name.
@@ -82,8 +82,9 @@ provider beyond the credential's own permissions.
 
 ## Connections
 
-Open **Connections → Credentials**. Each connection belongs to the signed-in user; administrators
-cannot reveal another user's saved values.
+Open **Connections** and choose **Set up connection** or **Edit credentials** on the provider's
+card. Each connection belongs to the signed-in user; administrators cannot reveal another user's
+saved values.
 
 | Connection | Required fields | Optional fields |
 |---|---|---|
@@ -148,7 +149,8 @@ deployment.
 
 ## Connection status
 
-Open **Connections → Status** to see every provider in one place.
+Open **Connections** to see every provider's status and check a saved connection without opening
+its editor.
 
 - **Not configured** means no credential bundle is stored for that connection.
 - **Untested** means the automatic check could not establish readiness, such as a Foundry connection
@@ -424,7 +426,7 @@ remains the same.
 
 | Symptom | What to check first |
 |---|---|
-| A provider is missing from Pipeline | Confirm it is saved under **Connections → Credentials** and **Connected** under **Status**. |
+| A provider is missing from Pipeline | Open **Connections** and verify the provider's card says **Connected**. |
 | Save or Run is disabled | Scan the CSV, choose distinct source/destination objects, save route edits, and resolve every readiness message. |
 | A run stays queued | Check the app logs, retry/lease deadlines, and notification health. PostgreSQL wakes recovery on queue changes; `PIPELINE_BACKGROUND_POLL_SECONDS` controls fallback if notifications are unavailable. |
 | A connection says Untested | Complete missing provider setup, such as a default Foundry dataset RID, then save the changed bundle or select **Test connection** to retry. |
@@ -467,6 +469,9 @@ On **Admin → Diagnostics**, the warning beside **Start readiness suite** expla
 Databricks cluster or SQL warehouse can start and incur charges when the saved connection allows
 startup. Review it before starting the suite. Route-matrix startup consent is a separate choice and
 does not replace the saved connection's startup policy or deployment gates.
+
+Opening a suite from **Recent runs** brings its results into view directly under the list. In a
+route plan or suite result, expand the list of cases outside the selection to see which ones were skipped.
 
 ### Verify the CSV to PostgreSQL smoke transfer
 
