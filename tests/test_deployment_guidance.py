@@ -88,3 +88,27 @@ def test_connect_redeploy_prepares_local_spool_before_schema_checks() -> None:
     assert redeploy.index("(#prepare-a-maintenance-checkout)") < redeploy.index("app schema-status")
     assert 'mkdir -p "$PIPELINE_SPOOL_ROOT"' in maintenance
     assert 'chmod 700 "$PIPELINE_SPOOL_ROOT"' in maintenance
+
+
+def test_connect_rolls_back_a_schema_change_after_publish_failure() -> None:
+    deploy = DEPLOY_DOC.read_text(encoding="utf-8")
+    redeploy = deploy.split("### Redeploy on Connect\n", 1)[1].split("\n#### ", 1)[0]
+    rollback = deploy.split("#### Roll back a Connect redeploy\n", 1)[1].split("\n## ", 1)[0]
+    resume = deploy.split("#### Resume submissions\n", 1)[1].split("\n### ", 1)[0]
+    migration_guide = (PROJECT_ROOT / "migrations" / "README.md").read_text(encoding="utf-8")
+
+    assert "If publishing or CLI verification fails after migration" in redeploy
+    assert "even if the previous bundle is still active" in " ".join(redeploy.split())
+    assert (
+        rollback.index("../migrations/README.md#restore-a-postgresql-backup")
+        < rollback.index("app schema-status")
+        < rollback.index("set Connect's `DATABASE_URL`")
+        < rollback.index("unlock the content")
+    )
+    assert "If it differs from the last verified bundle" in rollback
+    assert rollback.index(
+        "maintenance checkout of the restored release, [resume submissions]"
+    ) < rollback.index("restore the recorded sharing settings")
+    assert "of the verified active release" in resume
+    assert "pg_dump --format=custom" in migration_guide
+    assert "pg_restore --exit-on-error" in migration_guide

@@ -197,6 +197,10 @@ runs that check before activation. If the draft URL is known to fail for your de
 [manual verification](#redeploy-with-manual-verification). Investigate any actual startup error
 in the content logs before proceeding.
 
+If publishing or CLI verification fails after migration and you abandon the update, keep viewer
+access restricted and [roll back](#roll-back-a-connect-redeploy). This applies even if the previous
+bundle is still active, because it expects the previous database schema.
+
 [Verify the active bundle](#verify-the-active-bundle) before ending maintenance. After the checks
 pass, restart any stopped app processes with the matching release. [Resume submissions](#resume-submissions)
 if you paused them and restore the sharing settings if you changed them. If an activated bundle
@@ -241,8 +245,8 @@ Use this path when your Connect server's draft URL is known to fail the CLI prob
 
 3. [Verify the active bundle](#verify-the-active-bundle). If the checks pass, restart any other
    app processes with the matching release, [resume submissions](#resume-submissions), and
-   restore the recorded sharing settings. If a check fails, keep viewer access restricted and
-   [roll back](#roll-back-a-connect-redeploy).
+   restore the recorded sharing settings. If a check fails or you abandon the update after a
+   publish failure, keep viewer access restricted and [roll back](#roll-back-a-connect-redeploy).
 
 #### Roll back a Connect redeploy
 
@@ -251,16 +255,19 @@ Use this path when your Connect server's draft URL is known to fail the CLI prob
    [maintenance checkout](#prepare-a-maintenance-checkout) of the release that matches the
    deployed database schema.
 2. If the schema changed, lock the content, stop other app processes sharing the database,
-   and [restore the pre-update backup](../migrations/README.md). Confirm
-   `python -m app schema-status` reports **Current** equal to **Head** from the
-   [maintenance checkout](#prepare-a-maintenance-checkout) of the previous release before unlocking.
-3. With viewer access still restricted, unlock the content if needed and restore any content
-   environment settings changed during the update. In **Settings → Source → Active Bundle →
-   View all bundles**, select the last verified bundle and choose **Activate**.
+   and [restore the pre-update backup](../migrations/README.md#restore-a-postgresql-backup).
+   Point the [maintenance checkout](#prepare-a-maintenance-checkout) of the previous release at
+   the restored database. Confirm `python -m app schema-status` reports **Current** equal to **Head**.
+3. Restore any content environment settings changed during the update. If the restored database
+   has a new name or endpoint, set Connect's `DATABASE_URL` to the restored database. With viewer
+   access still restricted, unlock the content if needed. In **Settings → Source → Active Bundle**,
+   check the active bundle ID. If it differs from the last verified bundle, choose **View all
+   bundles**, select the last verified bundle, and choose **Activate**.
    [Posit Connect bundle activation](https://docs.posit.co/connect/user/content-bundles/#changing-an-active-bundle).
 4. [Verify the restored bundle](#verify-the-active-bundle) at the mounted URL. Once it passes,
-   restart any other app processes with the restored release, [resume submissions](#resume-submissions),
-   and restore the recorded sharing settings.
+   restart any other app processes with the restored release and database settings. From the
+   maintenance checkout of the restored release, [resume submissions](#resume-submissions), then
+   restore the recorded sharing settings.
 
 ## Operator reference
 
@@ -343,9 +350,9 @@ SECRETS
    stopped. Stop any other Data Mover processes that share the database, including Workbench
    sessions. Keep them stopped through migration.
    [Posit Connect content locking](https://docs.posit.co/connect/user/content-settings/#locking-content).
-3. Take a recoverable database backup. From the new checkout, run
-   `python -m app migrate && python -m app schema-status` with the deployed database settings.
-   Confirm **Current** equals **Head** before unlocking anything.
+3. [Back up the PostgreSQL database](../migrations/README.md#back-up-postgresql). From the new
+   checkout, run `python -m app migrate && python -m app schema-status` with the deployed database
+   settings. Confirm **Current** equals **Head** before unlocking anything.
 4. Return to [Redeploy on Connect](#redeployment-preserve-existing-secrets) with the content
    locked and viewer access restricted. Keep the maintenance window open through verification.
 
@@ -364,7 +371,8 @@ reconciliation and cleanup holds before switching bundles.
 
 #### Resume submissions
 
-When verification passes, resume new work with the new release and deployed database settings.
+When verification passes, run this from the [maintenance checkout](#prepare-a-maintenance-checkout)
+of the verified active release, using the settings for the database it serves.
 
 ```bash
 python -m app submissions resume
