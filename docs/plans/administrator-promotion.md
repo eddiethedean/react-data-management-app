@@ -2,6 +2,10 @@
 
 **[Epic CDO-5096](../stories/administrator-promotion-epic.md) · [Story CDO-5097](../stories/administrator-promotion-promote-existing-user.md) · Implemented and verified locally.** Initial plan dated November 17, 2026.
 
+> This is implementation and acceptance history from the former UI. For current promotion
+> eligibility, confirmation, and lost-response guidance, use the [user guide](../user-guide.md#make-an-existing-user-an-administrator)
+> and the current React browser coverage in `tests/e2e/test_desktop_browser.py`.
+
 [Issue CSV](../../artifacts/jira/data-mover-administrator-promotion-issues.csv): one epic, one
 story, and 12 tasks totaling 72 estimated person-hours. The export uses `AP-EPIC` for CDO-5096,
 `AP-1` for CDO-5097, and `AP-1-T01` through `AP-1-T12` for the tasks.

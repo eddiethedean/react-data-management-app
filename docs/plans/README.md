@@ -1,8 +1,10 @@
 # Planned artifacts
 
-This directory turns the HTMX Framework, ETL Pipeline Framework, and Access Registry roadmap into
-reviewable deliverables. Each artifact names its owner, evidence, and any work that still depends on
-an external package, publisher account, provider, or deployment environment.
+This directory contains planning records, delivery evidence, and historical framework artifacts.
+The main Data Mover browser UI is React over FastAPI; HED-prefixed plans and HTMX examples below
+describe the retired renderer and are not current implementation guidance. Each artifact names its
+owner, evidence, and any work that still depends on an external package, publisher account, provider,
+or deployment environment.
 
 ## Artifact map
 
@@ -25,11 +27,12 @@ record the released code-to-copy-to-log and operator lookup contracts.
 
 | Plan items | Artifact | State |
 |---|---|---|
+| React browser UI | [Migration and parity record](react-frontend-migration.md) | Cutover and desktop parity completed; React/FastAPI is the current product interface |
 | Administrator promotion | [Epic](../stories/administrator-promotion-epic.md), [story](../stories/administrator-promotion-promote-existing-user.md), [implementation and acceptance evidence](administrator-promotion.md), and [issue CSV](../../artifacts/jira/data-mover-administrator-promotion-issues.csv) | Implemented and verified locally on PostgreSQL, SQLite, and Chromium |
 | Pipeline scheduling | [Research and proposed design](pipeline-scheduling-research.md), [epic and nine stories](../stories/pipeline-scheduling-epic.md), and [issue CSV](../../artifacts/jira/data-mover-pipeline-scheduling-issues.csv) | Proposed October 22, 2026; PostgreSQL-backed dispatch with APScheduler 3.x recurrence calculations; implementation and sizing pending |
-| HED-1 | [HTMX Framework 0.16 release pack](hedron-0.16-release-pack.md) | Release-ready checklist; publishing is an external action |
+| HED-1 | [HTMX Framework 0.16 release pack](hedron-0.16-release-pack.md) | Historical external framework release checklist |
 | HED-2 | [ADE migration one-pager](ade-migration-one-pager.md) and [learning path](ade-learning-path.md) | Ready for internal review |
-| HED-3 | [Data Mover shell patterns](data-mover-shell-patterns.md) | Implemented and test-backed |
+| HED-3 | [Data Mover shell patterns](data-mover-shell-patterns.md) | Historical HTMX implementation notes; superseded by the React migration |
 | HED-4 | [No-Node workshop](ade-no-node-workshop.md) and [runnable example](../../examples/no_node_data_app/README.md) | Runnable locally |
 | HED-5 | [0.17 discovery backlog](hedron-0.17-backlog.md) | Scoped; no dates committed |
 | ETL-1 | [ETL integration note](etl-integration-note.md) | Contract defined; framework dependency remains a decision |

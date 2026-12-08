@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Updated the desktop parity behavior and documentation for the React/FastAPI interface.
+- Refreshed current React screenshots and marked pre-cutover Hedron/HTMX material as historical.
+
 ## [021226.2] — 2026-12-02
 
 ### Added

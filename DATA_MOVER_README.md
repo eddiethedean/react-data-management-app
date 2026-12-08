@@ -12,6 +12,11 @@ Connect. Live source transfers and destination writes require explicit metadata-
 verification; live release and acceptance remain open. See the
 [Databricks operator guide](docs/providers/databricks.md) for the exact gates.
 
+The browser experience is a React application served with its fingerprinted assets by the same
+FastAPI service that owns authentication, authorization, and the internal JSON API. The older
+Hedron/HTMX desktop screenshots and implementation notes are historical; the React interface is the
+current product UI.
+
 > [!IMPORTANT]
 > Data Mover supports an organization's security and operational controls, but it does not by
 > itself provide an ATO, FedRAMP authorization, FIPS validation, identity proofing, or permission to

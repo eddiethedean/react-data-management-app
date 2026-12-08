@@ -47,8 +47,8 @@ See [SECURITY.md](SECURITY.md).
 - In-process pipeline execution, lease recovery, and retention cleanup
 - Preservation checks for timestamp timezone semantics, exact numeric transfers, and CSV parser parity
 
-The [documentation baseline](docs/README.md#current-documentation-baseline) records the October 27
-implementation review and links the current credential, data-integrity, and recovery contracts.
+The [documentation baseline](docs/README.md#current-documentation-baseline) records the December 8
+implementation review and links the current browser, credential, data-integrity, and recovery contracts.
 
 ## Runtime model
 
@@ -82,88 +82,19 @@ The build uses the lockfile and writes the deployment bundle to `app/static/reac
 
 ## Screenshots
 
-The React sign-in and Pipelines workspace below use synthetic data from the local demo.
-
-![Data Mover React sign-in](docs/screenshots/react-login.jpg)
+These React captures use synthetic data from the isolated local demo. The screenshots show the
+signed-in administrator workspace; the gallery also includes Team, Audit log, Diagnostics, and
+both color modes.
 
 ![Data Mover React Pipelines workspace](docs/screenshots/react-pipelines.jpg)
 
-[Light mode](docs/screenshots/react-pipelines-light.jpg)
+[Sign-in](docs/screenshots/react-login.jpg) · [Pipelines, light mode](docs/screenshots/react-pipelines-light.jpg)
+· [Current desktop screenshot gallery](docs/screenshots/README.md#current-react-captures)
 
-### Previous interface
-
-This gallery records the previous interface before the React cutover. All captures use synthetic credentials and local
-emulators; no remote endpoints were contacted.
-The [screenshot gallery](docs/screenshots/README.md) includes matching light and dark views,
-focused transfer panels, live diagnostics, and capture/reproduction details.
-
-### Sign in
-
-![Dark Data Mover sign-in screen with Data Mover and CSIO branding, demo notice, and account access form](docs/screenshots/login.jpg)
-
-The sign-in screen introduces the transfer workspace, identifies the demo environment, and keeps
-account access and recovery actions together. [Light-mode view](docs/screenshots/login-light.jpg).
-
-### Pipeline workspace
-
-![Dark Pipeline workspace with a succeeded PostgreSQL-to-Databricks transfer, endpoint cards, a single progress meter, stage outcomes, and persisted counters](docs/screenshots/pipeline-live.jpg)
-
-The live monitor shows the source and destination objects, row counts, stage progress, destination
-impact, and persisted worker events. Directional packets animate during loading; success settles
-into a check mark. Cancelled and failed runs show their recorded destination impact without a
-misleading completion meter. Animation honors reduced-motion and forced-colors preferences.
-
-### Live transfer · light
-
-![Light Pipeline workspace showing the completed PostgreSQL-to-Databricks transfer and its persisted outcome](docs/screenshots/pipeline-live-light.jpg)
-
-Both modes use Hedron's built-in Folio theme and native cards, icons, typography, badges, and
-progress. See the [transfer recordings](docs/screenshots/README.md#transfer-animation) for the
-lifecycle in both modes.
-
-### Expanded navigation
-
-![Dark Pipeline route setup with expanded desktop navigation and PostgreSQL-to-Databricks selectors](docs/screenshots/navigation-expanded.jpg)
-
-The screenshot shows the previous desktop navigation and transfer workspace. Pipeline tabs separate route setup, live monitoring, and saved
-routes; the schema tab previews the target before a transfer creates or changes it.
-
-### Connection status
-
-![Dark Connection status screen showing four emulated providers: MSS, MCS-COP, PostgreSQL, and Databricks](docs/screenshots/connections-status.jpg)
-
-Each provider shows its latest check and an on-demand **Test connection** action. Saved, connected
-providers appear in Pipeline selectors; an untested MSS or MCS-COP connection may also appear as a
-destination so you can create its first Foundry dataset.
-
-MSS, MCS-COP, and PostgreSQL can each be used as a source or destination. Their writers default to
-enabled. The Databricks demo also supports both directions and local Delta create, append, and
-replace. Live Databricks transfers require explicit metadata visibility verification; workspace
-permissions, startup consent, and runtime checks still apply. The demo is not evidence of live
-workspace acceptance. CSV is source-only.
-[Light-mode status](docs/screenshots/connections-status-light.jpg).
-
-### Live diagnostics
-
-![Administrator live diagnostics page before any checks have been run](docs/screenshots/live-diagnostics.jpg)
-
-Administrators can run deployment-scoped connection checks using their own saved credentials,
-reopen durable history, and share sanitized reports. Databricks startup is consented and gated;
-the suite waits for SQL readiness. With an approved PostgreSQL scratch mapping, administrators
-can separately create, accept and launch the fixed synthetic smoke transfer, verify destination
-values, and review cleanup. LD-6 also offers CSV fan-out, remote source verification, and a
-selected route/write-policy matrix with independently verified seeded writes. This screenshot
-shows the isolated demo before launch; it is not
-evidence of live NIPR testing. See the [diagnostics epic](docs/stories/live-deployment-diagnostics-epic.md)
-and the [LD-6 route matrix guide](docs/stories/live-deployment-diagnostics-route-and-write-mode-coverage.md).
-[Light-mode view](docs/screenshots/live-diagnostics-light.jpg).
-
-### Audit activity
-
-![Dark Audit activity screen filtered to successful pipeline completion events from synthetic demo transfers](docs/screenshots/audit-activity.jpg)
-
-Administrators can filter security-relevant events by type and outcome and expand redacted details.
-[Light-mode audit view](docs/screenshots/audit-activity-light.jpg).
+The dated gallery preserves pre-cutover captures as historical evidence. It distinguishes those
+screens from the current React UI and records each capture's source revision in the
+[screenshot guide](docs/screenshots/README.md). For current administrator and account workflows,
+see the [user guide](docs/user-guide.md).
 
 ## Non-goals
 
@@ -199,8 +130,8 @@ Administrators can filter security-relevant events by type and outcome and expan
 | [docs/providers/postgres-credentials.md](docs/providers/postgres-credentials.md) | Find host, database, login, and SSL settings in pgAdmin and obtain the database password |
 | [docs/providers/databricks.md](docs/providers/databricks.md) | Offline demo, live operator gates, and Delta acceptance/recovery |
 | [docs/providers/databricks-credentials.md](docs/providers/databricks-credentials.md) | Where to find workspace, token, and compute connection details |
-| [docs/screenshots/README.md](docs/screenshots/README.md) | Historical desktop captures and reproduction |
-| [docs/hedron.md](docs/hedron.md) | Historical Hedron implementation |
+| [docs/screenshots/README.md](docs/screenshots/README.md) | Current React screenshots and historical desktop captures |
+| [docs/hedron.md](docs/hedron.md) | Historical Hedron implementation before the React cutover |
 | [docs/plans/README.md](docs/plans/README.md) | Roadmap artifacts, ETL/security contracts, ADE learning path, and delivery evidence |
 | [examples/no_node_data_app/README.md](examples/no_node_data_app/README.md) | Runnable FastAPI + Hedron + HTMX example without Node.js or Streamlit |
 | [SECURITY.md](SECURITY.md) | Decision register + production gate |

@@ -1,0 +1,75 @@
+{
+  "captured_at": "2026-12-08",
+  "source_revision": "8dcf84d",
+  "application_version": "021226.2",
+  "browser": "Chromium via Playwright Python",
+  "viewport": {
+    "width": 1440,
+    "height": 1000,
+    "device_scale_factor": 1
+  },
+  "capture": "full-page JPEG, quality 92, reduced motion enabled",
+  "fixture": "Disposable SQLite database and synthetic admin account; demo provider emulators only.",
+  "screenshots": [
+    {
+      "file": "react-login.jpg",
+      "route": "/login",
+      "theme": "dark",
+      "sha256": "8dc622ced57e521849935b35e18a1f729ee288c6110c9b5dcfacff958a975c45"
+    },
+    {
+      "file": "react-login-light.jpg",
+      "route": "/login",
+      "theme": "light",
+      "sha256": "7357e8958d98e6c4994bd66be74c10658ddf60858992c522b287f5f606485ed5"
+    },
+    {
+      "file": "react-pipelines.jpg",
+      "route": "/pipeline",
+      "theme": "dark",
+      "sha256": "9db9b91e8969eb59621ba9e80ac7da930d8f49a56975d39e1311a8f2991200fe"
+    },
+    {
+      "file": "react-pipelines-light.jpg",
+      "route": "/pipeline",
+      "theme": "light",
+      "sha256": "0b66dde54a9d19a7038266e8637aedc98f7b00c982b5c8c47e8a72d22133093b"
+    },
+    {
+      "file": "react-team.jpg",
+      "route": "/admin/users",
+      "theme": "dark",
+      "sha256": "e92ea5d0a232ba2dd791078160b53e585d4a1e80915ec69a945a2169f1fc1f73"
+    },
+    {
+      "file": "react-team-light.jpg",
+      "route": "/admin/users",
+      "theme": "light",
+      "sha256": "fb9d02b796023520f57ea02405e50977219f9c199c4fdb5a28edec0b6eadb700"
+    },
+    {
+      "file": "react-audit.jpg",
+      "route": "/admin/audit?event_type=auth.login&outcome=success&page=1",
+      "theme": "dark",
+      "sha256": "6f6df8cf95960051e8caa97e49268891279b9b238851275e7b52bf577eb22312"
+    },
+    {
+      "file": "react-audit-light.jpg",
+      "route": "/admin/audit?event_type=auth.login&outcome=success&page=1",
+      "theme": "light",
+      "sha256": "60a73c13254080029c1dde53bf7284fb04466b963cfca52495d1bf4ae7875505"
+    },
+    {
+      "file": "react-diagnostics.jpg",
+      "route": "/admin/diagnostics",
+      "theme": "dark",
+      "sha256": "310762c503f21d2b5bfe504ee0c682d20e4c20e1a563d799d87cf466880b77c2"
+    },
+    {
+      "file": "react-diagnostics-light.jpg",
+      "route": "/admin/diagnostics",
+      "theme": "light",
+      "sha256": "499d31f962e3b1a9bb02276758034224d8b460592ea544a9caa82fa8625ab9c4"
+    }
+  ]
+}

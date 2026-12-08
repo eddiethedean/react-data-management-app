@@ -25,9 +25,9 @@ The core request and transfer flow is intentionally split so each boundary has o
 
 ```text
 Browser / React
-    │  page, action, fragment
+    │  browser route and same-origin JSON requests
     ▼
-app/ui ───────► app/services ───────► SQLAlchemy / DB
+app/ui + app/api ─► app/services ─────► SQLAlchemy / DB
                     │  policy + orchestration
                     ├───────────────► Connector protocol / registry
                     │                         │
@@ -46,8 +46,10 @@ rules. That is the quickest way to introduce authorization drift or an unrecover
 | `app/main.py` | FastAPI application assembly, middleware, startup checks |
 | `app/config.py` | Typed environment settings and production validation |
 | `app/application/` | Framework-neutral commands that pass explicit route and writer policies into services |
-| `app/ui/` | Pages, actions, fragments, shell layout, design recipes, SafeUrl helpers, forms, and interaction regions |
-| `app/static/` | Product art direction and narrowly scoped progressive enhancement |
+| `app/ui/` | Mount-aware React HTML shell and small UI presentation helpers |
+| `app/api/` | Same-origin, versioned JSON routes for the React client |
+| `frontend/` | React pages, shared API client, accessible controls, and color themes |
+| `app/static/react/` | Built, fingerprinted frontend assets served by FastAPI |
 | `app/services/` | Domain use cases and persistence orchestration |
 | `app/services/secret_*` | Credential types, provider catalog, validation, and encryption policy |
 | `app/services/pipeline_state.py` | Persistence-independent run state transitions and lease rules |
@@ -201,13 +203,22 @@ Treat these behaviors as product contracts rather than incidental copy or source
   explain readiness, but the save and run services must revalidate every rule.
 - New teammate invitations default to the **User** role. Administrator access must require an
   explicit selection; preserve this least-privilege default when changing role ordering or forms.
+- Choosing **Administrator** for an invitation requires a confirmation naming the recipient and
+  added access. Promoting an existing user requires an active, verified account and a confirmation;
+  after a lost response, refresh the directory and retry only if the role was not granted.
+- The **Audit log** event type, outcome, and page are URL-backed. Browser Back and Forward restore
+  prior filters and pages; keep that behavior when changing the filter controls or pagination.
+- Keep the keyboard skip link focused on the main content without rewriting the current URL. The
+  local-password sign-in starts masked, and the demo sign-in screen identifies simulated data.
+- Diagnostics must explain that readiness can start a stopped Databricks compute resource and incur
+  charges. Route-matrix startup consent is separate from readiness and from saved connection policy.
 - Header account identity links to **Account**; **Sign out** remains a separate action so interactive
   controls are never nested.
 
-Cover changes to these contracts in `tests/test_ui_shell.py`, `tests/test_ui_interactions.py`, or
-`tests/test_pipelines.py`, then verify the rendered result in a desktop browser. Prefer semantic
-roles, labels, and stable region IDs in tests over styling-class assertions unless the class itself
-is an intentional integration contract.
+Cover changes to these contracts in `tests/test_react_migration.py`,
+`tests/e2e/test_desktop_browser.py`, or `tests/test_pipelines.py`, then verify the rendered result in
+a desktop browser. Prefer semantic roles and labels over styling-class assertions unless a class is
+an intentional integration contract.
 
 ## Adding or changing a provider
 
@@ -230,7 +241,7 @@ Preserve those boundaries unless a provider's tested protocol changes.
 5. Add provider-specific catalog behavior in `app/services/catalogs.py` if the UI needs it. Real
    discovery must use `UserCatalog` so credential use is owner-authorized/request-scoped and only
    credential-free metadata enters `pipeline_catalog_cache`.
-6. Update typed form allowlists in `app/ui/params.py` and persistence validation in
+6. Update typed request models in `app/api/` and persistence validation in
    `app/services/pipelines.py`.
 7. Set accurate source/destination capability metadata and define the destination writer flag. Keep
    Connections status, Pipeline selectors, save, enqueue, and execution consistent. UI filtering is
@@ -352,7 +363,7 @@ An additional opt-in local analyzer is `uv run --locked --extra dev make skylos`
 For a focused UI iteration before the complete gate, run:
 
 ```bash
-uv run --locked --extra dev pytest tests/test_ui_shell.py tests/test_ui_interactions.py tests/test_pipelines.py
+uv run --locked --extra dev pytest tests/test_react_migration.py tests/e2e/test_desktop_browser.py tests/test_pipelines.py
 git diff --check
 ```
 
@@ -430,16 +441,17 @@ Every operationally meaningful change should leave behind:
 - [Deployment guide](deploy.md)
 - [Authentication modes](auth-modes.md)
 - [Troubleshooting](troubleshooting.md)
-- [Previous Hedron integration](hedron.md)
+- [Historical Hedron integration](hedron.md)
 - [Contributing](../CONTRIBUTING.md)
 - [Security decision register](../SECURITY.md)
 
 ## Documentation screenshots
 
-The [current desktop gallery](screenshots/README.md) contains the README images, both Folio color
-modes, transfer-panel details, and capture metadata. Use its reproduction commands after changing
-visible UI. The capture script checks the demo boundary, terminal run outcome, four-provider status,
-page overflow, and asset hashes. Inspect the rendered files before updating their captions.
+The [current desktop gallery](screenshots/README.md) contains synthetic React captures for the
+sign-in, Pipelines, Team, Audit log, and Diagnostics screens in both color modes. The older Folio
+gallery documents the retired interface. `make browser-check` exercises current desktop workflows;
+it does not regenerate screenshot files. Keep screenshot captions and their capture metadata aligned
+with the visible UI.
 
 Guardrail story screenshots have a separate isolated fixture and [reproduction guide](screenshots/stories/README.md).
 Refresh them when the corresponding UI or workflow changes. Keep release notes, historical QA logs,

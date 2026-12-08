@@ -1,5 +1,9 @@
 # Hedron Enhancement Issues (Data Mover App)
 
+> **Historical record.** These proposals describe Data Mover's pre-React Hedron/HTMX interface and
+> do not define the current product UI. The main app completed its React cutover in December 2026;
+> see the [React migration record](plans/react-frontend-migration.md) and [current architecture](architecture.md).
+
 ## Live transfer alignment and motion — 2026-10-21
 
 Verified against installed Hedron/core 1.1.3 and upstream main. The transfer panel uses native
@@ -44,15 +48,14 @@ Already open; not duplicated:
 Current app composition: sign-in uses an unboxed Grid/Inline/Text composition rather than
 status cards; affected credential fields use Stack wrappers; the header scrolls naturally;
 the mode switch retains its visible native label; AppShell owns the collapse control.
-See [Hedron integration](hedron.md) for the current styling audit.
+See the [historical Hedron integration record](hedron.md) for retired implementation context.
 
 ## Historical migration proposals
 
 The rest of this file is a historical record of Hedron enhancement proposals and migration notes. It is
 not a list of current application workarounds. The descriptions below are time-bound migration
 notes from the Hedron 0.58.1-era review and are retained for upstream context; they should not be
-read as evidence that the described legacy handlers still exist locally. Consult the current
-[Hedron integration guide](hedron.md) and `app/static/app.js` for the present implementation.
+read as evidence that the described legacy handlers still exist locally. Consult the [historical Hedron integration guide](hedron.md) for pre-cutover implementation context.
 
 ## Base-theme parity issue set
 

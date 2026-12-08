@@ -9,7 +9,7 @@ Short trust and data-flow overview. For security decisions and citations, use
 Browser (React)
     │  cookie session + CSRF
     ▼
-app/ui          FastAPI routes, fragments, mount-aware URLs
+app/ui          FastAPI shell and mount-aware URL resolution
     │
 app/application Pipeline use cases, DTOs, ports, and explicit route/writer policies
     │
@@ -27,8 +27,8 @@ connector registry, settings, execution lock, and shutdown event. Requests bind 
 one context; deferred and recovery work captures the same execution bundle explicitly, so one app
 cannot recover a run through another app's registry or database. Existing module-level services
 remain compatibility adapters while slices are migrated. Framework-neutral pipeline policy and
-use-case values live under `app/domain` and `app/application`; they do not import FastAPI, Hedron,
-or SQLAlchemy. Long-running workers accept an injected session factory for lease renewal, and
+use-case values live under `app/domain` and `app/application`; they do not import FastAPI or
+SQLAlchemy. Long-running workers accept an injected session factory for lease renewal, and
 catalog/email adapters accept narrow cache/transport ports.
 
 Credential specifications are domain values under `app.domain.credentials`. Catalog services receive
@@ -39,6 +39,9 @@ map. The built-in PostgreSQL, MSS, and MCS-COP writers default to enabled and re
 disableable through operator settings.
 
 React uses the internal, same-origin `/api/ui/v1` JSON API. FastAPI serves the bundled shell at browser page URLs.
+The shell serves only the explicit page allowlist in `app/ui/react_shell.py`; versioned JavaScript and
+CSS assets are fingerprinted under `/assets/react/`. Authentication, CSRF, authorization, validation,
+and persistence stay on the FastAPI side of the boundary.
 
 ## Trust boundaries
 
@@ -125,10 +128,10 @@ Run/event retention keeps unresolved publication and cleanup records and their a
 including confirmed commits with stage cleanup outstanding. A reconciliation review alone does not
 release the target fence or make those records eligible for expiry.
 
-The live monitor renders native Hedron endpoint cards and persisted stage/count facts. A small
-scoped decorative signal animates only during loading and survives HTMX refreshes through a
-run-specific preserved node. It is not an additional progress or execution authority; reduced
-motion and forced-colors preferences disable packet motion.
+The React live monitor renders endpoint cards and persisted stage/count facts from the same-origin
+API. A scoped decorative signal animates only during loading; persisted run state remains the
+progress and execution authority. Reduced-motion and forced-colors preferences disable packet
+motion.
 
 ## Pipeline definitions and runs
 
@@ -155,7 +158,7 @@ credential. React polls the same-origin API for persisted facts.
 Browser React
    │  save / start / cancel / poll
    ▼
-app/ui routes ──► pipeline + catalog services ──► application DB
+app/api routes ──► pipeline + catalog services ──► application DB
    │                         ▲
    └─ in-process task ───────┘ claims lease and decrypts required bundle(s) only
                               │

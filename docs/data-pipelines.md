@@ -470,7 +470,7 @@ gaps.
 
 The current behavior described above is owned primarily by:
 
-- [`app/ui/routes/pipeline.py`](../app/api/__init__.py) — builder, save/run actions, and live
+- [`app/api/__init__.py`](../app/api/__init__.py) — builder, save/run operations, and live
   monitor;
 - [`app/services/pipelines.py`](../app/services/pipelines.py) — definition validation and
   persistence;

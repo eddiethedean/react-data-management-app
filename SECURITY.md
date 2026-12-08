@@ -6,7 +6,7 @@ support design review and preparation of an organization-specific system securit
 
 It is **not** an authorization to operate, a claim of FedRAMP or DoD compliance, or a substitute for
 the system owner's risk assessment. Repository implementation facts and deployment instructions were
-last reviewed on 2026-10-27 against package version `271026.0` at `dfb6cd7` on `main`;
+last reviewed on 2026-12-08 against package version `021226.2` at `8dcf84d` on `main`;
 the linked standards and guidance remain reference material and must be
 rechecked when a release or authorization baseline changes. Standards use their own normative terms
 (`SHALL`, `SHOULD`, and so on); an application decision citing a standard does not by itself establish
@@ -17,8 +17,9 @@ The SIPR authorizing organization must select the applicable CNSS/DoD requiremen
 NIST and OWASP references here support engineering reasoning but do not decide that authorization
 boundary.
 
-**Operator surface:** Data Mover is a **browser HTMX UI** with cookie sessions — not a public
-REST/OpenAPI resource API. MSS, MCS-COP, PostgreSQL, and enabled Databricks credential bundles are stored
+**Operator surface:** Data Mover is a **React browser UI** over a same-origin FastAPI JSON API with
+cookie sessions; the versioned API is an internal UI surface, not a public resource API. MSS,
+MCS-COP, PostgreSQL, and enabled Databricks credential bundles are stored
 encrypted for authorized users; they are not how the application authenticates HTTP callers.
 Demo mode uses fake connectors. In real mode, owner-authorized catalog browsing and connection tests
 (both automatic after saving changed credentials and explicit **Test connection** actions)
@@ -80,7 +81,7 @@ authorization evidence.
       legacy configuration name) are injected separately from JWT/session secrets; old
       referenced key versions remain available, protected backups and recovery are tested, and the
       exact cryptographic module and operational environment have the required validation evidence.
-- [ ] The Hedron app process has a least-privilege service account, protected spool directory,
+- [ ] The FastAPI app process has a least-privilege service account, protected spool directory,
       network egress policy, and resource limits. Its in-process runtime executes trusted built-in
       connector code; it is not a sandbox for arbitrary user-supplied code.
 - [ ] If arbitrary or separately packaged run code is introduced, the run supervisor uses an explicit
@@ -156,11 +157,10 @@ authorization evidence.
       monitoring, alerts, access review, and incident-response integration.
 - [ ] Administrator lifecycle, dual-control/break-glass needs, periodic access review, and prompt
       deprovisioning are documented.
-- [ ] Dependency locking, vulnerability scanning, Hedron/HTMX provenance review, patching, and
+- [ ] Dependency locking, vulnerability scanning, React/Python build provenance review, patching, and
       release approval are part of the deployment pipeline. Release evidence includes
-      `make check`, `make hedron-build`, `make hedron-security-check`, and
-      `hedron-posit check --matrix`.
-- [ ] Unit and HTMX fragment security tests pass; security tests also pass in the exact
+      `make check` and the deployment-specific Workbench/Connect checks.
+- [ ] Unit, API, and desktop browser security tests pass; security tests also pass in the exact
       production-equivalent proxy and database topology; penetration testing and authorization
       review are complete at the required impact level.
 
@@ -582,15 +582,12 @@ recognizes password change and logout as refresh-token revocation events.
 
 **Decision:** The browser receives access, refresh, refresh-overlap proof, pre-authentication CSRF,
 theme, and color-mode credentials/preferences in `HttpOnly`, `SameSite=Lax` cookies with no
-`Domain` attribute. Production
-refuses to start unless `Secure=true`. All six application cookie names are declared to `HedronPosit`
-through `ConnectConfig.owned_cookie_names`; when `COOKIE_PATH=auto`, application set and delete
-operations use the Posit cookie registry so its deployment-aware path is used for Workbench session
-mounts and Connect handoff. Explicit `COOKIE_PATH` remains an operator override. Cookie `Path` is
-restricted to the externally visible application mount, derived at request time for Posit Connect and
-Workbench, so the same code works at `/` and under dynamic proxy prefixes. Browser storage is not
-used. Logout expiration cookies use the same deployment path as the live cookies; legacy root-scoped
-cookies are explicitly expired where an older deployment may have issued them.
+`Domain` attribute. Production refuses to start unless `Secure=true`. The app defines and sets its
+five cookie names in `app/security/cookies.py`. With `COOKIE_PATH=auto`, it scopes cookies to the
+Workbench ASGI mount; Posit Connect applies its content prefix to upstream cookie paths. Explicit
+`COOKIE_PATH` remains an operator override. Browser storage is not used. Logout expiration cookies
+use the same deployment path as the live cookies; legacy root-scoped cookies are explicitly expired
+where an older deployment may have issued them.
 
 **Rationale:** `HttpOnly` prevents direct JavaScript reads, `Secure` confines transport to HTTPS,
 `SameSite` reduces cross-site attachment, omission of `Domain` makes the cookie host-only, and a
@@ -654,11 +651,11 @@ requires random session secrets, invalidation on logout, protected transport, ex
 mechanism. [OWASP Session Management, Session Expiration](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html#session-expiration)
 recommends server-side idle and absolute timeouts.
 
-### SD-12 — Prefer cookie sessions for the HTMX UI
+### SD-12 — Prefer cookie sessions for the browser UI
 
-**Status:** Implemented (cookie-session UI; no separate public JSON auth API).
+**Status:** Implemented (cookie-session browser UI; versioned JSON routes are internal to the UI).
 
-**Decision:** Data Mover is a cookie-session HTMX application. Successful login sets HttpOnly
+**Decision:** Data Mover is a cookie-session browser application. Successful login sets HttpOnly
 access and refresh cookies scoped to the deployment mount. Optional `Authorization: Bearer` may
 carry the same access JWT for clients that already hold it, but there is no `/api/v1/auth/token`
 JSON issuance endpoint and bearer credentials do not skip CSRF: authenticated mutations still require
@@ -800,10 +797,10 @@ manual sharing remains subject to the deployment's approved support channel.
 `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, a restrictive `Permissions-Policy`, and a
 Content Security Policy limited to same-origin scripts, styles, fonts, and connections, with
 `frame-ancestors 'none'`, `base-uri 'self'`, and `form-action 'self'`. Production adds one-year HSTS;
-`includeSubDomains` is enabled only with `HSTS_INCLUDE_SUBDOMAINS=true`. Application CSS and
-progressive-enhancement JavaScript are served from `/assets` via Starlette `StaticFiles`; Hedron's
-own assets are served under `/hedron-static/`. There is no SPA fallback and no runtime CDN or Node
-dependency.
+`includeSubDomains` is enabled only with `HSTS_INCLUDE_SUBDOMAINS=true`. The FastAPI app serves the
+mount-aware React shell at an explicit browser-route allowlist and fingerprinted JavaScript and CSS
+under `/assets/react/` via Starlette `StaticFiles`. The shell has no catch-all SPA fallback; there is
+no runtime CDN or Node dependency.
 
 **Rationale:** These headers reduce script injection impact, clickjacking, MIME confusion, referrer
 leakage, browser feature exposure, and transport downgrade. Self-hosting enables `script-src 'self'`
@@ -930,8 +927,8 @@ supports excluding or specially protecting token and session values.
 used by Workbench. Values are reduced to a
 same-origin absolute path and values containing protocol-relative paths, backslashes, query strings,
 fragments, or control characters are rejected. The result prefixes application links, form actions,
-HTMX paths, static asset URLs, and scopes cookies. A narrow middleware also handles duplicate ASGI
-root paths, Workbench
+API and asset URLs, and scopes cookies. A narrow middleware also handles duplicate ASGI root paths,
+Workbench
 `/proxy/<port>/...` mounts, and encoded absolute-URL paths. Source IP accepts the first
 `X-Forwarded-For` value only when the direct peer is in the explicit `TRUSTED_PROXY_IPS` allowlist;
 malformed values are ignored.
@@ -939,12 +936,11 @@ malformed values are ignored.
 **Rationale:** Connect applications do not know their external base URL ahead of time, while
 Workbench FastAPI applications run behind a dynamic ASGI root path. Runtime resolution allows one
 codebase without unsafe cross-origin redirects. When an interactive Workbench runtime supplies a
-full HTTP(S) `UVICORN_ROOT_PATH`, the launcher treats that runtime-provided URL as the public base so
-Hedron can compare encoded absolute request targets with the expected origin. After Hedron validates
-the URL, the launcher removes the origin-bearing variable from Uvicorn's reload environment and
-passes the normalized mount directly to Hedron. Hedron can then decode the absolute proxy target
-before establishing the local ASGI `root_path`. Path-only values are not promoted, explicit operator
-configuration takes precedence, and unexpected origins continue to fail closed with `FWB-0006`.
+full HTTP(S) `UVICORN_ROOT_PATH`, the launcher gives the explicit Workbench public-base handoff
+precedence over a stale absolute value, then delegates discovery to `fastapi-workbench`. The app's
+mount resolver validates Connect base URLs and builds browser URLs from the ASGI `root_path`.
+Path-only values are not promoted, explicit operator configuration takes precedence, and unexpected
+origins continue to fail closed with `FWB-0006`.
 
 **Deployment control:** clients must not reach the app server directly. The final trusted proxy must
 remove inbound client-supplied `RStudio-Connect-App-Base-URL`, `Forwarded`, and `X-Forwarded-*`
@@ -991,7 +987,7 @@ requires an approved managed or operated PostgreSQL database, backup, migration,
 monitoring, and recovery process.
 
 **Rationale:** A single-operator Workbench session may use SQLite for live connector checks,
-transfers, and email delivery when exactly one Hedron app process is run. Credential, session, outbox,
+transfers, and email delivery when exactly one FastAPI app process is run. Credential, session, outbox,
 profile, role, and audit data require concurrent access, durability, backup, operational monitoring,
 and controlled schema change for multi-user, multi-replica, or always-on production operation; those
 deployments require PostgreSQL with the installed `psycopg` driver.
@@ -1020,58 +1016,48 @@ even though dedicated capability columns are hashed.
   management; the exact baseline and parameters must come from the system's impact level and
   authorization package.
 
-### SD-22 — Prefer a server-rendered, progressively enhanced frontend
+### SD-22 — Serve the React frontend through the FastAPI security boundary
 
 **Status:** Implemented.
 
-**Decision:** FastAPI executes authentication and authorization, Hedron typed components render HTML,
-and HTMX progressively enhances same-origin forms and partial updates. The browser never determines
-access rights. Node is not a runtime or deployment dependency. Application static files are served
-under `/assets` with fallback disabled, after normal application routes, and receive the same
-security middleware. Hedron injects its bundled HTMX from `/hedron-static/htmx.min.js`; the app adds
-progressive-enhancement behavior from `/assets/app.js`. HTMX's built-in indicator style injection is
-disabled declaratively because the local stylesheet supplies the indicator rules; this keeps HTMX
-from attempting an inline style that the application's CSP intentionally blocks. HTMX expression
-evaluation and response script execution are disabled. Authenticated navigation uses an in-shell
-`#main-panel` swap with a modest HTMX history cache; history restore refreshes stale filter state
-through an explicit server request (`HX-History-Restore-Request`). Mutation endpoints negotiate
-fragments for `HX-Request: true`; ordinary form submissions redirect to or render complete pages.
-Expected error fragments remain visible for `4xx` and `5xx` responses, while unexpected HTMX errors
-are retargeted to a global live region and expired sessions receive `HX-Redirect` independently of
-the browser's `Accept` header.
+**Decision:** FastAPI executes authentication and authorization and serves a small HTML shell for the
+React application. React requests the same-origin, versioned `/api/ui/v1` routes; the server remains
+the authority for session state, CSRF, route permissions, validation, provider access, and
+persistence. The shell exposes only explicit browser routes and uses a build manifest to load
+fingerprinted assets under `/assets/react/`. Application static files receive the same security
+middleware, and the bundle is packaged with the Python app. Node is a build-time dependency only; no
+runtime CDN or client-side authorization boundary is used.
 
-**Rationale:** This architecture fits Workbench's no-Node environment and keeps the security boundary
-on the Python server. A small, self-hosted script surface supports a restrictive CSP and removes a
-runtime CDN dependency. It does not make XSS impossible; output encoding (Hedron's HTML escaping),
-dependency review, CSP, and server authorization remain required.
+**Rationale:** A bundled frontend works in Workbench and Connect environments without a Node runtime.
+Same-origin assets support a restrictive CSP and avoid a runtime CDN dependency. React text rendering
+does not make XSS impossible; input handling, dependency review, CSP, and server authorization remain
+required.
 
-**Deployment control:** record the HTMX file version and integrity hash shipped by the Hedron
-package, review upgrades, scan and pin Python dependencies through the approved supply-chain process,
-and never bypass Hedron's HTML escaping for untrusted values without a security review.
+**Deployment control:** record the React asset and Python dependency versions in the release build,
+review upgrades, scan and pin dependencies through the approved supply-chain process, and do not
+introduce unsafe HTML rendering for untrusted values without a security review.
 
-**Gap:** the repository has no software bill of materials or recorded HTMX acquisition/provenance
-evidence beyond the pinned Hedron dependency. Approved vulnerability scanning, artifact attestation,
-and supply-chain review remain production gates.
+**Gap:** approved vulnerability scanning, artifact attestation, and supply-chain review remain
+production gates.
 
 **Evidence:** [FastAPI Frontend](https://fastapi.tiangolo.com/tutorial/frontend/) documents route
 precedence, middleware application, static-asset serving, and disabled fallback. [OWASP CSP](https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html)
 describes CSP as an additional layer rather than a replacement for secure output handling.
-[HTMX's indicator documentation](https://htmx.org/attributes/hx-indicator/) recommends disabling
-`includeIndicatorStyles` and hosting the indicator CSS when CSP blocks inline style tags.
 
 ### SD-23 — Test browser security behavior through both proxy path models
 
-**Status:** Unit/integration coverage implemented; full browser e2e harness is deferred.
+**Status:** Unit, API, and desktop Chromium coverage implemented; live enterprise-proxy browser
+verification remains a deployment control.
 
-**Decision:** Connect and Workbench path normalization, trusted-proxy header handling, and cookie
-path scoping are exercised by automated unit and HTMX fragment tests (including Workbench
-`/s/<session>/p/<port-id>/` style `root_path` cases). A full Playwright multi-profile proxy suite is
-not shipped in this repository; production-equivalent browser verification remains a deployment
-control when required by the authorization package.
+**Decision:** Connect and Workbench path normalization, trusted-proxy header handling, cookie path
+scoping, and React browser workflows are exercised by automated unit, API, and Chromium tests.
+`tests/e2e/test_desktop_browser.py` covers sign-in, administrator actions, URL-backed audit filters,
+diagnostic consent, theme behavior, and desktop parity views. The local suite does not run through a
+live enterprise proxy; production-equivalent browser verification remains a deployment control.
 
-**Rationale:** `TestClient` and fragment clients catch deterministic route, header, and HTMX
-contract failures. They do not replace enterprise-browser cookie selection or a real reverse proxy's
-path and header transformations.
+**Rationale:** ASGI and browser tests catch deterministic route, header, API, and UI failures. They do
+not replace enterprise-browser cookie selection or a real reverse proxy's path and header
+transformations.
 
 **Deployment control:** before authorization and after proxy/platform changes, repeat security tests
 at the real external URLs using supported enterprise browsers, production-equivalent headers and TLS,
@@ -1088,9 +1074,6 @@ suites as penetration testing.
 - [OWASP WSTG logout testing](https://owasp.org/www-project-web-security-testing-guide/stable/4-Web_Application_Security_Testing/06-Session_Management_Testing/06-Testing_for_Logout_Functionality)
   calls for verifying browser cookie behavior, server-side invalidation, and loss of access to
   authenticated pages after logout.
-- Posit's [Connect FastAPI documentation](https://docs.posit.co/connect/user/fastapi/) and
-  [Workbench FastAPI proxy documentation](https://docs.posit.co/ide/server-pro/user/vs-code/guide/proxying-web-servers.html#fastapi)
-  establish that the two platforms expose different runtime base-path signals that require testing.
 
 ### SD-24 — Encrypt user-owned connection credentials and restrict provider slots
 
@@ -1142,7 +1125,7 @@ unchanged credentials. A stale completion reports that the remote dataset may ex
 register it or overwrite replacement health. It cannot undo a successful remote create or revoke a
 provider token. See `tests/test_foundry_datasets.py` and `tests/test_token_expiry.py`.
 
-Real transfers are enqueued and run by the Hedron app's in-process background runtime; after claiming
+Real transfers are enqueued and run by the FastAPI app's in-process background runtime; after claiming
 a lease, the task decrypts only the credential bundles required by the saved snapshot (none for a CSV
 source, one for a CSV-to-provider run, or up to two for distinct provider slots). Built-in connectors
 receive those values as in-process mappings; this is trusted application code, not an arbitrary-code
@@ -1210,13 +1193,13 @@ operators must configure a fresh active key after upgrade.
 | Envelope encryption and a versioned key ring separate from the database and auth keys | [NIST SP 800-57 Part 1 Rev. 5](https://doi.org/10.6028/NIST.SP.800-57pt1r5) covers protection, lifecycle, cryptoperiods, backup, and recovery of keying material. [OWASP Cryptographic Storage](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html#key-management) recommends storing keys separately from encrypted data and designing for rotation. The active key protects new data while retained key identifiers permit controlled migration and recovery. | The key ring is available to the FastAPI process. Database-only theft does not disclose plaintext, but application-host or key-ring compromise can. Loss of an old referenced key permanently loses the associated tokens. |
 | No plaintext read endpoint or UI reveal | GitHub's [Actions secrets REST API](https://docs.github.com/en/rest/actions/secrets) lists secret metadata without returning encrypted values. Following that pattern reduces routine exposure in browsers, support workflows, and admin tooling. | This is product-level non-disclosure, not end-to-end encryption. Privileged host operators and trusted application code remain in the security boundary. |
 | Metadata-only audit events and no-store responses | [OWASP Secrets Management](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html#23-logging) says secrets must not be logged and recommends auditing who requested or used them. GitHub warns that [automatic redaction is not guaranteed](https://docs.github.com/en/actions/reference/security/secure-use#using-secrets), so correctness cannot depend on a masking heuristic. | Application, proxy, runner, artifact, exception, and crash-dump paths all require deployment testing. `no-store` controls caching; it cannot prevent a compromised browser or endpoint from reading a token while it is entered. |
-| Explicit delivery only at an authorized action or run boundary | OWASP describes controlled [secret consumption](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html#25-secret-consumption) and warns that environment variables may leak through logs or dumps. The web process decrypts for the user's selected catalog action or connection test, including the automatic test after saving changed credentials; the in-process runtime decrypts only after it claims the corresponding run lease. Posit documents that local content processes [inherit Connect server environment variables by default](https://docs.posit.co/connect/admin/appendix/configuration/#inherit-system-env-vars). | The Hedron process is a trusted application-code boundary and receives the master-key ring. `Applications.InheritSystemEnvVars=false` does not sanitize subprocesses created by the application. If arbitrary code is ever granted a bearer value, it can copy or transmit it; an explicit child environment and process/filesystem/network isolation must then be added. |
+| Explicit delivery only at an authorized action or run boundary | OWASP describes controlled [secret consumption](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html#25-secret-consumption) and warns that environment variables may leak through logs or dumps. The web process decrypts for the user's selected catalog action or connection test, including the automatic test after saving changed credentials; the in-process runtime decrypts only after it claims the corresponding run lease. Posit documents that local content processes [inherit Connect server environment variables by default](https://docs.posit.co/connect/admin/appendix/configuration/#inherit-system-env-vars). | The FastAPI process is a trusted application-code boundary and receives the master-key ring. `Applications.InheritSystemEnvVars=false` does not sanitize subprocesses created by the application. If arbitrary code is ever granted a bearer value, it can copy or transmit it; an explicit child environment and process/filesystem/network isolation must then be added. |
 | Prefer short-lived credentials when providers support them | OWASP recommends limiting secret lifetime and automating rotation. GitHub's [OIDC guidance](https://docs.github.com/en/actions/concepts/security/openid-connect) uses short-lived, job-specific credentials instead of stored long-lived secrets; Posit similarly documents [process-lifetime API keys](https://docs.posit.co/connect/admin/content-management/api-keys/#automatic-provisioning). | Data Mover accepts user-supplied connection bundles and displays advisory expiry metadata when available; it does not renew or revoke provider credentials. Automated issuance, OAuth/federation, and provider-side lifecycle enforcement remain outside this implementation. |
 
 **Limitations and deployment controls:** The FastAPI process receives the master-key ring and can
 therefore decrypt all stored credential bundles; encryption primarily separates a database-only
 compromise from the key material. The current production path is a real transfer path, not a browser
-simulation: the Hedron app enqueues and its in-process background runtime contacts the built-in
+simulation: the FastAPI app enqueues and its in-process background runtime contacts the built-in
 Foundry/PostgreSQL and metadata-gated Databricks connectors. The task passes credentials in memory to trusted connector methods and
 does not launch arbitrary user code or provide a child-process sandbox. Credential
 references are released at the end of the action/run, but the application does not promise secure
@@ -1271,8 +1254,8 @@ unique non-empty headers, limits header and cell sizes, and requires consistent 
 uses Python's data-only CSV reader; inferred values are never evaluated as code. Extraction uses the
 reviewed types and normalizes supported time spellings (T prefixes, comma fractions, and fractional
 minutes) while preserving nanosecond precision. Unicode numeric spellings and ISO week dates
-outside the extraction grammar remain text. Mixed unsafe types also remain text. Hedron escapes
-column names and examples when rendering the inspection result. A pipeline may reference an upload
+outside the extraction grammar remain text. Mixed unsafe types also remain text. React renders
+column names and examples as text in the inspection result. A pipeline may reference an upload
 only when both rows belong to the same authenticated user.
 
 The database stores the original upload bytes, filename, content type, SHA-256 checksum, row count,
@@ -1292,56 +1275,44 @@ and metadata-only audit events follow the authorization, input-handling, and log
 already cited in this register. Tests cover invalid encoding/shape, size and header limits, inferred
 types, storage metadata, saved-pipeline ownership, and cross-user rejection.
 
-### SD-26 — Use Hedron and HedronPosit as explicit security boundaries
+### SD-26 — Use FastAPI Workbench integration and app-owned security controls
 
-**Status:** Implemented; proxy, platform, and release evidence remain deployment controls.
+**Status:** Implemented; live proxy, platform, and release evidence remain deployment controls.
 
-**Decision:** Data Mover runs as a `HedronPosit` application and delegates Workbench discovery,
-mount normalization, external-base validation, response adaptation, and deployment-aware cookie
-handling to the supported Posit adapter. The app supplies `ConnectConfig` with an explicit trusted
-peer set and the complete application-owned cookie-name set. Workbench launches use
-`hedron_posit.runner.run_target` with a fixed `app.main:app` target; the launcher clears stale
-absolute `UVICORN_ROOT_PATH` and inherited mount handoffs before passing the current discovered
-session URL to the adapter. The application does not construct external URLs from untrusted host or
-forwarded headers.
+**Decision:** Data Mover runs as a FastAPI application. The launcher uses `fastapi-workbench` for
+Workbench startup and mount discovery. `app/infrastructure/http_mount.py` validates Connect's
+external-base header and constructs mount-aware browser URLs; `app/ui/react_shell.py` serves the
+React shell only on an explicit page allowlist. `app/main.py` serves the same-origin `/api/ui/v1`
+API and static assets through the application's normal middleware. The browser never determines
+route access, and the application does not construct external URLs from untrusted host or forwarded
+headers.
 
-Hedron's built-in CSRF and response-header middleware are intentionally disabled because Data Mover
-owns those controls in its shared `SecurityPolicy` and application middleware. The policy still
-publishes the app's control-plane/conformance metadata, disables Explorer, applies request budgets of
-5 MiB request bodies, 10 MiB responses, 16 multipart parts, 256 form fields, and a 120-second
-deadline, and declares egress deny-by-default. Provider-specific outbound access remains separately
-controlled by the connector HTTPS-host and CA configuration.
+The app owns authentication, authorization, CSRF, cookie policy, response security headers, and
+request limits. Provider-specific outbound access remains separately controlled by the connector
+HTTPS-host and CA configuration. Workbench and Connect mount handling is tested locally, but a live
+platform and approved proxy are required to prove their deployed header and path behavior.
 
-All browser UI routes use Hedron page/action/view registration. Mutating actions require the app's
-CSRF dependency, and route metadata declares allowed fragment regions and target behavior. Rendering
-uses Hedron's escaped component and interaction response APIs. This keeps navigation, fragment swaps,
-error targeting, and asset loading inside the same server-side authorization and CSP boundary; the
-browser is never trusted to enforce route access.
-
-The repository verification surface runs `hedron check` and `hedron-posit check --matrix`; release
-verification additionally runs the application security tests, the production asset build, and the
-strict Hedron security scan. The Posit matrix covers root, direct Workbench, proxied Workbench,
-native Connect, and external-base path models.
-These checks validate deterministic adapter contracts; they do not replace testing through the
+The repository checks include `make check`, the desktop Chromium workflows, and focused Workbench
+and Connect integration checks where the licensed or configured environment is available. These
+checks validate deterministic application contracts; they do not replace testing through the
 authorized live proxy, enterprise browser, TLS termination, or production-equivalent database.
 
-**Rationale:** Delegating mount and cookie adaptation to one supported adapter reduces duplicated
-proxy logic and prevents path drift between redirects, HTMX requests, static assets, and cookies.
-Keeping the app-owned CSRF and header policy in one middleware layer avoids competing security
-implementations while preserving Hedron's request-budget, route-contract, rendering, and diagnostics
-surfaces. Deny-by-default egress and explicit connector allowlists limit accidental outbound access,
-but neither control proves that a provider credential is least-privileged or that the proxy is safe.
+**Rationale:** Keeping session, CSRF, response-header, URL, and authorization policy in the
+application avoids competing security implementations. `fastapi-workbench` handles the Workbench
+launch contract, while Data Mover's mount resolver handles its own Connect and browser URLs. Egress
+deny-by-default and explicit connector allowlists limit accidental outbound access, but neither
+control proves that a provider credential is least-privileged or that the proxy is safe.
 
-**Deployment control:** Pin and review compatible `hedron` and `hedron-posit` versions. Ensure the
+**Deployment control:** Review and pin `fastapi-workbench` and other dependencies. Ensure the
 application is reachable only through the approved Posit proxy, verify trusted-peer addresses and
 forwarded-header sanitation, validate the discovered public URL at each Workbench restart, and
 preserve matrix, live-proxy, security-scan, and browser evidence with the release. A live Workbench
 or Connect session is required to prove platform behavior that the local matrix cannot observe.
 
-**Evidence:** The repository's [Hedron integration record](docs/hedron.md) documents the supported
-application, interaction, asset, and Posit surfaces. `app/ui/security_policy.py`, `app/main.py`,
-`app/server.py`, `app/security/cookies.py`, `scripts/run-workbench.sh`, and the Hedron/Posit tests
-are the implementation evidence for this decision.
+**Evidence:** `app/ui/security_policy.py`, `app/main.py`, `app/server.py`,
+`app/infrastructure/http_mount.py`, `app/ui/react_shell.py`, `app/security/cookies.py`,
+`scripts/run-workbench.sh`, and the application browser tests are the implementation evidence for
+this decision.
 
 ### SD-27 — Enforce sensitive-data decisions before destination staging
 
@@ -1435,7 +1406,7 @@ backups with approved encryption, access, cleanup, and retention controls.
   `tests/test_pipeline_guardrails_domain.py`, `tests/test_foundry_http.py`, and
   `tests/test_user_catalog.py` cover the supported contracts and failure paths.
 - `app/services/transfer_engine.py`, `app/services/guardrail_schema.py`, and
-  `app/ui/routes/pipeline_runs.py` implement full-source scanning, spool encryption, schema projection,
+  `app/api/__init__.py` implement full-source scanning, spool encryption, schema projection,
   Hash/Remove, and pre-write blocks. `tests/test_sensitive_guardrail_acceptance.py` and
   `tests/test_transfer_engine.py` cover real routes, persistence, late-batch findings, transforms,
   original-schema provenance, saved decisions, and value-free output with isolated fixtures.
@@ -1456,7 +1427,9 @@ backups with approved encryption, access, cleanup, and retention controls.
 
 ## Reference index
 
-These are the primary or recognized industry sources actually consulted for this record:
+These are the primary or recognized industry sources actually consulted for this record. Items 24
+and 46 relate to pre-React UI decisions and are retained as historical references; they are not
+current runtime dependencies.
 
 1. [NIST SP 800-63-4, Digital Identity Guidelines](https://pages.nist.gov/800-63-4/sp800-63.html)
 2. [NIST SP 800-63A-4, Identity Proofing and Enrollment](https://pages.nist.gov/800-63-4/sp800-63a.html)

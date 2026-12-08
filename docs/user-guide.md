@@ -35,6 +35,16 @@ uses the app's in-process background runtime against live systems.
 If you are using a local demonstration, follow [Local seeded demo](#local-seeded-demo) instead of
 entering real credentials.
 
+### Sign in
+
+Local-password sign-in starts with the password masked. Select **Show password** to inspect the
+value temporarily; the same control hides it again without clearing the field. The offline demo
+shows a notice on the sign-in screen to distinguish simulated provider data from a live deployment.
+Trusted-header deployments show the organization's sign-in action instead of a local password form.
+
+If the browser stays on **Loading Data Mover**, enable JavaScript and reload. If the message
+continues, contact the deployment administrator because the frontend bundle may be unavailable.
+
 1. Sign in with an approved Data Mover account.
 2. Open **Connections** and add the systems you want to use. Saving a new or changed bundle runs its
    connection check automatically; submitting an identical bundle does not retest it.
@@ -402,11 +412,13 @@ destination as unknown until an operator confirms whether the file was published
 
 ## Appearance and accessibility
 
-Use the **Dark mode** switch in the application header to move between the light and dark workspace.
+Use the color-theme control in the application header to move between the light and dark workspace.
 The preference is saved to the signed-in account and a host-owned browser cookie so it can be
 restored at the next sign-in. The desktop workspace supports keyboard navigation, a skip link, and
-forced-colors/high-contrast browser modes. If a control is difficult to reach, try keyboard
-navigation or a wider desktop viewport; server-side validation remains the same.
+forced-colors/high-contrast browser modes. Press Tab after the page loads to reach **Skip to main
+content**, then press Enter to focus the main area without changing the page URL. If a control is
+difficult to reach, try keyboard navigation or a wider desktop viewport; server-side validation
+remains the same.
 
 ## If something goes wrong
 
@@ -442,11 +454,19 @@ Set `PIPELINE_ENABLE_DATABRICKS=false` before `make demo` to omit this connectio
 - **Account** contains profile, password, active-session, and recent account-activity tabs.
 - **Connections** contains only remote credential and connection-status controls.
 - Administrators can use **Team** for invitations, approvals, enable/disable actions, and account
-  management. New invitations default to the **User** role; choose **Administrator** only when the
-  recipient needs team-management and application-wide audit access. The inviter is copied on the
-  invitation email when the inviter has an email address.
+  management. New invitations default to the **User** role. Choosing **Administrator** opens a
+  confirmation that names the recipient and describes the added access; canceling it sends nothing.
+  Use that role only when the recipient needs team-management and application-wide audit access.
+  The inviter is copied on the invitation email when the inviter has an email address.
 - Administrators can use **Audit log** to review application-wide events, including connection,
   CSV, pipeline, authentication, and account-management changes.
+
+### Run readiness checks
+
+On **Admin → Diagnostics**, the warning beside **Start readiness suite** explains that a stopped
+Databricks cluster or SQL warehouse can start and incur charges when the saved connection allows
+startup. Review it before starting the suite. Route-matrix startup consent is a separate choice and
+does not replace the saved connection's startup policy or deployment gates.
 
 ### Verify the CSV to PostgreSQL smoke transfer
 
@@ -496,19 +516,26 @@ messages. The application database stores these records after the operation fini
 database is unavailable or the process is interrupted before persistence, operators should
 consult the Posit deployment logs using the same reference ID instead.
 
+The **Event type or reference** field accepts an event name, support reference, or run ID. Select
+an outcome and **Filter**, or press Enter, to apply the draft filters. The applied event type,
+outcome, and page are kept in the URL, so a filtered view can be bookmarked or reloaded; paging
+preserves both filters, and browser Back and Forward restore earlier views.
+
 ### Make an existing user an administrator
 
 Open **Team**, find the account in the directory, and select **Make administrator**. Check the
-email address in the confirmation dialog, then confirm. The account must be active and have a
-verified email address. Accounts that use local password sign-in also need a password set.
+email address and the listed privileges in the confirmation dialog, then confirm. The action is
+available only for an active account with a verified email address. Accounts that use local
+password sign-in also need a password set.
 
 The account keeps its existing roles and gains the **Administrator** role. Promotion ends the
 user's current sessions. They can use **Team** and **Audit log** after they sign in again. To
 review who granted the role and which roles changed, filter **Audit log** for
 `admin.user.roles_changed`.
 
-If you lose the response after confirming, refresh **Team** and check the account's **Roles**
-before trying again.
+If the response is lost, **Team** refreshes the directory before offering another attempt. Check
+the account's **Roles** and status: stop if the Administrator role is present, and retry only if
+the refreshed account is still active, verified, and not already an administrator.
 
 ### Sign out and sessions
 

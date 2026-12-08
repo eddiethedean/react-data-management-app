@@ -2,13 +2,18 @@
 
 **Baseline** — `main` at `f5425de` (release `021226.2`)
 
+> **Status: completed.** The main application completed the React/FastAPI cutover and desktop
+> parity follow-up on December 8, 2026 (`8dcf84d`). This document preserves the original plan and
+> acceptance history. Current implementation guidance lives in the [maintainer guide](../maintainer-guide.md),
+> [API stability contract](../api/STABILITY.md), and [current screenshot gallery](../screenshots/README.md).
+
 Replace the main Data Mover app’s Hedron/HTMX pages with React while preserving its workflows, browser URLs, FastAPI entrypoint, CLI, and Posit deployments. Keep SQLAlchemy/Alembic, the existing databases and credential encryption, provider adapters and policies, and the in-process transfer, diagnostics, and email runtime. Treat the standalone `demo-app/` and teaching example as separate projects. The main app’s offline demo remains part of the migration. [Architecture](../architecture.md) · [Current release](../../CHANGELOG.md#0212262--2026-12-02)
 
 The main application now ships React on FastAPI. See the [cutover record](#react-only-cutover) for verification and the Workbench staging result.
 
-## Target architecture
+## Original target architecture (historical)
 
-- Put React, TypeScript, React Router, and Vite in `frontend/`. Use the existing Data Mover branding and rebuild the shared shell, forms, tables, dialogs, status indicators, and light/dark styles as accessible React components. Preserve the account theme preference and dark default. Keep shareable selections and filters in the URL, drafts in local component state, and persisted data behind a shared query and mutation layer. [Current UI contract](../hedron.md) · [React integration guide](https://react.dev/learn/add-react-to-an-existing-project)
+- Put React, TypeScript, React Router, and Vite in `frontend/`. Use the existing Data Mover branding and rebuild the shared shell, forms, tables, dialogs, status indicators, and light/dark styles as accessible React components. Preserve the account theme preference and dark default. Keep shareable selections and filters in the URL, drafts in local component state, and persisted data behind a shared query and mutation layer. [Current UI contract](../maintainer-guide.md#ui-routes-and-interactions) · [API stability](../api/STABILITY.md) · [React integration guide](https://react.dev/learn/add-react-to-an-existing-project)
 - Add thin FastAPI routers under `app/api/` at the same-origin, mount-relative `/api/ui/v1` prefix. Use explicit Pydantic request and response models and generate TypeScript types from the schema in CI. Treat the endpoints as an internal browser contract and keep the internal schema and interactive API docs out of the production browser surface. Share application commands and query helpers between React and legacy routes during migration. Extract business logic now embedded in route handlers, preserving new-submission validation, transaction boundaries, audits, and runtime ownership. [Current API stability policy](../api/STABILITY.md) · [Application conventions](../maintainer-guide.md#application-conventions)
 - Have FastAPI serve the HTML shell and fingerprinted Vite assets from the deployment bundle. Resolve asset URLs, the React Router basename, and the API base from the same trusted, normalized mount path. Supply those values in escaped shell metadata and load external scripts and styles under the existing CSP. Use an explicit list of browser page routes for shell responses. Keep API errors, missing assets, operational endpoints, and file downloads on their own handlers. Pin the frontend toolchain and bundle via a CI or local build step. Include the bundle in Python packaging, the Docker image, and Connect deployment preparation. Run the deployed app with Python and the built assets. [Vite backend integration](https://vite.dev/guide/backend-integration.html) · [FastAPI proxy and root path](https://fastapi.tiangolo.com/advanced/behind-a-proxy/)
 - Keep HedronPosit’s deployment behavior during the migration. The current app uses it for native Connect cookie handoff, Workbench discovery and mount normalization, and external email URLs. Isolate those capabilities behind a deployment adapter and keep them if they remain necessary. Make removing the Hedron/HTMX browser renderer independent of replacing that adapter. Own browser API request budgets in the FastAPI/ASGI stack. Check middleware ordering, startup and shutdown, and `/health` and `/ready` before changing app construction. [App assembly](../../app/main.py) · [Launcher](../../app/server.py) · [Cookie handling](../../app/security/cookies.py) · [External links](../../app/services/links.py)
@@ -74,7 +79,10 @@ Use the same packaged React build at the local root, native Connect’s `/conten
 
 [Worker shutdown handling](../../app/worker.py) · [Lease recovery and reconciliation](../runbooks/pipeline-worker.md#crash-and-lease-recovery) · [Diagnostic recovery](../stories/live-deployment-diagnostics-durable-execution.md)
 
-## Plan to retire Hedron
+## Historical pre-cutover plan to retire Hedron
+
+The steps below are the original migration sequence. They are retained as project history; the
+cutover and legacy renderer removal are complete.
 
 The current React bundle and wheel passed local checks, including 1,368 backend tests and six
 desktop Chromium tests. Licensed staging and the rollback rehearsal remain open. Start the runtime

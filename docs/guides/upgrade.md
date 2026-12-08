@@ -35,9 +35,10 @@ git diff --check
 For a Python-version change, run the full gate on every supported version or rely on the CI matrix.
 For a live provider or licensed deployment change, use the opt-in checks in the [maintainer guide](../maintainer-guide.md#testing-and-ci).
 
-For visible UI changes, refresh the [desktop light/dark gallery](../screenshots/README.md#reproduce)
-and affected [guardrail story panels](../screenshots/stories/README.md#reproduce), then run
-`make docs-check`. Inspect loading and terminal transfer states in both modes. Preserve the
+For visible UI changes, refresh the relevant [current React screenshots](../screenshots/README.md#current-react-captures)
+when the visible state changes, then run `make docs-check`. The [guardrail story gallery](../screenshots/stories/README.md)
+contains historical pre-cutover captures; use `make browser-check` to validate current React
+interactions. Inspect affected loading and terminal transfer states in both modes. Preserve the
 application's reduced-motion and forced-colors behavior.
 
 When upgrading an older Databricks demo database, reselect and save any Delta table in routes

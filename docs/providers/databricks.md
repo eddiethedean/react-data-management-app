@@ -278,7 +278,7 @@ and live Delta publication acceptance remain outside these tools' coverage.
 4. Verify each proposed publication mode separately, including governance, outside writers,
    uncertain response reconciliation, process death, private-stage cleanup, and concurrent target
    fencing.
-5. Run `make check`, `make hedron-build`, and the secret-artifact verification workflow, then attach
+5. Run `make check` (which builds the React frontend) and the secret-artifact verification workflow, then attach
    annotated screenshots from synthetic states.
 6. Update [the acceptance ledger](../plans/databricks-acceptance.md) with exact task/test/evidence
    links and the supported matrix. Enable only combinations approved by Product, Platform, and

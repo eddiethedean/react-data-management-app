@@ -1,19 +1,14 @@
 # Guardrail story screenshot evidence
 
-The historical capture commands below apply to the [original source revision](https://github.com/eddiethedean/user-token-management-app/tree/f5425dec29be28c2ae862a74a76d49f0e63636ba).
+> **Historical UI captures.** These images document the Hedron/HTMX interface captured on November
+> 16, 2026 (application version `271026.0`). The main app has since moved to React; the captures
+> remain evidence of the synthetic scenarios and UI at that time, not current UI screenshots.
 
-
-Refreshed November 16, 2026 against the current desktop UI from the working tree.
-Application version: `271026.0`. Exact capture time, visible panel text, selected
-controls, viewport, and image SHA-256 hashes are in [capture-manifest.json](capture-manifest.json).
-The broader [desktop gallery](../README.md) includes both Folio color modes and Databricks demo views.
-
-These are native browser captures of the actual application in an isolated
-synthetic demo (`APP_ENV=test`, `DATA_MOVER_MODE=demo`). Each image is cropped
-at capture time to the relevant UI panel. No UI labels, values, or styles were
-altered for the images. The story pages provide numbered reading guides naming
-the badge, row, column, or control each claim refers to, plus the navigation path
-to reach that panel. Open an image at full size when reading small text.
+The [current React screenshot gallery](../README.md) shows the present desktop interface. The
+[React migration record](../../plans/react-frontend-migration.md) and
+[desktop browser suite](../../../tests/e2e/test_desktop_browser.py) document current implementation
+and interaction coverage. The manifest below preserves the original capture time, visible panel
+text, selected controls, viewport, and image SHA-256 hashes.
 
 ## Fixture and scope
 
@@ -64,42 +59,9 @@ these implementation contracts or a live Foundry deployment.
 | [CDO-4575 failed preparation](CDO-4575-failed-run.jpg) | Scan complete; preparation failed | Action selected; transfer failed, both outcomes selected, destination unchanged |
 | [CDO-4575 audit summary](CDO-4575-run-audit.jpg) | Filtered audit event with details collapsed | pipeline.run.completed, success badge, View details control |
 
-## Reproduce
+## Current verification
 
-Prerequisites: the repository virtualenv, Node.js, Playwright, and its Chromium
-browser. If Playwright is supplied by an external runtime, set `NODE_PATH` to
-that runtime's `node_modules` directory and use its Node executable.
-
-From the repository root, build the current UI assets:
-
-```sh
-make hedron-build
-```
-
-Start the isolated fixture in one terminal (port 8876 must be free):
-
-```sh
-export GUARDRAIL_BASE_URL=http://127.0.0.1:8876
-export DOCS_PASSWORD="$(.venv/bin/python -m app.local_secrets demo-password)"
-.venv/bin/python scripts/docs_guardrail_fixture.py
-```
-
-In a second terminal, capture the panels:
-
-```sh
-export GUARDRAIL_BASE_URL=http://127.0.0.1:8876
-export DOCS_PASSWORD="$(.venv/bin/python -m app.local_secrets demo-password)"
-node scripts/capture_guardrail_screenshots.cjs
-```
-
-Stop the fixture server after capture. Restart it before each regeneration so
-the database is fresh and the audit filter shows only the intended successful
-run. The capture script logs in, uploads the synthetic CSV, saves source-bound
-decisions, submits runs, opens panels through their normal controls, and writes
-the eleven JPEGs plus the manifest and audit payload. It uses a 1440 × 1100
-viewport at device scale 1 and JPEG quality 95.
-
-After regeneration, inspect every image at full size, compare its selected
-controls and visible outcomes with its story caption, and run the documentation
-checks. If fixture columns, totals, or UI wording change, update both the guide
-and story reading guides in the same change.
+The historical capture generator and its old Hedron build dependencies have been removed. Use
+`make browser-check` to exercise the current React desktop workflows against an isolated synthetic
+demo server. That suite validates current interactions but does not regenerate these historical
+images. The old images should be regenerated only from a matching pre-cutover source revision.

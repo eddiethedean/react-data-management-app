@@ -1,6 +1,10 @@
 # User feedback and troubleshooting upgrade plan
 
-Status: implemented locally. Reviewed against the local codebase on 2026-09-24. Scope: sign-in and account
+> **Historical UI implementation plan.** The product behavior and observability contracts in this
+> document remain useful, but its Hedron/HTMX presenter and fragment examples describe the retired
+> interface. Current browser code is in `frontend/src/`, with the same-origin API in `app/api/`.
+
+Status: initial implementation completed locally on 2026-09-24. Scope: sign-in and account
 access, connection configuration and testing, pipeline authoring and execution, request/run
 diagnostics, tests, and operator documentation.
 

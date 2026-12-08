@@ -17,9 +17,9 @@ the work you need to do, then use the maintainer guide for the detailed rules.
 | Change authentication or secrets | [Authentication modes](auth-modes.md) | [Security gate](../SECURITY.md), [Configuration reference](configuration.md) |
 | Change the database schema | [Migration guide](../migrations/README.md) | [Deployment guide](deploy.md), [Troubleshooting](troubleshooting.md) |
 | Operate or recover transfers | [Pipeline runbook](runbooks/pipeline-worker.md) | [Data pipeline lifecycle](data-pipelines.md), [Troubleshooting](troubleshooting.md) |
-| Promote an existing user to administrator | [Administrator promotion epic](stories/administrator-promotion-epic.md) | [Promotion story](stories/administrator-promotion-promote-existing-user.md), [user guide](user-guide.md#make-an-existing-user-an-administrator) |
+| Promote an existing user to administrator | [Current user guide](user-guide.md#make-an-existing-user-an-administrator) | [Promotion story and acceptance history](stories/administrator-promotion-promote-existing-user.md), [implementation record](plans/administrator-promotion.md) |
 | Check data connections from Posit Connect | [Live diagnostics epic](stories/live-deployment-diagnostics-epic.md) | [Admin connection checks](stories/live-deployment-diagnostics-admin-access-and-live-connection-checks.md), [CDO-5037 / LD-2 durable execution](stories/live-deployment-diagnostics-durable-execution.md), [CDO-5042 / LD-3 scratch resources](stories/live-deployment-diagnostics-scratch-resources.md), [CDO-5047 / LD-4 support report](stories/live-deployment-diagnostics-support-report.md), [CDO-5054 / LD-5 PostgreSQL smoke transfer](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md), [LD-6 route matrix](stories/live-deployment-diagnostics-route-and-write-mode-coverage.md), [implementation plan](plans/live-deployment-diagnostics.md) |
-| Understand the Hedron integration | [Hedron guide](hedron.md) | [Stability contract](api/STABILITY.md), [Upgrade guide](guides/upgrade.md) |
+| Review the current browser UI contract | [Maintainer guide](maintainer-guide.md#ui-routes-and-interactions) | [Stability contract](api/STABILITY.md), [React migration record](plans/react-frontend-migration.md) |
 | Review the current desktop UI | [Screenshot gallery](screenshots/README.md) | [User guide](user-guide.md), [Guardrail screenshots](screenshots/stories/README.md) |
 | Review roadmap or release history | [Plans index](plans/README.md) | [Release index](releases/README.md), [Changelog](../CHANGELOG.md) |
 
@@ -29,7 +29,7 @@ The application is intentionally layered. Follow the existing owner of a rule be
 one:
 
 ```text
-app/main.py and app/ui/                 FastAPI wiring, React shell, and mount resolution
+app/main.py, app/api/, and app/ui/      FastAPI wiring, internal JSON routes, React shell, and mount resolution
         │
         ▼
 app/application/                        use-case boundaries and ports
@@ -55,7 +55,7 @@ The most useful source-of-truth locations are:
 | Provider capabilities and registration | `app/connectors/registry.py` | `tests/test_connector_registry.py`, `tests/test_connectors_domain.py` |
 | Pipeline policy and lifecycle | `app/domain/pipelines/`, `app/services/pipeline_state.py` | `tests/test_pipeline_lifecycle.py`, `tests/test_pipelines.py` |
 | Pipeline execution and recovery | `app/services/pipeline_tasks.py`, `app/worker.py`, `app/services/transfer_engine.py` | `tests/test_pipeline_tasks.py`, `tests/test_transfer_engine.py` |
-| UI interaction contracts | `app/ui/regions.py`, `app/ui/interactions.py`, `app/ui/routes/` | `tests/test_ui_shell.py`, `tests/test_ui_interactions.py` |
+| Browser UI and API contracts | `frontend/src/main.tsx`, `frontend/src/api.ts`, `app/ui/react_shell.py`, `app/api/__init__.py` | `tests/test_react_migration.py`, `tests/e2e/test_desktop_browser.py` |
 | Database shape and upgrade path | `app/models.py`, `migrations/versions/` | `tests/test_schema_defaults.py`, `tests/test_integration_system.py` |
 
 ## Fast feedback and full verification
@@ -88,25 +88,24 @@ are documented in the [maintainer guide](maintainer-guide.md#testing-and-ci).
 
 ## Current UI and provider baseline
 
-The screenshot gallery retains the November 16, 2026 CSIO-branded desktop baseline for unchanged
-screens and dated evidence. The administrator Diagnostics, Connections and Audit log views have
-been refreshed separately for the current build, alongside LD-4 report, LD-5 smoke and LD-6 route-matrix captures.
-The gallery distinguishes capture dates and build versions per artifact. The four-provider offline
-demo, native Hedron transfer panel and light/dark views do not establish live provider acceptance.
-Databricks connections and compute controls default to
-enabled; live transfers require explicit metadata visibility verification. See the
-[operator guide](providers/databricks.md). Historical release and QA evidence keeps
-its original dates and test results.
+The [current React captures](screenshots/README.md#current-react-captures) show the sign-in,
+Pipelines, Team, Audit log, and Diagnostics screens in both color modes. Earlier Folio captures and
+the guardrail story gallery document the retired Hedron/HTMX interface and remain historical
+evidence. Demo screenshots use synthetic local data and do not establish live provider acceptance.
+Databricks connections and compute controls default to enabled; live transfers require explicit
+metadata visibility verification. See the [operator guide](providers/databricks.md). Historical
+release and QA evidence keeps its original dates and test results.
 
 ## Current documentation baseline
 
 Active user, provider, architecture, deployment, configuration, maintainer, migration, and security
-guides were reviewed on **October 27, 2026** against `dfb6cd7` on `main` (package `271026.0`).
-That dated implementation review remains historical. The current configuration reference includes all
-100 `Settings` fields, including diagnostic scratch approvals and retention. Current documentation
-also covers LD-1–LD-6. Released LD-5 passed CI; the working-tree LD-6 changes are local
-evidence until pushed and run in CI. NIPR operator acceptance remains separate. Screenshot dates, prior audit/test counts, and proposed scope remain historical evidence;
-a documentation refresh does not approve a production deployment or close the Databricks live release gates.
+guides were reviewed on **December 8, 2026** against `8dcf84d` on `main` (package `021226.2`).
+This review includes the React frontend cutover and desktop parity follow-up. The configuration
+reference includes all `Settings` fields, including diagnostic scratch approvals and retention.
+Current documentation also covers LD-1–LD-6. NIPR operator acceptance and Databricks live release
+gates remain separate. Screenshot dates, prior audit/test counts, and proposed scope remain
+historical evidence; a documentation refresh does not approve a production deployment or close live
+provider acceptance gates.
 
 The latest implementation contracts are documented with their owning evidence:
 

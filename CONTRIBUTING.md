@@ -1,7 +1,7 @@
 # Contributing
 
 Thanks for contributing to Data Mover (Python package `access-registry`; repository
-`user-token-management-app`).
+`react-data-management-app`).
 
 ## Development setup
 
