@@ -56,10 +56,25 @@ def test_connect_deployment_has_direct_publish_safeguards() -> None:
         assert f"-E {setting}" in deploy
 
     assert "git archive HEAD app migrations alembic.ini requirements.txt" in deploy
-    assert deploy.count('"$bundle_dir/manifest.json"') == 3
     assert '--python "$(command -v python)"' in deploy
     assert '--title "Data Mover" --new --no-verify' in deploy
-    assert "--guid YOUR_EXISTING_CONTENT_GUID --no-verify" in deploy
     assert "Review the printed file list before publishing." in deploy
     assert "deployment/spool/.keep" in deploy
     assert "No separate worker, email service, janitor, cookie proxy, or Nginx rule" in deploy
+
+
+def test_connect_redeploy_verifies_by_default_and_has_a_guarded_fallback() -> None:
+    deploy = DEPLOY_DOC.read_text(encoding="utf-8")
+    redeploy = deploy.split("### Redeploy on Connect\n", 1)[1].split("\n#### ", 1)[0]
+    fallback = deploy.split("#### Redeploy with manual verification\n", 1)[1].split("\n#### ", 1)[0]
+
+    assert "--guid YOUR_EXISTING_CONTENT_GUID" in redeploy
+    assert '"$bundle_dir/manifest.json"' in redeploy
+    assert "--no-verify" not in redeploy
+    assert (
+        fallback.index("(#limit-access-during-maintenance)")
+        < fallback.index("--guid YOUR_EXISTING_CONTENT_GUID --no-verify")
+        < fallback.index("(#verify-the-active-bundle)")
+        < fallback.index("restore the recorded sharing settings")
+    )
+    assert "(#roll-back-a-connect-redeploy)" in fallback

@@ -176,25 +176,90 @@ This also works when Connect's draft URL fails the CLI startup check.
 
 1. In the checkout of the new commit, activate the Python environment and
    [prepare and inspect the bundle](#prepare-and-inspect-a-connect-bundle). Copy the existing
-   content GUID from Connect's **Info** tab.
+   content GUID from Connect's content information. In **Settings → Source → Active Bundle**,
+   note the ID of the last verified bundle for rollback.
 2. For a schema change, follow [Run a schema-changing update](#update-a-running-deployment).
    Before every publish, verify with the deployed database settings that
    `python -m app schema-status` reports **Current** equal to **Head**.
+   On a Connect server without draft support, [limit access](#limit-access-during-maintenance)
+   and [drain work](#pause-submissions-and-drain-work) before publishing.
 3. If you locked the content, unlock it immediately before publishing. Publish the reviewed
    manifest to the existing GUID to preserve the content's settings and secrets.
 
 ```bash
 rsconnect deploy manifest \
-  --name my-connect --guid YOUR_EXISTING_CONTENT_GUID --no-verify \
+  --name my-connect --guid YOUR_EXISTING_CONTENT_GUID \
   "$bundle_dir/manifest.json"
 ```
 
-Repeat [the verification in step 4](#4-set-access-and-verify) and reopen an existing run. Bring
-other app processes back with the matching release, then [resume submissions](#resume-submissions)
-if you paused them.
+The CLI checks that the app starts. On Connect servers that support draft verification, the CLI
+runs that check before activation. If the draft URL is known to fail for your deployment, use
+[manual verification](#redeploy-with-manual-verification). Investigate any actual startup error
+in the content logs before proceeding.
+
+[Verify the active bundle](#verify-the-active-bundle) before ending maintenance. After the checks
+pass, restart any stopped app processes with the matching release. [Resume submissions](#resume-submissions)
+if you paused them and restore the sharing settings if you changed them. If an activated bundle
+fails the checks, [roll back](#roll-back-a-connect-redeploy).
+
 To change configuration, edit the content environment in Connect and restart it. If you pass a
 replacement with `-E`, Connect applies it before uploading the bundle, even if the publish fails.
 [Posit's CLI environment settings](https://docs.posit.co/connect/user/publishing-cli/#environment-variables).
+
+#### Verify the active bundle
+
+In a fresh browser session, open the mounted content URL and sign in to Data Mover. Confirm
+`/health` returns `{"status":"ok"}` and `/ready` returns `{"status":"ready"}`. Reopen an existing
+run and use **Test connection** on an approved saved connection.
+
+#### Limit access during maintenance
+
+In the content's **Settings → Access**, record the current sharing setting and user and group
+grants, including reviewer and collaborator roles. Select **Specific users or groups** and keep
+access only for the operators doing the update. From a separate browser session signed in as a
+regular viewer, confirm the mounted URL denies access. If the content was public, also check as
+a signed-out visitor. Continue after confirming that viewer access is blocked. Keep these
+restrictions in place through verification or rollback.
+[Posit Connect sharing settings](https://docs.posit.co/connect/user/content-settings/#sharing-settings).
+
+#### Redeploy with manual verification
+
+Use this path when your Connect server's draft URL is known to fail the CLI probe for a working app.
+
+1. Schedule a maintenance window. [Limit access](#limit-access-during-maintenance) and
+   [pause submissions and drain work](#pause-submissions-and-drain-work) if you have not already
+   done so. Keep the previous verified bundle available in Connect.
+2. If the content is locked, unlock it just before publishing with the operator-only sharing
+   settings still in place. Publish the reviewed manifest to the existing GUID and activate it
+   for browser verification.
+
+   ```bash
+   rsconnect deploy manifest \
+     --name my-connect --guid YOUR_EXISTING_CONTENT_GUID --no-verify \
+     "$bundle_dir/manifest.json"
+   ```
+
+3. [Verify the active bundle](#verify-the-active-bundle). If the checks pass, restart any other
+   app processes with the matching release, [resume submissions](#resume-submissions), and
+   restore the recorded sharing settings. If a check fails, keep viewer access restricted and
+   [roll back](#roll-back-a-connect-redeploy).
+
+#### Roll back a Connect redeploy
+
+1. [Limit access](#limit-access-during-maintenance) if viewers still have access. If submissions
+   are open, pause them with `python -m app submissions pause` using the release that matches
+   the deployed database schema.
+2. If the schema changed, lock the content, stop other app processes sharing the database,
+   and [restore the pre-update backup](../migrations/README.md). Confirm
+   `python -m app schema-status` reports **Current** equal to **Head** from the previous release
+   before unlocking.
+3. With viewer access still restricted, unlock the content if needed and restore any content
+   environment settings changed during the update. In **Settings → Source → Active Bundle →
+   View all bundles**, select the last verified bundle and choose **Activate**.
+   [Posit Connect bundle activation](https://docs.posit.co/connect/user/content-bundles/#changing-an-active-bundle).
+4. [Verify the restored bundle](#verify-the-active-bundle) at the mounted URL. Once it passes,
+   restart any other app processes with the restored release, [resume submissions](#resume-submissions),
+   and restore the recorded sharing settings.
 
 ## Operator reference
 
@@ -255,16 +320,8 @@ SECRETS
 
 ### Run a schema-changing update
 
-Schedule a maintenance window. With the current release and its deployed database settings,
-pause submissions, then check the queue.
-
-```bash
-python -m app submissions pause
-python -m app submissions status
-```
-
-1. Wait for zero queued or active transfers and zero active diagnostic suites. Review any
-   reconciliation and cleanup holds.
+1. Schedule a maintenance window. [Limit access](#limit-access-during-maintenance) and
+   [pause submissions and drain work](#pause-submissions-and-drain-work).
 2. In Connect, lock the content from **General → Danger Zone**. Confirm its processes have
    stopped. Stop any other Data Mover processes that share the database, including Workbench
    sessions. Keep them stopped through migration.
@@ -273,8 +330,19 @@ python -m app submissions status
    `python -m app migrate && python -m app schema-status` with the deployed database settings.
    Confirm **Current** equals **Head** before unlocking anything.
 4. Return to [Redeploy on Connect](#redeployment-preserve-existing-secrets) with the content
-   locked. Keep the maintenance window open through verification. If rollback is needed, use the
-   previous verified bundle and follow the [database rollback guidance](../migrations/README.md).
+   locked and viewer access restricted. Keep the maintenance window open through verification.
+
+#### Pause submissions and drain work
+
+Run these commands with the current release and its deployed database settings.
+
+```bash
+python -m app submissions pause
+python -m app submissions status
+```
+
+Wait for zero queued or active transfers and zero active diagnostic suites. Review any
+reconciliation and cleanup holds before switching bundles.
 
 #### Resume submissions
 
