@@ -183,7 +183,7 @@ publishing host cannot reach the content URL, then verify from a browser with ac
    `python -m app migrate` from the new checkout. Before every publish, confirm that
    `python -m app schema-status` reports **Current** equal to **Head** using the deployment's
    database settings.
-   [Migration guide](../migrations/README.md) · [Pause and resume procedure](#switch-the-frontend).
+   [Migration guide](../migrations/README.md) · [Pause and resume procedure](#update-a-running-deployment).
 3. Publish to the existing GUID. This command preserves the content's saved settings and secrets.
 
 ```bash
@@ -221,9 +221,9 @@ print("API_TOKEN_ACTIVE_KEY_ID=production-v1")
 SECRETS
 ```
 
-### Switch the frontend
+### Update a running deployment
 
-Use this procedure when a rollout needs the transfer queue drained. Run the commands with the
+Use this procedure before maintenance that requires the transfer queue to drain. Run the commands with the
 deployed database settings.
 
 ```bash
@@ -245,7 +245,7 @@ python -m app submissions resume
 
 - PostgreSQL queue notifications require a direct or session-pooled connection and one extra
   persistent database connection per app process. If notifications are unavailable, the app falls
-  back to `PIPELINE_BACKGROUND_POLL_SECONDS` (default 60). Review an older `=2` override during rollout.
+  back to `PIPELINE_BACKGROUND_POLL_SECONDS` (default 60).
   [Database audit volume runbook](runbooks/pipeline-worker.md#database-audit-volume).
 - MSS, MCS-COP, and PostgreSQL can each be used as a source or destination. CSV is source-only.
   PostgreSQL, MSS, and MCS-COP writes default to enabled. Set the corresponding writer override
@@ -263,10 +263,10 @@ Readiness works with the administrator's saved connections. Scratch transfers ad
 operator approval for dedicated test targets. Configure the approval before restarting Connect,
 then follow the relevant procedure.
 
-- [CSV to PostgreSQL smoke test](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md)
+- [CSV to PostgreSQL smoke test](runbooks/diagnostics.md#verify-the-csv-to-postgresql-smoke-transfer)
   and [scratch configuration](configuration.md#configure-the-postgresql-smoke-transfer). Verify
   all six rows, typed readback, and cleanup.
-- [Route and write mode matrix](stories/live-deployment-diagnostics-route-and-write-mode-coverage.md)
+- [Route and write mode matrix](runbooks/diagnostics.md#verify-routes-and-write-policies)
   and [matrix configuration](configuration.md#configure-route-and-write-mode-diagnostics).
   Start with CSV fan-out or a small subset and record which cases passed readback and cleanup.
 

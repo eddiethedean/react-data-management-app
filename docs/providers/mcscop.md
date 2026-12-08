@@ -29,7 +29,7 @@ access. Catalog inspection lists the configured dataset and branch.
 
 Same Foundry object model as MSS: dataset RID, branch, and source file path(s) or destination
 filename. The RID may come from the credential, a saved route, or a dataset the signed-in user
-creates in an authorized Foundry folder through the Pipeline page.
+creates in an authorized Foundry folder from **Pipelines**.
 
 ## Read contract
 

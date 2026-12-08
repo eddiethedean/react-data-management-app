@@ -25,4 +25,4 @@ full-page navigation. The same endpoint also works as a normal HTML form POST.
 - Validation runs on the server and the response is an accessible Hedron `Alert`.
 - The pattern is intentionally small; add persistence and CSRF before adapting it to real data.
 
-See [the workshop guide](../../docs/plans/ade-no-node-workshop.md) for exercises.
+See the [workshop exercises](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/ade-no-node-workshop.md).

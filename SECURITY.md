@@ -36,7 +36,7 @@ scan the complete extracted source for supported SSN patterns, and enforce saved
 decisions before destination staging (SD-27). The gated Databricks connector adds owner-bound
 Unity Catalog metadata review, durable compute startup, and staged Delta publication with recovery.
 Its [provider controls](docs/providers/databricks.md) and
-[live acceptance requirements](docs/plans/databricks-acceptance.md) apply independently of local
+[live acceptance requirements](docs/providers/databricks.md#acceptance-and-release-checklist) apply independently of local
 simulation results. The local `make demo` launcher enables an offline Databricks adapter and fake
 credentials; no remote calls or compute startup occur, and real-mode metadata verification and
 release gates remain in force.
@@ -205,30 +205,6 @@ asserted beyond Data Mover's local input-shape validation because no provider sp
 or relied upon. The application treats stored values as opaque high-value credentials. This review
 is an engineering evidence check, not a penetration test,
 cryptographic-module validation, SSP assessment, or authorization to operate.
-
-The 2026-10-27 documentation review checked the current authentication, credential, migration,
-configuration, transfer-integrity, and retention contracts against source and regression tests.
-It includes credential-generation guards for Foundry dataset creation, revision-preserving health
-updates, PostgreSQL timestamp/precision checks, CSV parser parity, and retained Databricks recovery
-evidence. See the [documentation review scope](docs/README.md#current-documentation-baseline).
-This refresh does not establish a new full release gate or deployment security assessment.
-
-A reference spot check on 2026-10-27 confirmed the linked
-[SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html),
-[SP 800-53 Rev. 5 / Release 5.2.0 notice](https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/final),
-[SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final), and
-[OWASP Secrets Management](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html)
-sources. NIST's SP 800-38D page still identifies a planned revision; this record cites the published
-final guidance. Other references retain their individually recorded review scope.
-
-The earlier 2026-10-13 review checked the `071026.0` / `849a583` implementation baseline, including
-guardrail enforcement and disclosure boundaries, current migrations, password/reset invalidation,
-production configuration, and SMTP transport. The focused verification run passed **233 tests**
-across documentation/deployment guidance, guardrail domain and HTTP acceptance, transfer/run
-state, Foundry HTTP contracts, user catalogs, PostgreSQL destinations, authentication security,
-mailer/email configuration, and schema defaults. This was an isolated local test run, not a new
-full release gate or live Foundry/Posit deployment assessment. Earlier external references retain
-their original review scope unless a later recheck is explicitly recorded below.
 
 ## Assurance boundary
 
@@ -966,23 +942,11 @@ eavesdropping, injection, and replay.
 
 **Status:** Versioned schema control implemented; production operation is a deployment control.
 
-**Decision:** Ordered Alembic revisions create the account/session/credential baseline and the
-catalog, connection-readiness, pipeline, reconciliation, metric-provenance, and sensitive-data
-review schemas. Revisions 0022–0023 add durable Databricks compute/publication and startup-deferral
-state; 0024–0025 add then remove BCC storage; 0026 adds advisory token-expiry metadata; 0027 adds
-PostgreSQL queue notifications. Subsequent revisions 0028–0031 add owner-scoped diagnostic history,
-durable suite and scratch tracking, destination identity and approved previews. The working-tree head
-`0032_diag_run_origin` preserves administrator-only diagnostic child authorization after suite
-retention. See the [schema migration guide](migrations/README.md) for the current revision table.
-This implementation update does not supersede the historical security review's dated acceptance evidence.
-Migration 0021 adds saved guardrail actions and run findings and strips legacy cell examples from recognized
-persisted run-schema manifests and schema-cache payloads. This scrub does not sanitize historical
-backups, raw CSV uploads, or external logs; their retention and disposal remain deployment controls.
-Application startup verifies the current revision and refuses to serve a stale or unversioned schema;
-`python -m app migrate` is an explicit release action. Legacy `create_all()` databases require the
-explicit `--adopt-existing` path, which verifies known table/column shapes before stamping and
-upgrading. Administrator bootstrap is a separate `create-admin` command and is never migration
-data. The production core dependency set includes the `psycopg` PostgreSQL driver; deployment still
+**Decision:** Alembic manages the database schema. The current head is
+`0033_diag_matrix_plan`. Run `python -m app migrate` as a release step before starting the app.
+Startup requires the database to be at head. Create the initial administrator separately with
+`create-admin`. Use the [schema migration guide](migrations/README.md) for the operator workflow.
+The production core dependency set includes the `psycopg` PostgreSQL driver; deployment still
 requires an approved managed or operated PostgreSQL database, backup, migration, encryption, access-control,
 monitoring, and recovery process.
 
@@ -1132,9 +1096,8 @@ receive those values as in-process mappings; this is trusted application code, n
 sandbox. Foundry hosts must be on the operator allowlist, registered source/destination capabilities
 must permit the route, same-system source/destination objects must not overlap, and real-mode writers
 must remain enabled by operator policy. The local `seed-demo-connections` helper uses reserved `.demo.invalid`
-hosts and explicit fake values. It creates missing bundles, repairs recognized legacy demo bundles,
-revalidates stale current demo bundles, preserves unknown or real bundles, and refuses to run when
-`APP_ENV=production` or `DATA_MOVER_MODE=real`.
+hosts and synthetic values. The default seed checks the seeded connections and preserves unknown
+or real bundles. The command is disabled when `APP_ENV=production` or `DATA_MOVER_MODE=real`.
 
 Real transfer execution also uses server-reloaded, owner-scoped pipeline snapshots, an idempotency
 token when supplied by the browser, a single lease token for task ownership, independent-session
@@ -1323,7 +1286,7 @@ The Databricks implementation adds fail-closed catalog/schema/table/column/tag c
 connection/object/policy-bound source and destination reviews. Its metadata-visibility attestation
 defaults to false; live transfer and writer prerequisites are independent of local test success.
 See the [provider guide](docs/providers/databricks.md#metadata-policy-and-review) and
-[acceptance ledger](docs/plans/databricks-acceptance.md) for the current scope and remaining live
+[acceptance requirements](docs/providers/databricks.md#acceptance-and-release-checklist) for the current scope and remaining live
 evidence. This extends the implemented guardrail paths without establishing a live support claim.
 
 **Decision:** MSS/MCS-COP source inspection reads Foundry schema custom metadata and paginated
@@ -1414,10 +1377,8 @@ backups with approved encryption, access, cleanup, and retention controls.
   protected keys, transaction rollback, and safe errors. `app/services/pipeline_runs.py` and
   `tests/test_pipeline_runs.py` cover durable reviews and terminal outcomes. Migration
   `0021_sensitive_data_guardrails` and `tests/test_schema_defaults.py` cover legacy-example removal.
-- The [acceptance audit](docs/plans/open-guardrail-issue-acceptance.md) indexes the implementation
-  and evidence for issues #104–#131. Its October 6 validation and synthetic screenshots are historical
-  repository evidence, not proof of live-provider or production readiness. Operational handling is
-  in the [pipeline runtime runbook](docs/runbooks/pipeline-worker.md).
+- Review the [source review workflow](docs/user-guide.md#choose-the-source) and the
+  [pipeline runtime runbook](docs/runbooks/pipeline-worker.md) for operational handling.
 - [OWASP Logging, Data to Exclude](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude)
   supports excluding sensitive personal data and keys from logs.
   [OWASP Cryptographic Storage](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html#architectural-design)
@@ -1427,9 +1388,7 @@ backups with approved encryption, access, cleanup, and retention controls.
 
 ## Reference index
 
-These are the primary or recognized industry sources actually consulted for this record. Items 24
-and 46 relate to pre-React UI decisions and are retained as historical references; they are not
-current runtime dependencies.
+These are the primary or recognized industry sources consulted for this record.
 
 1. [NIST SP 800-63-4, Digital Identity Guidelines](https://pages.nist.gov/800-63-4/sp800-63.html)
 2. [NIST SP 800-63A-4, Identity Proofing and Enrollment](https://pages.nist.gov/800-63-4/sp800-63a.html)
@@ -1454,37 +1413,35 @@ current runtime dependencies.
 21. [Posit Connect FastAPI documentation](https://docs.posit.co/connect/user/fastapi/)
 22. [Posit Workbench FastAPI proxy documentation](https://docs.posit.co/ide/server-pro/user/vs-code/guide/proxying-web-servers.html#fastapi)
 23. [FastAPI Frontend documentation](https://fastapi.tiangolo.com/tutorial/frontend/)
-24. [Hedron](https://github.com/eddiethedean/hedron)
-25. [Alembic Tutorial](https://alembic.sqlalchemy.org/en/latest/tutorial.html)
-26. [Playwright Python, Browsers](https://playwright.dev/python/docs/browsers)
-27. [Playwright Python, Continuous Integration](https://playwright.dev/python/docs/ci)
-28. [RFC 7239, Forwarded HTTP Extension](https://www.rfc-editor.org/rfc/rfc7239.html)
-29. [RFC 9110, HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html)
-30. [OWASP Server-Side Request Forgery Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
-31. [OWASP Web Security Testing Guide, Cookie Attributes](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/06-Session_Management_Testing/02-Testing_for_Cookies_Attributes)
-32. [OWASP Web Security Testing Guide, Logout Functionality](https://owasp.org/www-project-web-security-testing-guide/stable/4-Web_Application_Security_Testing/06-Session_Management_Testing/06-Testing_for_Logout_Functionality)
-33. [Playwright Python, BrowserContext](https://playwright.dev/python/docs/api/class-browsercontext)
-34. [NIST SP 800-38D, Galois/Counter Mode](https://csrc.nist.gov/pubs/sp/800/38/d/final)
-35. [NIST SP 800-57 Part 1 Rev. 5, Key Management](https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final)
-36. [OWASP Cryptographic Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html)
-37. [GitHub Actions, Secure Use](https://docs.github.com/en/actions/reference/security/secure-use)
-38. [GitHub Actions Secrets REST API](https://docs.github.com/en/rest/actions/secrets)
-39. [GitHub Actions, OpenID Connect](https://docs.github.com/en/actions/concepts/security/openid-connect)
-40. [Posit Connect, Process Management](https://docs.posit.co/connect/admin/process-management/)
-41. [Posit Connect, Automatic API-key Provisioning](https://docs.posit.co/connect/admin/content-management/api-keys/#automatic-provisioning)
-42. [`cryptography`, Authenticated Encryption](https://cryptography.io/en/stable/hazmat/primitives/aead/)
-43. [PostgreSQL `pgcrypto`, Security Limitations](https://www.postgresql.org/docs/current/pgcrypto.html#PGCRYPTO-NOTES)
-44. [OWASP Input Validation Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html)
-45. [OWASP Content Security Policy Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html)
-46. [HTMX, `hx-indicator` CSP configuration](https://htmx.org/attributes/hx-indicator/)
-47. [Posit Connect, Reverse Proxy](https://docs.posit.co/connect/admin/proxy/)
-48. [Posit Connect, Release Notes](https://docs.posit.co/connect/news/)
-49. [Posit Workbench, Running with a Proxy](https://docs.posit.co/ide/server-pro/admin/access_and_security/running_with_a_proxy.html)
-50. [Posit Connect, `InheritSystemEnvVars`](https://docs.posit.co/connect/admin/appendix/configuration/#inherit-system-env-vars)
-51. [Posit Connect, Content Environment Variables](https://docs.posit.co/connect/user/content-settings/#environment-variables)
+24. [Alembic Tutorial](https://alembic.sqlalchemy.org/en/latest/tutorial.html)
+25. [Playwright Python, Browsers](https://playwright.dev/python/docs/browsers)
+26. [Playwright Python, Continuous Integration](https://playwright.dev/python/docs/ci)
+27. [RFC 7239, Forwarded HTTP Extension](https://www.rfc-editor.org/rfc/rfc7239.html)
+28. [RFC 9110, HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html)
+29. [OWASP Server-Side Request Forgery Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+30. [OWASP Web Security Testing Guide, Cookie Attributes](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/06-Session_Management_Testing/02-Testing_for_Cookies_Attributes)
+31. [OWASP Web Security Testing Guide, Logout Functionality](https://owasp.org/www-project-web-security-testing-guide/stable/4-Web_Application_Security_Testing/06-Session_Management_Testing/06-Testing_for_Logout_Functionality)
+32. [Playwright Python, BrowserContext](https://playwright.dev/python/docs/api/class-browsercontext)
+33. [NIST SP 800-38D, Galois/Counter Mode](https://csrc.nist.gov/pubs/sp/800/38/d/final)
+34. [NIST SP 800-57 Part 1 Rev. 5, Key Management](https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final)
+35. [OWASP Cryptographic Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html)
+36. [GitHub Actions, Secure Use](https://docs.github.com/en/actions/reference/security/secure-use)
+37. [GitHub Actions Secrets REST API](https://docs.github.com/en/rest/actions/secrets)
+38. [GitHub Actions, OpenID Connect](https://docs.github.com/en/actions/concepts/security/openid-connect)
+39. [Posit Connect, Process Management](https://docs.posit.co/connect/admin/process-management/)
+40. [Posit Connect, Automatic API-key Provisioning](https://docs.posit.co/connect/admin/content-management/api-keys/#automatic-provisioning)
+41. [`cryptography`, Authenticated Encryption](https://cryptography.io/en/stable/hazmat/primitives/aead/)
+42. [PostgreSQL `pgcrypto`, Security Limitations](https://www.postgresql.org/docs/current/pgcrypto.html#PGCRYPTO-NOTES)
+43. [OWASP Input Validation Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html)
+44. [OWASP Content Security Policy Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html)
+45. [Posit Connect, Reverse Proxy](https://docs.posit.co/connect/admin/proxy/)
+46. [Posit Connect, Release Notes](https://docs.posit.co/connect/news/)
+47. [Posit Workbench, Running with a Proxy](https://docs.posit.co/ide/server-pro/admin/access_and_security/running_with_a_proxy.html)
+48. [Posit Connect, `InheritSystemEnvVars`](https://docs.posit.co/connect/admin/appendix/configuration/#inherit-system-env-vars)
+49. [Posit Connect, Content Environment Variables](https://docs.posit.co/connect/user/content-settings/#environment-variables)
 
 
-### LD-6 route matrix authorization
+### Diagnostic route matrix authorization
 
 Migration `0033_diag_matrix_plan` persists the immutable accepted route plan and case preview
 membership. Each executable case independently binds its exact synthetic source, destination,
@@ -1495,4 +1452,4 @@ reconciliation protections. Foundry file replacement requires committed evidence
 approved unchanged sibling, while optional dataset creation uses a separate exact parent-folder
 grant and durable intent. Databricks starts only on explicitly accepted plan consent and saved
 policy under existing gates. Reserve dedicated scratch namespaces exclusively for diagnostic
-use; external writers must not target them. See the [LD-6 administrator guide](docs/stories/live-deployment-diagnostics-route-and-write-mode-coverage.md).
+use; external writers must not target them. See the [route matrix runbook](docs/runbooks/diagnostics.md#verify-routes-and-write-policies).

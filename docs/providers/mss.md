@@ -1,10 +1,7 @@
 # MSS protocol notes
 
-Status: implementation notes reviewed against `dfb6cd7` on October 27, 2026
-
 Evidence: [`app/connectors/foundry.py`](../../app/connectors/foundry.py) and
-[`tests/test_foundry_http.py`](../../tests/test_foundry_http.py). Archived transfer scripts and
-operator checks remain historical context, not the current implementation contract.
+[`tests/test_foundry_http.py`](../../tests/test_foundry_http.py).
 
 Secrets: none. Dataset RIDs, tokens, and operational hostnames from reference scripts are omitted.
 
@@ -130,19 +127,6 @@ simulator (`tests/simulators/foundry.py`). List files is schema-driven. Dataset 
 committed upload, v1 operation fallback, and the legacy preview-only fallback are FastAPI overlays
 on the same app. The Advana/Databricks REST shapes in `tests/simulators/advana.py` support archived
 credential fixtures only; they are not a product connector.
-
-## Foundry Platform SDK decision
-
-The official `foundry-platform-sdk` is a good candidate for future, wider Foundry coverage. It
-provides typed v1/v2 clients, streaming responses, timeouts, proxy configuration, and TLS verification
-with either the system trust store or a CA-bundle path. It does not negotiate API generations; the
-application still has to choose a v1 or v2 client.
-
-For this release, Data Mover keeps its small HTTP adapter. That preserves the existing host allowlist,
-redirect denial, bounded streaming, redaction, NIPR CA bootstrap, and fail-closed retry semantics while
-allowing capability detection per dataset operation. Adopt the SDK behind this adapter only after its
-wheel and dependencies are available in the NIPR package mirror and the same security and mixed-version
-contract tests pass unchanged.
 
 ## TLS
 

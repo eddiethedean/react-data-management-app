@@ -443,11 +443,11 @@
 
 All notable changes to Data Mover are documented in this file.
 
-Release-note detail is split into the [release-notes index](docs/releases/README.md), including the
-[Data Mover 0.1.0 baseline](docs/releases/data-mover-0.1.0.md), the
-[Hedron 0.60 repository note](docs/releases/data-mover-hedron-0.60.md), the
-[HTMX Framework 0.16 draft](docs/releases/hedron-0.16.0.md), and the
-[ETL Beta review](docs/releases/etl-beta-review.md).
+Release-note detail is split into the [release-notes index](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/releases/README.md), including the
+[Data Mover 0.1.0 baseline](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/releases/data-mover-0.1.0.md), the
+[Hedron 0.60 repository note](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/releases/data-mover-hedron-0.60.md), the
+[HTMX Framework 0.16 draft](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/releases/hedron-0.16.0.md), and the
+[ETL Beta review](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/releases/etl-beta-review.md).
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Product releases use `DDMMYY.X`: the first six digits are the release date and `X` increments for

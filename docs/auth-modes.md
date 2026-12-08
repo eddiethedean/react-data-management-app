@@ -10,14 +10,14 @@ mix client trust models.
 | Password recovery | Forgot-password + reset emails | Disabled in the UI; identity recovery is owned by the proxy IdP |
 | Invitation / registration | Can set an initial password | Password fields omitted; account binds to federated email |
 | Production posture | Requires documented risk acceptance (`PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED=true`) if AAL2/phishing-resistant auth is required for the data in scope | Preferred when privacy/security officials require phishing-resistant authentication |
-| When to choose | Local labs, isolated networks with accepted residual risk, or transitional cutover | Production behind Connect/gateway with CAC/MFA already approved |
+| When to choose | Local labs, isolated networks with accepted residual risk | Production behind Connect/gateway with CAC/MFA already approved |
 
 ## Production requirements (both modes)
 
 - HTTPS `PUBLIC_BASE_URL`, `COOKIE_SECURE=true`, PostgreSQL, SMTP, rate limits enabled
 - Exact `ALLOWED_EMAIL_DOMAINS`
 - High-entropy JWT / session / CSRF / connection-credential encryption secrets from an approved
-  store (`API_TOKEN_ENCRYPTION_KEYS` retains its legacy configuration name)
+  store (`API_TOKEN_ENCRYPTION_KEYS`)
 
 See the [production security gate](../SECURITY.md#production-security-gate) for the full checklist.
 

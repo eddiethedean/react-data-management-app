@@ -1,20 +1,13 @@
 # Find PostgreSQL connection details in pgAdmin
 
 Use an existing, working **pgAdmin** server registration to find the settings for
-**Connections → Credentials → PostgreSQL** in Data Mover. Obtain the password from its issuer
+**PostgreSQL** under **Connections** in Data Mover. Obtain the password from its issuer
 or your approved secret manager; saved pgAdmin access is not a password-recovery method.
 Use the database login approved for Data Mover, which may differ from your administrative login.
 
-**Reviewed October 22, 2026** against pgAdmin 4 **9.18**, the official PostgreSQL references below,
-and this app's [credential fields](../../app/services/secret_catalog.py),
-[validation](../../app/services/secret_validation.py), and
-[PostgreSQL connector](../../app/connectors/postgres.py).
-Older pgAdmin versions may arrange the same settings differently.
-
 ![Illustrated map from pgAdmin connection, database, password and SSL settings to Data Mover](../screenshots/postgres-pgadmin-credentials-map.svg)
 
-*The map is an illustration. The attributed pgAdmin images and Data Mover capture below are actual
-screenshots. Use them to locate fields, rather than copying their sample values.*
+*Use the map and the [Connections screenshot](../screenshots/react-connections.jpg) to locate fields.*
 
 PostgreSQL uses a database password, so the API-token expiry field and warnings shown for
 Foundry and Databricks do not apply. Data Mover does not inspect PostgreSQL role-password expiry.
@@ -26,7 +19,7 @@ required [runtime configuration](../configuration.md#production) before entering
 The app defaults to `demo`, which uses emulators: **Connected** in an emulated check does not
 verify remote credentials or access. The connection-check descriptions below apply to live mode.
 
-In **Connections → Status**, read the full check message. An emulated/no-network result is not
+In **Connections**, read the full check message. An emulated/no-network result is not
 a live check. After the operator changes the runtime mode, use **Test connection** again to
 replace any previously saved emulated result.
 
@@ -65,7 +58,7 @@ and [Database dialog](https://www.pgadmin.org/docs/pgadmin4/9.18/database_dialog
 
 Do not automatically copy **Maintenance database** from the server registration: it is pgAdmin's
 initial connection database and can differ from the one containing your tables. A schema such
-as `public` or `reporting` is also not a database; select the schema later in the Pipeline page.
+as `public` or `reporting` is also not a database; select the schema later in **Pipelines**.
 
 The **Login/Group Roles** node can help confirm the approved login's name and whether it can log in.
 It also contains roles without login rights; do not choose an arbitrary role from that list.
@@ -140,7 +133,7 @@ by this connector.
 
 ## 5. Fill in Data Mover and test
 
-Open **Connections → Credentials → PostgreSQL**:
+On the **PostgreSQL** card in **Connections**, choose **Set up connection** or **Edit credentials**.
 
 | Data Mover field | Value |
 | --- | --- |
@@ -153,7 +146,7 @@ Open **Connections → Credentials → PostgreSQL**:
 | **Connect timeout (seconds)** | Optional; form default `10`. Accepted range is `1`–`60`; pgAdmin's `0`/unlimited value is not accepted. |
 | **Application name** | Optional; default `data-mover`, used to identify the client session |
 
-Choose **Save and test connection** for the first save, or **Save changes** when editing saved credentials, then check **Connections → Status**. For an unchanged credential bundle, use
+Choose **Save connection** for the first save, or **Save changes** when editing saved credentials, then check **Connections**. For an unchanged credential bundle, use
 **Test connection** to force a fresh check. In live mode, the connector opens a database connection,
 runs `SELECT 1` and an identity query, and reports the database and effective user. It does not
 create a table or test all transfer privileges. Confirm the reported database/user is the expected
@@ -161,12 +154,6 @@ one before selecting a schema and table in Pipeline.
 
 <details>
 <summary>View the actual Data Mover PostgreSQL credential form</summary>
-
-![Actual Data Mover credential screen, with the PostgreSQL form below the Foundry cards](../screenshots/connection-credentials.jpg)
-
-*December 2, 2026 offline-demo capture, version `021226.0`, with synthetic credentials.
-See the [capture gallery and manifest](../screenshots/README.md). This is a form-layout reference,
-not evidence of a live PostgreSQL login.*
 
 </details>
 

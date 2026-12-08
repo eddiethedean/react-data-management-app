@@ -4,7 +4,7 @@
 A self-hosted data-movement application with reusable pipelines, durable in-process runs, and
 encrypted per-user credentials for MSS, MCS-COP, PostgreSQL, and enabled Databricks connections.
 
-**Does Data Mover move real data today?**
+**When does Data Mover contact remote systems?**
 In `DATA_MOVER_MODE=demo`, connectors are fake and stay on this host. In `DATA_MOVER_MODE=real`, the
 app's in-process background runtime performs live transfers. CSV uploads and saved pipeline
 definitions are always real data in Data Mover's database.
@@ -22,16 +22,16 @@ Same-system copies are supported when the source and destination objects differ.
 an exact PostgreSQL table-to-itself route and Foundry outputs that overlap their selected source
 files, including `all_supported` routes targeting the same dataset.
 
-**Why is a connection missing from the Pipeline page?**
-Pipeline normally lists remote connections whose latest validation is **Connected**. An MSS or
+**Why is a connection missing from Pipelines?**
+The route designer lists remote connections whose latest validation is **Connected**. An MSS or
 MCS-COP connection with no default dataset may also appear as **Untested** so it can create its first
 dataset; other route actions remain unavailable until creation succeeds. Add or change the
-connection under **Connections → Credentials** to test it automatically, then review the result
-under **Connections → Status**. Use **Test connection** there to retry without changing credentials.
+connection on its provider card in **Connections** to test it automatically. Review the
+result on the same card. **Test connection** runs a fresh check.
 
 **Can Data Mover create a new Foundry destination?**
-Yes. Choose MSS or MCS-COP as the pipeline destination and expand **Create Foundry dataset**. Supply
-an authorized parent folder RID and a name; Data Mover calls Foundry's dataset-create API, retains
+Yes. Choose MSS or MCS-COP as the pipeline destination and expand **Create a Foundry dataset**. Supply
+an authorized parent folder RID and a name. Data Mover calls Foundry's dataset-create API, retains
 the returned RID for your account, and selects it for the pipeline. The token needs create permission
 in that folder. This creates a dataset, not an Ontology object type.
 If the connection is replaced or deleted during the request, its old result is discarded locally.
@@ -48,7 +48,8 @@ No. Data Mover encrypts complete credential bundles at rest and provides field-s
 plaintext reveal. Masked placeholders indicate saved values; leave them blank to retain them. Deleting Data Mover's copy does not revoke the credential at its provider.
 
 **What does connection “Connected” mean?**
-In real mode, the latest live PostgreSQL or Foundry health check succeeded. In demo mode it means
+In real mode, the latest provider connection check succeeded. Databricks SQL readiness has a
+separate status. In demo mode it means
 only that the saved fields are ready for the process-local emulator; the message explicitly says no
 network request occurred. Demo status never proves that a hostname is reachable or a credential is
 valid. A Foundry health check without a default dataset RID remains **Untested**; a successful
@@ -66,28 +67,22 @@ explicit metadata visibility verification; the default writer follows all prereq
 Writes require a configured private staging schema, and automatic startup requires owner consent.
 Live release, the provider contract, and release evidence remain open. Read the
 [operator guide](providers/databricks.md) and
-[Databricks acceptance ledger](plans/databricks-acceptance.md). Advana and MongoDB are not current
-product connections; archived transfer notes describe legacy integrations.
+[Databricks acceptance requirements](providers/databricks.md#acceptance-and-release-checklist).
 
 **How can an administrator test the actual Posit Connect deployment?**
 
-Open **Admin → Diagnostics** and choose **Run connection checks**. Results use the administrator's
-own saved connections and the deployment's network environment; Databricks may start compute when
-authorized and wait for readiness. Reopen the finished run to copy or download the sanitized
-support report. With an operator-approved PostgreSQL scratch mapping, LD-5 also allows the fixed
-six-row CSV-to-new-table smoke transfer with independent readback and cleanup. A demo result or
-passing connection check does not prove live transfer acceptance. See the
-[diagnostics epic](stories/live-deployment-diagnostics-epic.md) and
-[smoke transfer guide](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md).
-
-For broader diagnostic transfer coverage, see the [LD-6 route matrix guide](stories/live-deployment-diagnostics-route-and-write-mode-coverage.md).
+Open **Diagnostics** and choose **Start readiness suite**. The suite uses your saved
+connections from the deployment runtime. It can start Databricks compute if you have allowed it.
+In **Recent runs**, open the suite to see the results and export a support report. With approved
+scratch resources, administrators can also run a PostgreSQL smoke transfer or test a matrix of
+routes and write policies. See the [diagnostics runbook](runbooks/diagnostics.md).
 
 **Is there a public REST or OpenAPI API?**  
 No. The product surface is a React UI over FastAPI cookie sessions. Do not expect bearer-token
 resource APIs from this repository.
 
 **Why do the repo, package, and product names differ?**  
-The GitHub repository is `user-token-management-app`. The installable package and CLI are
+The GitHub repository is `react-data-management-app`. The installable package and CLI are
 `access-registry`. The product name in the UI is Data Mover.
 
 **Which Python version do I need?**  
@@ -100,7 +95,7 @@ limits and inference rules are in the [user guide](user-guide.md#upload-and-insp
 
 **Can I save and rerun a pipeline?**
 Yes. Name the configured route and select **Save pipeline**. Saved definitions are private to their
-owner. **Run transfer** enqueues a durable run; retry creates a new run from the saved definition.
+owner. **Run** enqueues a durable run; retry creates a new run from the saved definition.
 
 **How do I start a demo with every connection ready?**
 Run `make demo`. It creates the printed local administrator, seeds four encrypted but deliberately

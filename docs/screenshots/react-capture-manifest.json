@@ -1,75 +1,90 @@
 {
   "captured_at": "2026-12-08",
-  "source_revision": "8dcf84d",
-  "application_version": "021226.2",
-  "browser": "Chromium via Playwright Python",
+  "application_revision": "7771ee83e9c683f93e78ca228a1689bff7fbecd4",
   "viewport": {
     "width": 1440,
-    "height": 1000,
-    "device_scale_factor": 1
+    "height": 1000
   },
-  "capture": "full-page JPEG, quality 92, reduced motion enabled",
-  "fixture": "Disposable SQLite database and synthetic admin account; demo provider emulators only.",
+  "browser": "Chromium",
+  "fixture": "Disposable make demo database and sample CSV",
   "screenshots": [
     {
       "file": "react-login.jpg",
       "route": "/login",
       "theme": "dark",
-      "sha256": "3f744f22e59d83681830e21345c46b3b5a8c98a6254e82c4d2624cbac0402d74"
+      "sha256": "cb48859710dd85300c37257d40af59a4f36b8db35ea7856138d9058d18399764"
     },
     {
-      "file": "react-login-light.jpg",
-      "route": "/login",
-      "theme": "light",
-      "sha256": "ad86f762ae3a4db77b1120f34f19ca1344f0ecab5081dfc89de213aa38e07fa9"
+      "file": "react-connections.jpg",
+      "route": "/security",
+      "theme": "dark",
+      "sha256": "cb01888e6c7dc4202eb9a3a484e0a6efca8dd8dc7e052fa56c0eae1206afd6e3"
+    },
+    {
+      "file": "react-transfer.jpg",
+      "route": "/pipeline?run_id=<run-id>",
+      "theme": "dark",
+      "sha256": "449c329f6ac34ed63aeb1c4fe42a76585bf5d05652fcc76ac98f06a857090d55"
     },
     {
       "file": "react-pipelines.jpg",
       "route": "/pipeline",
       "theme": "dark",
-      "sha256": "9db9b91e8969eb59621ba9e80ac7da930d8f49a56975d39e1311a8f2991200fe"
-    },
-    {
-      "file": "react-pipelines-light.jpg",
-      "route": "/pipeline",
-      "theme": "light",
-      "sha256": "0b66dde54a9d19a7038266e8637aedc98f7b00c982b5c8c47e8a72d22133093b"
+      "sha256": "cfd0562d09a2d9daf20137829a2c72b09468e578772dbd7831ee992152d9c2d5"
     },
     {
       "file": "react-team.jpg",
       "route": "/admin/users",
       "theme": "dark",
-      "sha256": "e92ea5d0a232ba2dd791078160b53e585d4a1e80915ec69a945a2169f1fc1f73"
-    },
-    {
-      "file": "react-team-light.jpg",
-      "route": "/admin/users",
-      "theme": "light",
-      "sha256": "fb9d02b796023520f57ea02405e50977219f9c199c4fdb5a28edec0b6eadb700"
+      "sha256": "b0b6eb0aadff58435ee2863a39568a60445d46b8ba764c2ea50b22edf5d692bf"
     },
     {
       "file": "react-audit.jpg",
       "route": "/admin/audit?event_type=auth.login&outcome=success&page=1",
       "theme": "dark",
-      "sha256": "6f6df8cf95960051e8caa97e49268891279b9b238851275e7b52bf577eb22312"
-    },
-    {
-      "file": "react-audit-light.jpg",
-      "route": "/admin/audit?event_type=auth.login&outcome=success&page=1",
-      "theme": "light",
-      "sha256": "60a73c13254080029c1dde53bf7284fb04466b963cfca52495d1bf4ae7875505"
+      "sha256": "239ca1005404f5055101a07c34d08f26999efbeb211e5732b3bf011a0bf708f4"
     },
     {
       "file": "react-diagnostics.jpg",
       "route": "/admin/diagnostics",
       "theme": "dark",
-      "sha256": "310762c503f21d2b5bfe504ee0c682d20e4c20e1a563d799d87cf466880b77c2"
+      "sha256": "7556fe99b7caaaf741c2afc3eaf802a1cca107a22464a0c73c7edf4590e2b9d2"
+    },
+    {
+      "file": "react-pipelines-light.jpg",
+      "route": "/pipeline",
+      "theme": "light",
+      "sha256": "8a244b690f8bc0ef45cc8ae4ed5c00f44abc9523aef06418cb755f9c19990c70"
+    },
+    {
+      "file": "react-connections-light.jpg",
+      "route": "/security",
+      "theme": "light",
+      "sha256": "17df3daf2dd25491b865b6517434ed721c51817da70fb0b2062ceef8cd269280"
+    },
+    {
+      "file": "react-team-light.jpg",
+      "route": "/admin/users",
+      "theme": "light",
+      "sha256": "63815d6dd978b8fba32717be0502984a3677c9e61fca76120dc4f452fcfb7ea3"
+    },
+    {
+      "file": "react-audit-light.jpg",
+      "route": "/admin/audit?event_type=auth.login&outcome=success&page=1",
+      "theme": "light",
+      "sha256": "beeb0d1ec209b27413ec248dd2c487aacc466052be253d16b19918be17b681c9"
     },
     {
       "file": "react-diagnostics-light.jpg",
       "route": "/admin/diagnostics",
       "theme": "light",
-      "sha256": "499d31f962e3b1a9bb02276758034224d8b460592ea544a9caa82fa8625ab9c4"
+      "sha256": "b490c7d307e98c0e2fa6d82d57c4098a31ffabb1d632c2d4f50fd5908dba4e42"
+    },
+    {
+      "file": "react-login-light.jpg",
+      "route": "/login",
+      "theme": "light",
+      "sha256": "afc242356bd60bceeeedafd86ae7c4fba179c45092001ae218a669e42e87ed3c"
     }
   ]
 }

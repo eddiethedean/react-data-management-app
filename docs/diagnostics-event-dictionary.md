@@ -46,7 +46,7 @@ structured event passes validation.
 
 ## Support searches
 
-The [LD-4 support report](stories/live-deployment-diagnostics-support-report.md) is a
+The [diagnostic support report](runbooks/diagnostics.md#share-a-support-report) is a
 separate `report-v1` projection of persisted diagnostic evidence. It includes the
 app-generated suite reference used as both `run_id` and `reference_id` on
 `diagnostic.check.failed`, the fixed check/stage and error code, and available recognized

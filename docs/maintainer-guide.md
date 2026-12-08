@@ -189,36 +189,17 @@ console output.
 Run `make demo` to build and open the synthetic application. Run `make browser-check` to exercise
 the desktop workflows.
 
-### Desktop information architecture and safety defaults
+### Desktop workflows
 
-Treat these behaviors as product contracts rather than incidental copy or source order:
+Use the shared workspace pages for Pipelines, Connections, and Account, with Team, Audit log,
+and Diagnostics for administrators. Keep pipeline authoring in the route designer, saved
+definitions in **Your pipelines**, and the run monitor and saved history available from the page.
 
-- The workspace navigation is **Pipeline**, **Connections**, and **Account**. Administrators also
-  receive **Team** and **Audit log**. Keep **Audit log** distinct from the signed-in user's
-  **Account → Activity** tab.
-- On Pipeline, keep the **Route setup**, **Live transfer**, and **Saved routes** tabs and the current
-  route's save/run actions ahead of secondary provider-capability detail. **Route capabilities**
-  belongs inside **Route setup**, after the schema and row-count preview.
-- **Run transfer** remains disabled until a ready route has been saved. Client presentation can
-  explain readiness, but the save and run services must revalidate every rule.
-- New teammate invitations default to the **User** role. Administrator access must require an
-  explicit selection; preserve this least-privilege default when changing role ordering or forms.
-- Choosing **Administrator** for an invitation requires a confirmation naming the recipient and
-  added access. Promoting an existing user requires an active, verified account and a confirmation;
-  after a lost response, refresh the directory and retry only if the role was not granted.
-- The **Audit log** event type, outcome, and page are URL-backed. Browser Back and Forward restore
-  prior filters and pages; keep that behavior when changing the filter controls or pagination.
-- Keep the keyboard skip link focused on the main content without rewriting the current URL. The
-  local-password sign-in starts masked, and the demo sign-in screen identifies simulated data.
-- Diagnostics must explain that readiness can start a stopped Databricks compute resource and incur
-  charges. Route-matrix startup consent is separate from readiness and from saved connection policy.
-- Header account identity links to **Account**; **Sign out** remains a separate action so interactive
-  controls are never nested.
-
-Cover changes to these contracts in `tests/test_react_migration.py`,
-`tests/e2e/test_desktop_browser.py`, or `tests/test_pipelines.py`, then verify the rendered result in
-a desktop browser. Prefer semantic roles and labels over styling-class assertions unless a class is
-an intentional integration contract.
+Check the desktop layout in light and dark modes. Keep the current navigation visible,
+preserve keyboard focus, and keep audit filters in the URL. Promotion and administrator
+invitations require confirmation. Readiness shows a Databricks cost warning and the route
+planner asks separately for startup consent. The server remains the authority for role and
+write permissions.
 
 ## Adding or changing a provider
 
@@ -441,18 +422,11 @@ Every operationally meaningful change should leave behind:
 - [Deployment guide](deploy.md)
 - [Authentication modes](auth-modes.md)
 - [Troubleshooting](troubleshooting.md)
-- [Historical Hedron integration](hedron.md)
 - [Contributing](../CONTRIBUTING.md)
 - [Security decision register](../SECURITY.md)
 
 ## Documentation screenshots
 
-The [current desktop gallery](screenshots/README.md) contains synthetic React captures for the
-sign-in, Pipelines, Team, Audit log, and Diagnostics screens in both color modes. The older Folio
-gallery documents the retired interface. `make browser-check` exercises current desktop workflows;
-it does not regenerate screenshot files. Keep screenshot captions and their capture metadata aligned
-with the visible UI.
-
-Guardrail story screenshots have a separate isolated fixture and [reproduction guide](screenshots/stories/README.md).
-Refresh them when the corresponding UI or workflow changes. Keep release notes, historical QA logs,
-and archived plans dated to their original evidence rather than rewriting past results.
+Use the [desktop gallery](screenshots/README.md) to show the current app with synthetic data.
+Capture screens in the disposable demo and record the source revision, viewport, and theme.
+Use `make browser-check` for desktop workflow coverage and `make docs-check` after changing links.

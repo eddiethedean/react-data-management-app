@@ -12,10 +12,7 @@ Connect. Live source transfers and destination writes require explicit metadata-
 verification; live release and acceptance remain open. See the
 [Databricks operator guide](docs/providers/databricks.md) for the exact gates.
 
-The browser experience is a React application served with its fingerprinted assets by the same
-FastAPI service that owns authentication, authorization, and the internal JSON API. The older
-Hedron/HTMX desktop screenshots and implementation notes are historical; the React interface is the
-current product UI.
+Data Mover runs in a browser. FastAPI serves the React interface and handles sign-in, access checks, and transfer requests.
 
 > [!IMPORTANT]
 > Data Mover supports an organization's security and operational controls, but it does not by
@@ -53,8 +50,8 @@ without being able to reveal users' saved credentials.
 - **Administrator live diagnostics** for deployment readiness, consented Databricks startup,
   durable suite history and sanitized developer reports. An approved PostgreSQL scratch mapping
   enables a single fixed CSV-to-new-table smoke transfer with exact typed readback and separate
-  cleanup evidence. See the [diagnostics epic](docs/stories/live-deployment-diagnostics-epic.md);
-  LD-5 is implemented locally, while NIPR acceptance and broader routes remain pending.
+  cleanup evidence. The route matrix checks approved synthetic sources and write policies.
+  See the [diagnostics runbook](docs/runbooks/diagnostics.md).
 - **A safe demonstration mode** for training and evaluation without contacting remote systems.
 
 ## Supported movement paths
@@ -91,8 +88,6 @@ attested before schema inspection, row counts, source transfers, or destination 
 defaults on only while all prerequisites are true; its default staging schema is
 `main.data_mover_staging`. Enabling these controls does not close the separate live acceptance or
 release gates.
-
-Advana, MongoDB, and arbitrary custom workloads are outside the current project scope.
 
 ## The Data Mover workflow
 
@@ -166,18 +161,15 @@ sensitive data in a disposable demonstration deployment.
 ## Current desktop UI
 
 The [README screenshots](README.md#screenshots) and [light/dark gallery](docs/screenshots/README.md)
-show the October 21, 2026 UI, including four-provider status, route and schema setup, completed
-Delta transfers, account administration, and audit history. Screenshots use synthetic data from an
-isolated demo.
+show sign-in, Connections, Pipelines, and administrator screens using sample data.
 
 ## Project status
 
-Data Mover is currently an alpha-stage project. The supported provider set is deliberately narrow;
-route compatibility is capability-driven and production readiness depends on the target environment's identity,
-network, provider, and security approvals.
+Production readiness depends on the target environment's identity, network, provider,
+and security approvals.
 
 Before adopting Data Mover for operational use, review the current
-[release notes](docs/releases/README.md), [known boundaries](README.md#non-goals), and
+[release history](CHANGELOG.md) and
 [production security gate](SECURITY.md#production-security-gate).
 
 ## Contributing

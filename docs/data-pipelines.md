@@ -1,61 +1,21 @@
 # Data pipeline lifecycle
 
-This document explains how Data Mover creates and runs pipelines today, then describes the intended
-extension points for scheduling, data validation, and transformations. The future-state sections
-are an architectural direction, not a claim that those features are available.
-
-For user instructions, see the [Data Mover user guide](user-guide.md). For runtime recovery and
-reconciliation procedures, see the [pipeline runtime runbook](runbooks/pipeline-worker.md).
-
-## High-level view
-
-Think of a **pipeline definition** as a reusable recipe and a **pipeline run** as one recorded use of
-that recipe. The definition says where data comes from, where it goes, and how the destination
-should be written. A run takes a fixed snapshot of that definition, moves the data in the
-background, and records what happened without storing credentials in the recipe.
-
-Today, Data Mover is focused on controlled movement: select a source and destination, review
-sensitive-data findings, save the route, run it manually, and verify the result. Current guardrails
-scan source metadata and content before destination staging, then apply saved Hash or Remove
-decisions. The future design adds scheduling and broader governed processing with user-defined
-data-quality rules and ordered transformation steps.
+A pipeline definition saves the source, destination, write policy, and sensitive-data decisions.
+A run uses a fixed snapshot of that definition and records what happened. Start with the
+[user guide](user-guide.md) to run a pipeline, or see the [runtime runbook](runbooks/pipeline-worker.md)
+to recover an interrupted run.
 
 ```mermaid
-flowchart TB
-    subgraph TODAY[Today: move data through a reusable route]
-        direction LR
-        A[Choose source] --> B[Choose destination and write behavior]
-        B --> C[Save pipeline recipe]
-        C --> D[Run in background]
-        D --> E[Write, verify, and record outcome]
-    end
-
-    subgraph FUTURE[Future: schedule, validate, and transform]
-        direction LR
-        K[Run now or scheduled trigger] --> F[Read source]
-        F --> G[Validate input]
-        G --> H[Transform data]
-        H --> I[Validate output]
-        I --> J[Write, verify, and record outcome]
-    end
-
-    E -. pipeline model evolves .-> K
+flowchart LR
+    A[Choose source and destination] --> B[Review source and choose write mode]
+    B --> C[Save pipeline]
+    C --> D[Run and monitor]
+    D --> E[Verify recorded destination impact]
 ```
 
-The core safety model stays the same in both versions: definitions and runs belong to a user,
-credentials are resolved only within an explicit owner-authorized connector action, every run uses
-an immutable snapshot, and the application persists status and sanitized evidence for monitoring
-and review.
+## What a pipeline stores
 
-The local demo includes Databricks in both directions with simulated Unity Catalog and Delta
-publication. Live Databricks connections and compute controls default to enabled; transfers require
-explicit metadata visibility verification. See the [operator guide](providers/databricks.md).
-The live panel visualizes persisted stages and counts; its loading animation is decorative and
-does not replace run events, schema evidence, or destination-impact reporting.
-
-## What a pipeline means today
-
-A current Data Mover pipeline is a reusable, owner-scoped **extract-and-load route**. It identifies
+A Data Mover pipeline is a reusable, owner-scoped **extract-and-load route**. It identifies
 one source selection, one destination object, one destination write policy, and saved sensitive-data
 actions. It is not currently a general directed graph and it does not contain user-authored
 transformation or data-quality nodes.
@@ -76,7 +36,7 @@ runtime decrypts the necessary credential bundles only after it claims a run. Th
 and connection-test actions may also decrypt the signed-in owner's selected bundle for that bounded
 request; no plaintext credential is written to the definition, run snapshot, catalog cache, or UI.
 
-## Current state: creating a pipeline
+## Create a pipeline
 
 The browser builds a route from connector capabilities, configured provider slots, and owner-scoped
 catalogs. Saving a route that uses a remote provider requires that provider's most recent connection
@@ -143,7 +103,7 @@ No ontology or object type is created. An ambiguous network outcome is recorded 
 ```mermaid
 flowchart LR
     U[User] --> C[Connect and test providers]
-    C --> B[Route setup]
+    C --> B[Route designer]
     B --> S[Choose source object]
     B --> D[Choose destination object]
     B --> W[Choose write policy]
@@ -174,7 +134,7 @@ sanitized `pipeline.created` or `pipeline.updated` audit event. Schema and row-c
 the user review a route. The saved contract also contains sensitive-column decisions; it never
 stores previewed cell values.
 
-## Current state: running a pipeline
+## Run a pipeline
 
 Starting a run and executing the transfer are separate transactions. The request reloads the saved
 definition with an ownership check, converts it to a typed, immutable snapshot, rechecks the route
@@ -184,7 +144,7 @@ promptly; the in-process supervisor also recovers queued or expired work after a
 
 ```mermaid
 flowchart TD
-    R[Run transfer] --> O[Reload owner-scoped definition]
+    R[Run] --> O[Reload owner-scoped definition]
     O --> S[Freeze immutable definition snapshot]
     S --> Q[(Persist queued run and event)]
     Q --> L[In-process runtime claims and renews lease]
@@ -241,7 +201,7 @@ destination commit, a later failure to persist final run state is converted to `
 and requires reconciliation. A lost PostgreSQL commit acknowledgement and a Foundry timeout during
 committed upload use the same conservative outcome because the remote publish result cannot be proven.
 
-### What “validation” means today
+### Validation
 
 Data Mover already validates several kinds of control-plane and transfer metadata, but it does not
 yet execute user-defined data-quality rules:
@@ -268,7 +228,6 @@ Databricks `TIMESTAMP`/`TIMESTAMP_LTZ` retain instants through UTC-aware datetim
 and Foundry Decimal batches/files are reconciled exactly within 38 digits. Schema-bearing empty
 Foundry files are valid sources; a route selecting no supported files still fails.
 
-Sensitive-data findings are the exception to the otherwise future-facing transformation roadmap.
 For Foundry, Data Mover reads dataset schema metadata and resource markings. Operators configure
 marker names with `PIPELINE_SENSITIVE_METADATA_MARKERS`; matching is case-insensitive and ignores
 punctuation. The connector reads every resource-marking page and treats unavailable or malformed
@@ -289,8 +248,6 @@ containing control characters are rejected rather than silently renamed. A saved
 decision continues to apply while its column exists, even if current metadata or content no longer
 flags it. Run submission validates that projected schema; the worker performs the complete content
 scan and resolves any new findings before destination staging.
-If an older saved decision trimmed a column name, select its action again using the exact name
-shown in the source review and save the pipeline.
 
 The selected PostgreSQL write mode still controls the remaining rows: append keeps prior rows and
 adds incoming rows, upsert keeps unmatched rows and applies the configured conflict action, and
@@ -306,8 +263,6 @@ fields; matched source values and schema examples are excluded. A run records a 
 pending until the destination transfer completes, then marks it applied. The source manifest keeps
 the inspected source schema, including removed columns and original types, while the destination
 manifest records the post-guardrail schema.
-Migration `0021` also removes previously persisted schema examples from run manifests and cached
-Foundry schemas.
 
 Run submission performs a read-only provider preflight before it creates the queued run. PostgreSQL
 checks source-table read access and verifies destination schema/table permissions against the chosen
@@ -315,156 +270,6 @@ write mode, along with current schema, conversion, and upsert-key requirements. 
 preflight resolves the selected dataset and branch; supported single-file source inspection also
 confirms that the selected file is still present. A failed preflight returns field-targeted guidance
 and a support reference without starting a worker or changing the destination.
-
-## Future state: validation and transformation
-
-The intended evolution is to extend the saved route into a versioned, deterministic execution plan.
-Source, validation, transformation, and destination steps become explicit nodes with typed inputs and
-outputs. The definition continues to contain references to owner-scoped secrets, never plaintext
-credential values.
-
-### Future authoring flow
-
-```mermaid
-flowchart LR
-    S[Source locator] --> IV[Input validation rules]
-    IV --> T[Ordered transformation nodes]
-    T --> OV[Output validation rules]
-    OV --> D[Destination and write policy]
-    D --> VA[Validate draft]
-    VA -->|diagnostics| UI[Field errors and schema plan]
-    VA -->|valid| PL[Build deterministic plan]
-    PL --> DEF[(Save versioned pipeline definition)]
-    DEF -. bounded run preview .-> UI
-```
-
-Authoring should follow the adapter boundary already described in the
-[ETL Pipeline Framework integration note](plans/etl-integration-note.md):
-
-1. `validate` normalizes the draft and returns field-level diagnostics without network side effects;
-2. `plan` produces a deterministic graph, expected schemas, and resource requirements without
-   plaintext secrets; and
-3. the saved pipeline records the normalized plan version, ordered nodes, validation policies, and
-   any schema contracts needed to reproduce a run.
-
-A separate, bounded preview action can execute the saved or draft plan against owner-authorized
-source data. Keeping preview execution separate preserves the side-effect-free `validate` and `plan`
-contract and makes preview resource limits and redaction visible to the user.
-
-Initial transformation nodes should be bounded and allowlisted—for example select/drop/rename,
-explicit type casts, normalized values, derived expressions, filters, and deduplication. SQL or
-PySpark-backed nodes remain gated on a supported framework release, dialect/runtime contracts,
-resource limits, and sandboxing. Arbitrary user code should not be accepted as a shortcut.
-
-Validation rules should be explicit about their evaluation point and outcome. Likely rule families
-include schema contracts, required values, accepted ranges or sets, uniqueness, and aggregate row
-expectations. The first safe behavior for an error-level rule is to stop before destination writes;
-warning thresholds and quarantine destinations need separate, deliberate contracts so that a run
-cannot silently discard or redirect records.
-
-### Future execution flow
-
-```mermaid
-flowchart TD
-    Q[(Queued immutable plan snapshot)] --> P[Claim lease and resolve secret references]
-    P --> X[Extract bounded batch]
-    X --> I{Input rules pass?}
-    I -->|no| VF[Persist redacted diagnostics and fail before write]
-    I -->|yes| T[Apply ordered transforms]
-    T --> O{Output rules pass?}
-    O -->|no| VF
-    O -->|yes| S[Check transformed schema compatibility]
-    S --> L[Load acknowledged batch]
-    L --> M[(Persist stage, rule, transform, and row metrics)]
-    M --> X
-    X -->|source complete| F[Finalize destination]
-    F --> V[Provider-aware post-load verification]
-    V --> R[(Persist manifests and terminal outcome)]
-```
-
-Every run will need to snapshot the exact plan and rule versions so an edit cannot change work that
-is queued or in progress. Transformations must preserve bounded-batch execution unless a node
-declares and receives resources for a full-run operation. Diagnostics may identify a rule, column,
-batch, and count, but must not copy sensitive cell values into events, logs, or audit records.
-
-The run state machine will also need explicit planning, transformation, and data-validation states
-or equivalent substage events. Failures before destination writes can remain safely retryable after
-the definition or source is corrected. Failures after writes begin must keep the current
-reconciliation safety behavior unless the destination adapter proves an atomic rollback.
-
-## Future state: scheduling
-
-Data Mover currently starts pipelines only through a user action; its background supervisor recovers
-queued work but is not a calendar scheduler. Future scheduling should add an owner-scoped trigger in
-front of the existing enqueue boundary rather than create a second execution path.
-
-```mermaid
-flowchart LR
-    U[User creates or updates schedule] --> S[(Owner-scoped schedule)]
-    S --> D{Schedule is active and due?}
-    D -->|no| W[Wait and show next run time]
-    D -->|yes| I[Create occurrence idempotency key]
-    I --> Q[Enqueue standard pipeline run]
-    Q --> P[Freeze immutable plan snapshot]
-    P --> R[Validate, transform, load, and verify]
-    R --> H[(Run history and events)]
-    Q --> N[Calculate next occurrence]
-```
-
-A schedule should identify a user-owned pipeline, cadence, timezone, enabled or paused state, and
-next occurrence. When an occurrence is due, a scheduling coordinator should call the same enqueue
-service used by **Run transfer**. The resulting run receives a unique occurrence key for duplicate
-suppression and follows the normal lease, cancellation, validation, transformation, verification,
-and reconciliation rules. The schedule never stores credentials and never treats enqueue as proof
-that the transfer succeeded.
-
-The scheduling experience should include:
-
-- create, edit, pause, resume, and delete actions with owner authorization and audit events;
-- a timezone-aware cadence and a preview of the next run time, including daylight-saving behavior;
-- one durable run record and idempotency key per scheduled occurrence;
-- an explicit overlap policy when a prior occurrence is still active;
-- visible missed, queued, running, failed, and completed occurrences; and
-- restart recovery that evaluates due occurrences without silently creating duplicates.
-
-Editing a reusable pipeline must not change a run already queued or in progress. Before
-implementation, the product must decide whether future occurrences always use the latest approved
-definition or whether a schedule can pin a particular definition version. Pausing or deleting a
-schedule should stop new occurrences without changing runs that were already enqueued.
-
-This design expands the acceptance criteria recorded under **DM-6 — schedule and manage** in the
-[pipeline delivery record](plans/pipeline-delivery-record.md).
-
-## Current and future boundary
-
-| Area | Current | Future direction |
-|---|---|---|
-| Trigger | Manual **Run transfer** action | Manual action or owner-defined, timezone-aware schedule |
-| Definition shape | One source locator, one destination locator, one write policy | Versioned graph with validation and transformation nodes |
-| Data path | Extract bounded Polars batch, then load it | Extract, validate, transform, validate, then load |
-| Data validation | Schema continuity, limits, and provider metadata | User-defined schema, row, and aggregate rules with explicit outcomes |
-| Transformations | None | Ordered, typed, allowlisted operations; optional framework-backed engines after approval |
-| Preview | Source/destination schema and available row counts | Schema propagation, sampled results, rule diagnostics, and remediation |
-| Observability | Run stages, events, counters, manifests, sanitized errors | Per-node timing and counts plus redacted rule/transform diagnostics |
-| Reproducibility | Immutable locator/write-policy snapshot per run | Immutable plan, node, rule, and engine-version snapshot per run |
-
-## Decisions required before implementation
-
-The future diagrams establish boundaries, not every product policy. Implementation still requires:
-
-- selection and approval of an ETL framework package/version and supported extras;
-- a versioning and migration contract for the existing saved definitions when graph plans arrive;
-- a precise transformation allowlist, expression syntax, and schema-propagation rules;
-- validation severity, threshold, sampling, and eventual quarantine semantics;
-- deterministic behavior and resource limits for operations such as sort, join, and deduplication;
-- safe preview limits and redaction rules;
-- schedule ownership, timezone, overlap, missed-run, and definition-version policies; and
-- acceptance tests for retries, cancellation, lease recovery, scheduled-run deduplication, partial
-  writes, and rule diagnostics.
-
-Until those gates are resolved, the existing connector transfer remains the production path. See
-the [SQL and PySpark capability matrix](plans/etl-capability-matrix.md) for the current integration
-gaps.
 
 ## Implementation map
 

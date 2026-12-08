@@ -19,9 +19,8 @@ make serve
 Default `make create-admin` uses `ADMIN_EMAIL=admin@example.gov` unless you override it.
 For an explorable local instance with all four fake provider connections (MSS, MCS-COP, PostgreSQL, and Databricks) already validated, run
 `make demo`.
-The helper seeds only development environments. It refreshes recognized legacy demo bundles and
-revalidates stale current demo bundles while preserving unknown or real bundles; use `--replace`
-only when an explicitly disposable database should be reset to the fake values.
+The helper seeds development environments and checks the seeded connections.
+Use `seed-demo-connections --replace` only for a disposable demo database.
 
 ## Quality checks
 

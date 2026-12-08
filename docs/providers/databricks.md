@@ -16,7 +16,7 @@ The local `make demo` launcher uses an offline emulator.
 This guide records the current implementation contract so an operator can prepare an isolated
 acceptance environment. It is not approval to connect a production workspace.
 
-For the values to enter in **Connections → Credentials**, see the [Databricks credential guide](databricks-credentials.md).
+For the values to enter in **Edit credentials** on the Databricks card in **Connections**, see the [Databricks credential guide](databricks-credentials.md).
 
 ## Offline demo
 
@@ -28,8 +28,7 @@ also feed a Delta destination. No network request, real PAT, or compute charge i
 
 The local writer uses staged, atomic in-memory publication. Table changes last for the current
 process/registry generation. Built-in table identities are deterministic across restarts, so saved
-routes to unchanged seeded objects remain valid; newly created tables must be recreated. Routes
-saved before the identity fix need their Delta table reselected and saved once. Persisted run
+routes to unchanged seeded objects remain valid; newly created tables must be recreated. Persisted run
 history remains in the application database.
 
 Set `PIPELINE_ENABLE_DATABRICKS=false` before `make demo` to omit the provider. Direct
@@ -47,10 +46,7 @@ PATs do not refresh automatically: an owner must replace an expired or revoked t
 connection form. Use a short-lived, least-privileged token where workspace policy permits it.
 The design excludes interactive user OAuth, OAuth M2M, jobs compute, compute creation/resizing/shutdown,
 legacy metastore objects, views, complex columns, arbitrary SQL, incremental extraction, upsert, and
-external-storage credentials. Formal live support remains unapproved until the provider contract
-decision in [DBX-01](../plans/databricks-epic-implementation.md#provider-decisions-that-must-precede-supported-implementation)
-and its live probes are reviewed. Keep use within an isolated acceptance environment while that
-review remains open.
+external-storage credentials. Use an isolated acceptance environment while the live review remains open.
 
 Manual startup is the default. The `allow_start` policy is available by default, controlled by
 `PIPELINE_DATABRICKS_STARTUP_CONTRACT_VERIFIED`. Saving or testing credentials uses
@@ -84,7 +80,7 @@ fail closed.
 
 The connection form is available by default unless `PIPELINE_ENABLE_DATABRICKS=false`.
 After the operator has approved an isolated acceptance deployment, open
-**Connections → Credentials** and provide:
+**Edit credentials** on the Databricks card in **Connections** and provide:
 
 1. **Workspace URL**: the HTTPS workspace origin, without a path, query, fragment, credentials, or
    nonstandard port. It must match the deployment's `PIPELINE_ALLOWED_HTTPS_HOSTS` policy.
@@ -269,8 +265,8 @@ and live Delta publication acceptance remain outside these tools' coverage.
 
 ## Acceptance and release checklist
 
-1. Complete and review [DBX-01](../plans/databricks-epic-implementation.md#provider-decisions-that-must-precede-supported-implementation)
-   for the exact deployment and compute families.
+1. Record the exact deployment network, transport and TLS requirements, supported compute families,
+   SQL Connector and SDK versions, and object and metadata visibility boundaries.
 2. Run the permission, transport, metadata, one-query source, and type-mapping probes with synthetic
    data; record sanitized versions and results under `artifacts/databricks/`.
 3. Verify manual startup, denied permissions, ambiguous responses, polling deadline, lease recovery,
@@ -280,8 +276,7 @@ and live Delta publication acceptance remain outside these tools' coverage.
    fencing.
 5. Run `make check` (which builds the React frontend) and the secret-artifact verification workflow, then attach
    annotated screenshots from synthetic states.
-6. Update [the acceptance ledger](../plans/databricks-acceptance.md) with exact task/test/evidence
-   links and the supported matrix. Enable only combinations approved by Product, Platform, and
+6. Record the exact test results and supported matrix with the provider evidence. Enable only combinations approved by Product, Platform, and
    Engineering. Keep flags off for every unresolved gate.
 
 The accepted feature must also be documented in the [user guide](../user-guide.md), including its

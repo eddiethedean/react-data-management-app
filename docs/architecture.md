@@ -22,11 +22,10 @@ app/security    Passwords, tokens, CSRF, email normalize, client trust
 SQLAlchemy ──► SQLite (local demo/tests) or PostgreSQL (production)
 ```
 
-Newly composed app instances use `app.bootstrap.ApplicationComposition` to own a database runtime,
+Each app instance uses `app.bootstrap.ApplicationComposition` to own a database runtime,
 connector registry, settings, execution lock, and shutdown event. Requests bind those resources as
 one context; deferred and recovery work captures the same execution bundle explicitly, so one app
-cannot recover a run through another app's registry or database. Existing module-level services
-remain compatibility adapters while slices are migrated. Framework-neutral pipeline policy and
+cannot recover a run through another app's registry or database. Framework-neutral pipeline policy and
 use-case values live under `app/domain` and `app/application`; they do not import FastAPI or
 SQLAlchemy. Long-running workers accept an injected session factory for lease renewal, and
 catalog/email adapters accept narrow cache/transport ports.
@@ -128,10 +127,8 @@ Run/event retention keeps unresolved publication and cleanup records and their a
 including confirmed commits with stage cleanup outstanding. A reconciliation review alone does not
 release the target fence or make those records eligible for expiry.
 
-The React live monitor renders endpoint cards and persisted stage/count facts from the same-origin
-API. A scoped decorative signal animates only during loading; persisted run state remains the
-progress and execution authority. Reduced-motion and forced-colors preferences disable packet
-motion.
+The transfer monitor shows the run's source, destination, saved stages, counts, and
+verification evidence. It reads from the internal browser API and updates while the run is active.
 
 ## Pipeline definitions and runs
 
@@ -179,7 +176,7 @@ finishes. Persisted checks, lease, deadline and cancellation state support recov
 on a browser visit.
 
 Approved scratch previews bind an endpoint, credential revision, namespace, fixed fixture, limits
-and cleanup policy before a separate launch. LD-5 materializes one owner-scoped synthetic CSV and
+and cleanup policy before a separate launch. The PostgreSQL smoke transfer materializes one owner-scoped synthetic CSV and
 hidden pipeline definition, dispatches the normal create-only PostgreSQL child, and retains the
 target reservation even if the preview expires during the active suite. Settlement renews and
 fences its lease while independently checking typed readback and identity-conditional cleanup.
@@ -187,18 +184,14 @@ It never replays a published write. Uncertain outcomes retain the target and evi
 
 `app/services/diagnostic_reports.py` renders a versioned, allowlisted snapshot of persisted facts
 without provider access; the owner sees internal resource evidence separately. Ordinary pipeline
-history retention must not expose diagnostic children after their suite expires: migration
-`0032_diag_run_origin` preserves their administrator-only origin.
+history retention preserves the administrator-only visibility of diagnostic children after
+their suite expires.
 
-See the [diagnostics implementation plan](plans/live-deployment-diagnostics.md),
-[diagnostic runtime runbook](runbooks/pipeline-worker.md#diagnostic-suite-recovery-and-retention),
-and [LD-5 administrator workflow](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md).
-LD-6 adds a versioned 55-case route/write-policy catalog, immutable accepted matrix plan
-(`0033_diag_matrix_plan`), independently approved case previews and deterministic seed/write
-children. The worker checks the actual bounded staged source against the fixed typed fixture
-before loading. Settlement verifies each published baseline or final state and keeps the same
-resource hold across sequential phases; a new phase cannot be admitted after an uncertain
-publication. See the [LD-6 administrator workflow](stories/live-deployment-diagnostics-route-and-write-mode-coverage.md). NIPR acceptance remains pending.
+Route matrix plans bind approved cases and synthetic fixtures before launch. A staged source must
+match the fixed typed fixture before loading. Settlement verifies each seed and final write
+separately and keeps the target held if publication is uncertain. See the
+[diagnostics runbook](runbooks/diagnostics.md) for the administrator workflow and the
+[runtime runbook](runbooks/pipeline-worker.md#diagnostic-suite-recovery-and-retention) for recovery.
 
 ## CSV pipeline sources
 

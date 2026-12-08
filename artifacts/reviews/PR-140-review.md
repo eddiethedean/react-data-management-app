@@ -62,7 +62,7 @@ The reproduction showed a live pii table marker, an empty cached marker result, 
 
 Put the refresh method on the connector and ensure the scan service validates fresh table metadata before opening the source iterator. Preserve the age of cached schema data when scrubbing an existing entry.
 
-Affected: [CDO-4554](https://idstjira.socom.mil/jira/browse/CDO-4554), [CDO-4555](https://idstjira.socom.mil/jira/browse/CDO-4555), [CDO-4557](https://idstjira.socom.mil/jira/browse/CDO-4557), and the Foundry preview portion of [CDO-4563](https://idstjira.socom.mil/jira/browse/CDO-4563). The [table-block guide](../../docs/stories/CDO-4556-block-tables-marked-sensitive.md) promises that a marked source cannot be scanned.
+Affected: [CDO-4554](https://idstjira.socom.mil/jira/browse/CDO-4554), [CDO-4555](https://idstjira.socom.mil/jira/browse/CDO-4555), [CDO-4557](https://idstjira.socom.mil/jira/browse/CDO-4557), and the Foundry preview portion of [CDO-4563](https://idstjira.socom.mil/jira/browse/CDO-4563). The [table-block guide](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4556-block-tables-marked-sensitive.md) promises that a marked source cannot be scanned.
 
 **Reconfirmed at the PR head:** The live connector returned `('pii',)`, cached review returned `()`, and the manual scan opened the source iterator despite the live table marker.
 
@@ -105,7 +105,7 @@ Location: [postgres.py:821](../../app/connectors/postgres.py#L821), [postgres.py
 
 The worker drops the selected column from its schema and batches. PostgreSQL append, upsert, and compatible replacement preserve the existing table schema, however: preparation uses CREATE TABLE IF NOT EXISTS and staging copied from the current target. A target that already has the removed column still has that column after the transfer. The local PostgreSQL reproduction successfully wrote the remaining id while the destination schema continued to contain id and ssn.
 
-This fails CDO-4573's explicit destination-schema criterion and contradicts the [transformation guide](../../docs/stories/CDO-4571-apply-guardrail-actions-before-destination-writes.md#example), [metadata-action guide](../../docs/stories/CDO-4559-choose-actions-for-metadata-tagged-columns.md), and epic's unconditional schema-removal statement. Define and enforce the supported target/write-mode contract before a run. Existing schemas need either an approved change path or an explicit incompatibility/limitation. Dropping a column from incoming data does not itself change an existing table.
+This fails CDO-4573's explicit destination-schema criterion and contradicts the [transformation guide](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4571-apply-guardrail-actions-before-destination-writes.md#example), [metadata-action guide](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4559-choose-actions-for-metadata-tagged-columns.md), and epic's unconditional schema-removal statement. Define and enforce the supported target/write-mode contract before a run. Existing schemas need either an approved change path or an explicit incompatibility/limitation. Dropping a column from incoming data does not itself change an existing table.
 
 Affected: [CDO-4571](https://idstjira.socom.mil/jira/browse/CDO-4571) and [CDO-4573](https://idstjira.socom.mil/jira/browse/CDO-4573).
 
@@ -120,7 +120,7 @@ Location: [transfer_engine.py:363](../../app/services/transfer_engine.py#L363), 
 
 Finding outcomes are assigned applied when a choice is resolved, and the review is committed before destination preparation and before replaying or transforming a batch. A destination preparation failure left a failed/schema_drift run with outcome applied and zero batch writes in the reproduction. Cancellation, a cast failure, and a partially unresolved review can similarly leave selected findings marked applied without that action having executed.
 
-Distinguish selected/resolved decisions from executed actions, and update the persisted result when execution succeeds, stops, or rolls back. The [run-record guide](../../docs/stories/CDO-4575-record-guardrail-findings-and-decisions.md) says the record captures what was actually applied; the current screenshot only demonstrates a successful persisted result and cannot validate the failure cases.
+Distinguish selected/resolved decisions from executed actions, and update the persisted result when execution succeeds, stops, or rolls back. The [run-record guide](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4575-record-guardrail-findings-and-decisions.md) says the record captures what was actually applied; the current screenshot only demonstrates a successful persisted result and cannot validate the failure cases.
 
 Affected: [CDO-4575](https://idstjira.socom.mil/jira/browse/CDO-4575), [CDO-4576](https://idstjira.socom.mil/jira/browse/CDO-4576), and [CDO-4577](https://idstjira.socom.mil/jira/browse/CDO-4577).
 

@@ -89,4 +89,4 @@ MiniLake for Databricks management HTTP, and a synthetic SQL boundary for Unity
 Catalog and Delta publication. A fixture-only delay made worker stages observable.
 These checks do not attest live PAT, SQL Thrift/TLS, Unity Catalog permissions,
 or live Delta publication; those remain in the
-[Databricks acceptance checklist](../../../docs/plans/databricks-acceptance.md).
+[Databricks acceptance checklist](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/databricks-acceptance.md).

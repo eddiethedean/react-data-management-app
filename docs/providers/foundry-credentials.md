@@ -1,20 +1,13 @@
 # Find and enter Foundry connection details for MSS and MCS-COP
 
-Use this guide for the **MSS** and **MCS-COP** cards in **Connections → Credentials**.
+Use this guide for the **MSS** and **MCS-COP** cards in **Connections**.
 Both use the same Foundry connection fields. Configure each card with its own approved endpoint,
 token, dataset, and branch; a working MSS connection does not establish access to MCS-COP.
 Your platform administrator must confirm the deployment-specific hostnames and authentication policy.
 
-**Reviewed October 22, 2026** against the official Palantir sources linked below and this app's
-[credential catalog](../../app/services/secret_catalog.py),
-[validation](../../app/services/secret_validation.py), and
-[shared Foundry connector](../../app/connectors/foundry.py).
-The public screenshots illustrate Foundry controls, not a verified MSS or MCS-COP deployment.
-
 ![Illustrated map of Foundry endpoint, token, dataset RID, branch, and TLS profile locations](../screenshots/foundry-credentials-map.svg)
 
-*This map is an illustration. The attributed Palantir images and Data Mover capture below are
-actual screenshots; layouts can differ by deployment and release.*
+*The map shows where to find the Foundry fields. See the [Connections screenshot](../screenshots/react-connections.jpg) for the Data Mover page.*
 
 ## Before you test a live connection
 
@@ -23,7 +16,7 @@ required [runtime configuration](../configuration.md#production) before entering
 The app defaults to `demo`, which uses emulators: **Connected** in an emulated check does not
 verify remote credentials or access. The connection-check descriptions below apply to live mode.
 
-In **Connections → Status**, read the full check message. An emulated/no-network result is not
+In **Connections**, read the full check message. An emulated/no-network result is not
 a live check. After the operator changes the runtime mode, use **Test connection** again to
 replace any previously saved emulated result. Real mode does not add the OAuth integration
 described below.
@@ -71,7 +64,7 @@ methods and API access are permitted. Keep token values out of screenshots, tick
 ![Palantir reference screenshot showing the User Tokens list and Create Token button](https://www.palantir.com/docs/resources/foundry/platform-security-third-party/token_dashboard.png)
 
 *Screenshot: Palantir, [User-generated tokens](https://www.palantir.com/docs/foundry/platform-security-third-party/user-generated-tokens).
-This reference image contains historical sample dates; it is not a capture of MSS or MCS-COP.
+Palantir’s example shows where to find the token controls.
 Vendor-hosted images require internet access to load.*
 
 ## 3. Copy the dataset RID, branch, and file details
@@ -98,7 +91,7 @@ its full value, rather than transcribing the visible suffix.*
 
 **Default dataset RID** is optional in the credential form, but the current health check needs
 it to list files and verify dataset access. Data Mover does not search all Foundry datasets.
-A route can also use a saved dataset or one created through the Pipeline page.
+A route can also use a saved dataset or one created through **Pipelines**.
 
 The app defaults **Default branch** to `master`; choose a different existing branch explicitly
 when appropriate. A dataset branch is not the `main` segment inside a RID. Foundry's
@@ -107,7 +100,7 @@ branches. A saved transfer uses its exact branch and does not silently switch br
 
 ### If you want to create a destination dataset
 
-The Pipeline destination editor needs a **parent folder RID**, for example
+The route designer needs a **parent folder RID**, for example
 `ri.compass.main.folder.00000000-0000-4000-8000-000000000002` (illustrative only), plus a dataset
 name. Ask the folder owner/administrator for the correct RID and create permission. Do not enter
 a folder RID in **Default dataset RID**. See the [Create Dataset API](https://www.palantir.com/docs/foundry/api/datasets-v2-resources/datasets/create-dataset).
@@ -133,7 +126,7 @@ See the [connector TLS implementation](../../app/connectors/tls.py) and
 
 ## 5. Enter the values and check the result
 
-Use the **MSS** card for MSS and the **MCS-COP** card for MCS-COP:
+On the **MSS** or **MCS-COP** card in **Connections**, choose **Set up connection** or **Edit credentials**.
 
 | Field | What to enter |
 | --- | --- |
@@ -144,20 +137,19 @@ Use the **MSS** card for MSS and the **MCS-COP** card for MCS-COP:
 | TLS CA profile | **system** or **nipr**, as directed by the deployment operator |
 | Token expires at (UTC) | Optional: the token's expiry from Foundry, converted to UTC; leave blank if unknown |
 
-Choose **Save and test connection** for the first save, or **Save changes** when editing saved credentials, then read **Connections → Status**, including the full message. An unchanged
+Choose **Save connection** for the first save, or **Save changes** when editing saved credentials, then read **Connections**, including the full message. An unchanged
 credential submission does not repeat the remote check; use **Test connection** to request a fresh
 check. In live mode, the test lists file metadata and does not upload files or create datasets.
 
 The optional expiry field records the date supplied by your token issuer. Data Mover can also
 read an `exp` claim from a JWT and labels that date **unverified token claim**; this is a local
 decode, not a Foundry signature or token-introspection check. An entered date takes precedence
-over that claim. Opaque tokens without an entered date show **Unknown**. Both **Credentials**
-and **Status** warn within seven days of a known date and after it passes. These warnings do
+over that claim. Opaque tokens without an entered date show **Unknown**. The connection card warns within seven days of a known date and after it passes. These warnings do
 not establish token validity or renew a token. See [Token expiry](../user-guide.md#token-expiry).
 
 | Check result | What it establishes |
 | --- | --- |
-| **Untested**, asking for a default dataset RID | No remote dataset access was verified. Supply an authorized RID or configure the intended dataset through the Pipeline flow. |
+| **Untested**, asking for a default dataset RID | No remote dataset access was verified. Supply an authorized RID or configure the intended dataset through the route designer. |
 | **Connected**, with a branch and file count | The file listing succeeded on the branch named in the message. It does not prove file download, sensitivity-metadata access, or write permissions. |
 | **Connected**, with “Default dataset was not found” | The current connector also returns this state after a not-found response. It is **not proof of authentication or dataset access**. Check endpoint, token, RID, branch, and permissions. |
 
@@ -169,12 +161,6 @@ notes that not-found responses can also mean the token lacks dataset or branch a
 
 <details>
 <summary>View the actual Data Mover MSS and MCS-COP credential forms</summary>
-
-![Actual Data Mover credential screen with MSS and MCS-COP forms in the top row](../screenshots/connection-credentials.jpg)
-
-*December 2, 2026 offline-demo capture, version `021226.0`, with synthetic credentials.
-See the [capture gallery and manifest](../screenshots/README.md). This shows the form layout,
-not a live Foundry authentication test.*
 
 </details>
 
@@ -201,7 +187,7 @@ Console restrictions can use `api:use-*` scope names and operation restrictions;
 [application security model](https://www.palantir.com/docs/foundry/developer-console/application-restrictions)
 for the chosen client. Scopes and resource permissions are separate requirements. The app's source
 review also reads schema and resource markings; file-list success alone does not verify those
-calls. See [sensitivity-metadata requirements](../stories/CDO-4552-identify-sensitive-foundry-metadata.md).
+calls. See [source review](../user-guide.md#choose-the-source).
 
 ## Posit Connect and troubleshooting
 

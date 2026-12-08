@@ -1,20 +1,13 @@
 # Find and enter your Databricks connection details
 
-Use this guide for **Connections → Credentials → Databricks** in Data Mover. You need
+Use this guide for **Databricks** under **Connections** in Data Mover. You need
 five values from the **same workspace and compute resource**: a workspace URL, a workspace
 personal access token (PAT), a compute type, a compute ID, and a SQL HTTP path. You also choose
 a startup policy in Data Mover.
 
-**Reviewed October 22, 2026** against the official sources linked below and this app's
-[credential fields](../../app/services/secret_catalog.py),
-[input validation](../../app/services/secret_validation.py), and
-[connector](../../app/connectors/databricks.py). These instructions describe the implemented
-connection flow; live acceptance remains pending in the [operator guide](databricks.md).
-
 ![Annotated location map for the workspace URL, token creation, and compute connection details](../screenshots/databricks-credentials-map.svg)
 
-*The map above is an illustration. The Databricks reference screenshot in step 3 and the
-Data Mover screenshot in step 4 are actual captures, with their sources identified.*
+*The map shows where to find the Databricks fields. See the [Connections screenshot](../screenshots/react-connections.jpg) for the Data Mover page.*
 
 ## Before you test a live connection
 
@@ -23,7 +16,7 @@ required [runtime configuration](../configuration.md#production) before entering
 The app defaults to `demo`, which uses emulators: **Connected** in an emulated check does not
 verify remote credentials or access. The connection-check descriptions below apply to live mode.
 
-In **Connections → Status**, read the full check message. An emulated/no-network result is not
+In **Connections**, read the full check message. An emulated/no-network result is not
 a live check. After the operator changes the runtime mode, use **Test connection** again to
 replace any previously saved emulated result. The [Databricks operator gates](databricks.md#operator-gates)
 and live acceptance requirements still apply.
@@ -144,7 +137,7 @@ For either option, enter **only the path** in **SQL HTTP path**, not a browser U
 
 ## 4. Enter the values and test in Data Mover
 
-Open **Connections → Credentials**, scroll to **Databricks**, and fill in:
+On the **Databricks** card in **Connections**, choose **Set up connection** or **Edit credentials**.
 
 | Field | What to enter |
 | --- | --- |
@@ -156,7 +149,7 @@ Open **Connections → Credentials**, scroll to **Databricks**, and fill in:
 | Startup policy | **Start manually** initially, or **Allow automatic startup** when you intend to authorize it |
 | Token expires at (UTC) | Optional: the token's expiry from Databricks, converted to UTC; leave blank if unknown |
 
-Choose **Save and test connection** for the first save, or **Save changes** when editing saved credentials, then review **Connections → Status**. An unchanged credential submission keeps the
+Choose **Save connection** for the first save, or **Save changes** when editing saved credentials, then review **Connections**. An unchanged credential submission keeps the
 previous result without contacting Databricks; use **Test connection** to request a fresh check.
 
 ### See when the token expires
@@ -189,12 +182,6 @@ compute may incur charges; Data Mover does not stop it. See [startup behavior](d
 
 <details>
 <summary>View the actual Data Mover credential screen</summary>
-
-![Actual Data Mover Connections credential screen, with the Databricks form at the bottom](../screenshots/connection-credentials.jpg)
-
-*December 2, 2026 offline-demo capture, version `021226.0`; synthetic credentials only.
-See the [capture gallery and manifest](../screenshots/README.md) for provenance. This shows the
-form layout, not evidence of a live Databricks connection.*
 
 </details>
 
@@ -244,9 +231,9 @@ tag query is not proof of coverage. See the [deployment gates](databricks.md#ope
 
 To rotate an expired or revoked PAT:
 
-1. Open **Connections → Credentials → Databricks** and enter the new PAT. Leave the other
+1. On the **Databricks** card in **Connections**, choose **Edit credentials** and enter the new PAT. Leave the other
    fields blank to keep the saved connection, and enter the new token expiry if known.
-2. Choose **Save changes** and review the live result under **Connections → Status**.
+2. Choose **Save changes** and review the live result under **Connections**.
 3. A changed PAT resets startup consent to **Start manually**. To authorize startup again,
    select **Allow automatic startup** and choose **Save changes** without re-entering the PAT,
    subject to the operator's startup control.

@@ -150,40 +150,40 @@ authorization and application-database exclusion are still revalidated.
 - The diagnostic supervisor renews a five-minute lease every 100 seconds, including during
   terminal-child settlement. A superseded or expired settlement owner cannot save readback
   or cleanup phase evidence. Readback is bounded and independent from the pipeline's success.
-- After restart, reopen the original suite in **Admin → Diagnostics → Recent diagnostic runs**.
+- After restart, reopen the original suite in **Diagnostics → Recent runs**.
   The supervisor resumes eligible checks or reconciles the already-dispatched child. It does
   not replay a published smoke write; uncertain impact or resource identity retains a hold.
 - Cancel requests stop new work and ask the existing child to cancel. Cancellation after
   publication can still require cleanup/reconciliation. Do not stop provider compute just
   because a diagnostic was cancelled.
 - Wait until the suite reaches a terminal state before operator cleanup or resolution. Follow
-  [LD-5 cleanup and reconciliation](../stories/live-deployment-diagnostics-postgresql-smoke-transfer.md#resolve-cleanup-and-reconciliation)
+  [cleanup and reconciliation](diagnostics.md#resolve-cleanup-and-reconciliation)
   for the exact actions. The ordinary child run is not a reusable pipeline; a subsequent smoke
   attempt requires a fresh preview.
 - `DIAGNOSTIC_RUN_RETENTION_DAYS` defaults to 30 days. Unresolved child/resource obligations
   keep the suite and associated evidence beyond that window. The normal pipeline run/event
   retention is separate, and retained diagnostic children remain administrator-only after
   suite expiration.
-- LD-6 binds one accepted matrix plan to per-case scratch previews and a single active suite.
+- A route matrix suite binds one accepted plan to per-case scratch previews and a single active suite.
   Each seed and write uses a deterministic ordinary pipeline child; the seed hold persists until
   the dependent operation and cleanup settle. Resume the original suite, never requeue a
   published phase. If a dataset-creation receipt is missing, the durable provisioning intent
   requires manual reconciliation and further writes stop. Review source/target approval and
-  credential generations if a phase is blocked. Follow the [LD-6 route matrix guide](../stories/live-deployment-diagnostics-route-and-write-mode-coverage.md).
+  credential generations if a phase is blocked. Follow the [route matrix runbook](diagnostics.md#verify-routes-and-write-policies).
 
 ## Reconciliation review
 
 When a run is `failed_needs_reconciliation`, inspect the destination using the provider's native
 tools and compare it with the run's persisted row counts, schema manifest, remote ID, and event
-feed. In the Pipeline monitor, use **Record reconciliation review** only after that inspection.
+feed. In the Pipeline monitor, use **I reviewed destination state** only after that inspection.
 This records an operator event for auditability. For an ordinary saved pipeline it can unlock
 **Run again**; it does not mutate the destination or claim that an uncertain write was safe.
 A new ordinary run should be started only after the operator has confirmed the destination state
 and chosen a safe write policy.
 
 For a diagnostic child, reconciliation does **not** authorize replay. Return to the diagnostic
-suite's **Destination review**, verify the exact scratch resource's disposition and complete the
-required cleanup confirmation. Follow the [smoke recovery workflow](../stories/live-deployment-diagnostics-postgresql-smoke-transfer.md#resolve-cleanup-and-reconciliation);
+suite's **Tracked resources and reconciliation holds** section, verify the exact scratch resource's disposition and complete the
+required cleanup confirmation. Follow the [smoke recovery workflow](diagnostics.md#resolve-cleanup-and-reconciliation);
 a new diagnostic run requires a fresh accepted preview.
 
 ## Logs

@@ -3,7 +3,7 @@
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Local planning IDs are not assigned tracker keys.
 Estimate basis: 12 tasks totaling 72 person-hours (9 person-days at 8 hours/day). Sum Task hrs only. Epic and story hrs are blank to avoid double-counting. Estimates assume engineers familiar with FastAPI, SQLAlchemy, Hedron, HTMX, and this repository. Task hours include implementation, focused verification, and normal review fixes. Dedicated acceptance tasks cover additional cross-layer, database concurrency, and browser evidence. Contingency, production deployment, and external approval waiting are excluded. Re-estimate if the existing authentication or locking contracts require broader changes.","- AP-1 meets every story acceptance criterion with recorded evidence.
 - Promotions preserve prior memberships and account fields, invalidate target sessions, and produce one durable audit event.
@@ -12,7 +12,7 @@ Estimate basis: 12 tasks totaling 72 person-hours (9 person-days at 8 hours/day)
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: None
 Estimate: 72 person-hours across child tasks. Sum Task hrs only. This row adds no effort.","- Only an active administrator with valid CSRF can promote an active verified account. Local-password targets require a password hash, while trusted-header targets do not.
 - Make administrator opens a confirmation naming the account and explaining the permissions and required fresh sign-in. Cancellation submits nothing.
@@ -27,7 +27,7 @@ Estimate: 72 person-hours across child tasks. Sum Task hrs only. This row adds n
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: None
 Estimate: 6 person-hours including this task's implementation, focused verification, and normal review fixes.","- Pending, disabled, unverified, and local-password accounts without a password are rejected.
 - Existing administrators, including a direct self-request, produce an unchanged result without another version increment, revocation, or role-change event.
@@ -36,7 +36,7 @@ Estimate: 6 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T01
 Estimate: 8 person-hours including this task's implementation, focused verification, and normal review fixes.","- Generated PostgreSQL user-lock SQL uses FOR NO KEY UPDATE and never upgrades to FOR UPDATE while waiting for session rows.
 - SQLite uses a real write rather than relying on SELECT FOR UPDATE.
@@ -45,7 +45,7 @@ Estimate: 8 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T01, AP-1-T02
 Estimate: 6 person-hours including this task's implementation, focused verification, and normal review fixes.","- A new database session sees one administrator membership, one version increment, and one role-change event.
 - Injected audit or pre-commit persistence failures roll back membership, version, and revocation together.
@@ -54,7 +54,7 @@ Estimate: 6 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T03
 Estimate: 6 person-hours including this task's implementation, focused verification, and normal review fixes.","- Successful HTMX responses update the directory body, match count, and toast. Ordinary forms redirect with role-updated or already-administrator notices.
 - Expected errors retain their HTTP status and retarget the declared in-dialog feedback region.
@@ -63,7 +63,7 @@ Estimate: 6 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T01, AP-1-T04
 Estimate: 6 person-hours including this task's implementation, focused verification, and normal review fixes.","- Active verified users can open the dialog, while ineligible and existing administrator rows have no promotion action.
 - Local-password eligibility accounts for a missing password hash, and trusted-header users do not require one.
@@ -72,7 +72,7 @@ Estimate: 6 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T04, AP-1-T05
 Estimate: 8 person-hours including this task's implementation, focused verification, and normal review fixes.","- Expected 409 and 503 messages remain visible inside the open dialog and receive focus.
 - Global/dependency failures expose focused page feedback, and expired sessions follow the existing login redirect.
@@ -82,7 +82,7 @@ Estimate: 8 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T03, AP-1-T04
 Estimate: 6 person-hours including this task's implementation, focused verification, and normal review fixes.","- Unauthorized and invalid requests cause no membership, session, version, or role-change audit mutation.
 - The target old access and refresh tokens fail after promotion, and fresh sign-in grants Team and Audit log access in both authentication modes.
@@ -91,7 +91,7 @@ Estimate: 6 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T02, AP-1-T03
 Estimate: 8 person-hours including this task's implementation, focused verification, and normal review fixes.","- Overlapping promotion and target/actor refresh audit writes finish without deadlocks. Actor sessions survive and target tokens are unusable after promotion commits.
 - A target refresh that loses to promotion is rejected, and an old-version concurrent login cannot publish a valid session afterward.
@@ -100,7 +100,7 @@ Estimate: 8 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T02, AP-1-T03
 Estimate: 4 person-hours including this task's implementation, focused verification, and normal review fixes.","- Concurrent success or a safe retryable conflict leaves exactly one committed membership, event, and version increment.
 - Target sessions cannot authenticate after a committed promotion and actor sessions remain valid.
@@ -109,7 +109,7 @@ Estimate: 4 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T04, AP-1-T05, AP-1-T06
 Estimate: 4 person-hours including this task's implementation, focused verification, and normal review fixes.","- Search, status filter, and page survive promotion, and refreshed fragments contain only the declared targets.
 - Ordinary POST redirects show the correct notice and all action/redirect URLs honor the mount prefix.
@@ -118,7 +118,7 @@ Estimate: 4 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T06, AP-1-T10
 Estimate: 6 person-hours including this task's implementation, focused verification, and normal review fixes.","- Errors are visible above the modal backdrop, announced appropriately, and receive keyboard focus. Cancel remains usable.
 - Only retryable outcomes permit another submission. Lost responses show uncertainty guidance and never trigger automatic promotion retries.
@@ -128,7 +128,7 @@ Estimate: 6 person-hours including this task's implementation, focused verificat
 
 Owner role: Engineering
 Status: Proposed / not started
-Implementation plan: ../../docs/plans/administrator-promotion.md
+Implementation plan: https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/plans/administrator-promotion.md
 Depends on: AP-1-T07, AP-1-T08, AP-1-T09, AP-1-T10, AP-1-T11
 Estimate: 4 person-hours including this task's implementation, focused verification, and normal review fixes.","- User documentation matches the released workflow and identifies promotion-only scope.
 - Named security, database concurrency, browser, and mounted-path evidence satisfies the story criteria.

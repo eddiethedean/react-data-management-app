@@ -2,7 +2,7 @@
 "2026-10-01","Epic","CDO-4551","Data Mover: Sensitive Data Guardrails","","As a Data Mover user, I want Data Mover to identify and protect sensitive data before it reaches a destination, so transfers follow our data-handling policies. Add Foundry metadata-based detection and content-based detection of untagged sensitive data. Let users hash or remove sensitive columns, and block a table marked sensitive at the table level.
 
 Jira issue: [CDO-4551](https://idstjira.socom.mil/jira/browse/CDO-4551)
-Epic guide: [Data Mover: Sensitive Data Guardrails](../../docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- Foundry table and column sensitivity markers are detected.
+Epic guide: [Data Mover: Sensitive Data Guardrails](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- Foundry table and column sensitivity markers are detected.
 - A sensitive column can be hashed or removed before transfer.
 - A table-level sensitive marker blocks the transfer.
 - Content detectors identify untagged sensitive columns, including SSNs, and let users hash or remove those columns.
@@ -10,8 +10,8 @@ Epic guide: [Data Mover: Sensitive Data Guardrails](../../docs/stories/CDO-4551-
 "2026-10-01","Story","CDO-4552","Data Mover: Identify sensitive Foundry metadata","CDO-4551","As a pipeline owner, I want Data Mover to identify sensitivity tags in Foundry metadata so I can review sensitive tables and columns before transfer.
 
 Jira issue: [CDO-4552](https://idstjira.socom.mil/jira/browse/CDO-4552)
-Story guide: [Story CDO-4552 — Identify sensitive Foundry metadata](../../docs/stories/CDO-4552-identify-sensitive-foundry-metadata.md)
-Epic guide: [Sensitive Data Guardrails](../../docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- Data Mover checks Foundry metadata for configured sensitivity markers.
+Story guide: [Story CDO-4552 — Identify sensitive Foundry metadata](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4552-identify-sensitive-foundry-metadata.md)
+Epic guide: [Sensitive Data Guardrails](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- Data Mover checks Foundry metadata for configured sensitivity markers.
 - Findings identify whether a marker applies to a table or a column.
 - The review shows the affected table or column and that metadata triggered the finding.
 - Findings do not expose sensitive cell values.",""
@@ -30,8 +30,8 @@ Jira issue: [CDO-4555](https://idstjira.socom.mil/jira/browse/CDO-4555)","- Pipe
 "2026-10-01","Story","CDO-4556","Data Mover: Block tables marked sensitive","CDO-4551","As a pipeline owner, I want Data Mover to block a table marked sensitive in Foundry metadata so that the table cannot be transferred.
 
 Jira issue: [CDO-4556](https://idstjira.socom.mil/jira/browse/CDO-4556)
-Story guide: [Story CDO-4556 — Block tables marked sensitive](../../docs/stories/CDO-4556-block-tables-marked-sensitive.md)
-Epic guide: [Sensitive Data Guardrails](../../docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- A table-level sensitive marker blocks the run before extraction or destination writes begin.
+Story guide: [Story CDO-4556 — Block tables marked sensitive](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4556-block-tables-marked-sensitive.md)
+Epic guide: [Sensitive Data Guardrails](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- A table-level sensitive marker blocks the run before extraction or destination writes begin.
 - The run explains that the table-level marker caused the block.
 - The block applies even if the table has no individually marked columns.",""
 "2026-10-01","Task","CDO-4557","Data Mover: Enforce table-level sensitivity blocks","CDO-4556","Prevent extraction and destination writes when a source table has a table-level sensitive marker.
@@ -45,8 +45,8 @@ Jira issue: [CDO-4558](https://idstjira.socom.mil/jira/browse/CDO-4558)","- Run 
 "2026-10-01","Story","CDO-4559","Data Mover: Choose actions for metadata-tagged columns","CDO-4551","As a pipeline owner, I want to choose how Data Mover handles columns tagged as sensitive so I can hash or remove them before transfer.
 
 Jira issue: [CDO-4559](https://idstjira.socom.mil/jira/browse/CDO-4559)
-Story guide: [Story CDO-4559 — Choose actions for metadata-tagged columns](../../docs/stories/CDO-4559-choose-actions-for-metadata-tagged-columns.md)
-Epic guide: [Sensitive Data Guardrails](../../docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- For each metadata-tagged column, the user can choose Hash or Remove.
+Story guide: [Story CDO-4559 — Choose actions for metadata-tagged columns](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4559-choose-actions-for-metadata-tagged-columns.md)
+Epic guide: [Sensitive Data Guardrails](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- For each metadata-tagged column, the user can choose Hash or Remove.
 - A run cannot proceed while a tagged column has no selected action.
 - The selected action is saved with the pipeline configuration and run.",""
 "2026-10-01","Task","CDO-4560","Data Mover: Add actions for metadata-tagged columns","CDO-4559","Provide Hash and Remove choices for each sensitive column found through metadata.
@@ -64,8 +64,8 @@ Jira issue: [CDO-4562](https://idstjira.socom.mil/jira/browse/CDO-4562)","- A me
 "2026-10-01","Story","CDO-4563","Data Mover: Detect untagged SSNs in source data","CDO-4551","As a pipeline owner, I want Data Mover to detect SSNs in columns that lack sensitivity metadata so untagged sensitive data is still identified.
 
 Jira issue: [CDO-4563](https://idstjira.socom.mil/jira/browse/CDO-4563)
-Story guide: [Story CDO-4563 — Detect untagged SSNs in source data](../../docs/stories/CDO-4563-detect-untagged-ssns-in-source-data.md)
-Epic guide: [Sensitive Data Guardrails](../../docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- Data Mover runs an SSN detector against source values before writing to the destination.
+Story guide: [Story CDO-4563 — Detect untagged SSNs in source data](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4563-detect-untagged-ssns-in-source-data.md)
+Epic guide: [Sensitive Data Guardrails](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- Data Mover runs an SSN detector against source values before writing to the destination.
 - Findings identify the affected column and detector, without displaying matched values.
 - The detector can be extended to support additional sensitive-data patterns.",""
 "2026-10-01","Task","CDO-4564","Data Mover: Implement SSN content detection","CDO-4563","Add a detector for supported SSN formats in source column values.
@@ -83,8 +83,8 @@ Jira issue: [CDO-4566](https://idstjira.socom.mil/jira/browse/CDO-4566)","- Each
 "2026-10-01","Story","CDO-4567","Data Mover: Choose actions for algorithm-detected columns","CDO-4551","As a pipeline owner, I want to choose how Data Mover handles columns flagged by content detectors so I can hash or remove them before transfer.
 
 Jira issue: [CDO-4567](https://idstjira.socom.mil/jira/browse/CDO-4567)
-Story guide: [Story CDO-4567 — Choose actions for algorithm-detected columns](../../docs/stories/CDO-4567-choose-actions-for-algorithm-detected-columns.md)
-Epic guide: [Sensitive Data Guardrails](../../docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- For each column flagged by a content detector, the user can choose Hash or Remove.
+Story guide: [Story CDO-4567 — Choose actions for algorithm-detected columns](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4567-choose-actions-for-algorithm-detected-columns.md)
+Epic guide: [Sensitive Data Guardrails](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- For each column flagged by a content detector, the user can choose Hash or Remove.
 - A run cannot proceed with an unresolved finding.
 - Findings show which detector identified the column, without exposing matched values.",""
 "2026-10-01","Task","CDO-4568","Data Mover: Add actions for content-detected columns","CDO-4567","Provide Hash and Remove choices for columns flagged by content detectors.
@@ -102,8 +102,8 @@ Jira issue: [CDO-4570](https://idstjira.socom.mil/jira/browse/CDO-4570)","- An u
 "2026-10-01","Story","CDO-4571","Data Mover: Apply guardrail actions before destination writes","CDO-4551","As a pipeline owner, I want Data Mover to enforce my selected actions consistently so sensitive columns are handled before transferred data reaches its destination.
 
 Jira issue: [CDO-4571](https://idstjira.socom.mil/jira/browse/CDO-4571)
-Story guide: [Story CDO-4571 — Apply guardrail actions before destination writes](../../docs/stories/CDO-4571-apply-guardrail-actions-before-destination-writes.md)
-Epic guide: [Sensitive Data Guardrails](../../docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- Hash and remove actions apply consistently across all transferred rows and batches.
+Story guide: [Story CDO-4571 — Apply guardrail actions before destination writes](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4571-apply-guardrail-actions-before-destination-writes.md)
+Epic guide: [Sensitive Data Guardrails](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- Hash and remove actions apply consistently across all transferred rows and batches.
 - Removed columns are absent from the destination output.
 - Hashed columns contain transformed values rather than source values.
 - If a run finds a column with no configured action, it stops before destination writes begin and reports that the guardrail needs review.",""
@@ -122,8 +122,8 @@ Jira issue: [CDO-4574](https://idstjira.socom.mil/jira/browse/CDO-4574)","- The 
 "2026-10-01","Story","CDO-4575","Data Mover: Record guardrail findings and decisions","CDO-4551","As a pipeline owner, I want to review which guardrails ran and what actions were applied so I can understand and audit each transfer.
 
 Jira issue: [CDO-4575](https://idstjira.socom.mil/jira/browse/CDO-4575)
-Story guide: [Story CDO-4575 — Record guardrail findings and decisions](../../docs/stories/CDO-4575-record-guardrail-findings-and-decisions.md)
-Epic guide: [Sensitive Data Guardrails](../../docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- The run record shows metadata and content-based findings, selected actions, and whether the run was blocked.
+Story guide: [Story CDO-4575 — Record guardrail findings and decisions](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4575-record-guardrail-findings-and-decisions.md)
+Epic guide: [Sensitive Data Guardrails](https://github.com/eddiethedean/react-data-management-app/blob/7771ee83e9c683f93e78ca228a1689bff7fbecd4/docs/stories/CDO-4551-sensitive-data-guardrails-epic.md)","- The run record shows metadata and content-based findings, selected actions, and whether the run was blocked.
 - Logs and audit records do not contain matched sensitive values.
 - The run record identifies the applicable pipeline and guardrail configuration.",""
 "2026-10-01","Task","CDO-4576","Data Mover: Store guardrail findings and actions in run records","CDO-4575","Record detection sources, affected columns, selected actions, and block outcomes.
