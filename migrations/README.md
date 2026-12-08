@@ -42,6 +42,12 @@ Use the database server's DNS name from its TLS certificate, its port, your auth
 login, and the CA certificate bundle supplied by your provider or database administrator.
 `verify-full` checks the certificate chain and the server name. If your server requires a client
 certificate, set `PGSSLCERT` and `PGSSLKEY` to its certificate and private key files.
+On Unix, set a client private key file you own to mode `0600` before connecting.
+
+```bash
+chmod 0600 "$PGSSLKEY"
+```
+
 [PostgreSQL TLS settings](https://www.postgresql.org/docs/16/libpq-ssl.html).
 
 Enter the database password at the prompt, or set `PGPASSFILE` to the path of a PostgreSQL
