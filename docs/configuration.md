@@ -372,8 +372,8 @@ customer data or arbitrary SQL in the manifest.
   and `DIRECTORY_LOOKUP_VERIFY_TLS`. Compatibility aliases `SMTP_FROM_EMAIL`,
   `DIRECTORY_LOOKUP_TIMEOUT_S`, and `DIRECTORY_LOOKUP_VERIFY_SSL` are accepted
   for environments shared with `jwt-user-management`.
-- The native `rsconnect deploy fastapi` command forwards only the `-E` variables
-  you explicitly provide; omitted optional variables use the application defaults.
+- The native `rsconnect deploy manifest` command sends the environment variables specified with
+  `-E`. Redeploying without `-E` keeps the content's saved environment variables.
 - Environment variables supplied by the process supervisor or hosting
   platform take precedence over values loaded from `.env`, as is standard for
   Pydantic Settings. Keep one authoritative protected configuration per

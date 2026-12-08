@@ -28,7 +28,8 @@ def test_connect_deployment_uses_native_rsconnect_commands() -> None:
     deploy = DEPLOY_DOC.read_text(encoding="utf-8")
 
     assert "rsconnect add" in deploy
-    assert "rsconnect deploy fastapi" in deploy
+    assert "rsconnect write-manifest fastapi" in deploy
+    assert "rsconnect deploy manifest" in deploy
     assert "deploy-connect.sh" not in deploy
     assert "DATA_MOVER_SOURCE_DIR" not in deploy
     assert "DATA_MOVER_ENV_FILE" not in deploy
@@ -54,8 +55,9 @@ def test_connect_deployment_has_direct_publish_safeguards() -> None:
     ):
         assert f"-E {setting}" in deploy
 
-    for excluded in (".env", ".venv", "**/*.db", "tests", "demo-app"):
-        assert f"--exclude '{excluded}'" in deploy
-
+    assert "git archive HEAD app migrations alembic.ini requirements.txt" in deploy
+    assert deploy.count('"$bundle_dir/manifest.json"') == 3
+    assert '--python "$(command -v python)"' in deploy
+    assert "Review the printed file list before publishing." in deploy
     assert "deployment/spool/.keep" in deploy
     assert "No separate worker, email service, janitor, cookie proxy, or Nginx rule" in deploy

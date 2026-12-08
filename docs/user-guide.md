@@ -98,8 +98,10 @@ again without changing it.
 - **Not configured** means the account has no saved credential for that provider.
 - **Untested** means the app could not establish readiness. A Foundry connection can show this
   status before you configure a default dataset RID.
-- **Connected** means the latest check succeeded. The provider still decides what the credential
-  can read or write. In the demo, a successful check is an emulator result.
+- **Connected** means the provider check completed. For MSS and MCS-COP, read the full message.
+  A branch and file count confirms file listing on that branch. If the message says the default
+  dataset was not found, verify the endpoint, token, dataset RID, branch, and permissions before
+  using the connection. In the demo, the check uses a local emulator.
 
 ### Token expiry
 

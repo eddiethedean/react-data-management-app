@@ -106,7 +106,7 @@ def test_configuration_reference_lists_less_common_settings() -> None:
     ):
         assert setting in configuration
 
-    assert "rsconnect deploy fastapi" in configuration
+    assert "rsconnect deploy manifest" in configuration
     assert "Connect deployment helper" not in configuration
 
 

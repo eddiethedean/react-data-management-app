@@ -1215,6 +1215,7 @@ function AuditPage() {
   const detailsHeading = useRef<HTMLHeadingElement>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
+  const [refreshVersion, setRefreshVersion] = useState(0);
   useEffect(() => { setFilter(appliedEventType); setOutcome(appliedOutcome); }, [appliedEventType, appliedOutcome]);
   useEffect(() => {
     let current = true;
@@ -1236,7 +1237,7 @@ function AuditPage() {
       .catch(error => { if (current) setError(error); })
       .finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
-  }, [appliedEventType, appliedOutcome, requestedPage, rawPage, parsedPage, searchString, setSearchParams]);
+  }, [appliedEventType, appliedOutcome, requestedPage, rawPage, parsedPage, searchString, setSearchParams, refreshVersion]);
   useEffect(() => {
     const heading = detailsHeading.current;
     if (!heading) return;
@@ -1251,7 +1252,11 @@ function AuditPage() {
     if (eventType) params.set('event_type', eventType); else params.delete('event_type');
     if (selectedOutcome) params.set('outcome', selectedOutcome); else params.delete('outcome');
     params.delete('page');
-    setSearchParams(params);
+    if (params.toString() === searchString) {
+      setRefreshVersion(current => current + 1);
+    } else {
+      setSearchParams(params);
+    }
   }
   function showPage(page: number) {
     const params = new URLSearchParams(searchString);
@@ -1261,8 +1266,8 @@ function AuditPage() {
   return <>
     <PageTitle eyebrow="ADMINISTRATION" title="Audit log" description="Filter, page through, and inspect security and data-operation events." />
     <ErrorText error={error} />
-    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">EVENT HISTORY</div><h2>Recent activity <span className="count-badge">{pageInfo.total}</span></h2></div><div className="filter-row"><TextInput placeholder="Event type or reference" value={filter} onChange={event => setFilter(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={outcome} onChange={event => setOutcome(event.target.value)}><option value="">All outcomes</option>{!['success', 'failure', 'denied', 'blocked'].includes(outcome) && outcome && <option value={outcome}>{outcome}</option>}<option value="success">Success</option><option value="failure">Failure</option><option value="denied">Denied</option><option value="blocked">Blocked</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
-      {loading ? <LoadingState /> : items.length === 0 ? <Empty title="No matching events" detail="Try a broader event type or outcome filter." /> : <>
+    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">EVENT HISTORY</div><h2>Recent activity {!loading && !error && <span className="count-badge">{pageInfo.total}</span>}</h2></div><div className="filter-row"><TextInput placeholder="Event type or reference" value={filter} onChange={event => setFilter(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={outcome} onChange={event => setOutcome(event.target.value)}><option value="">All outcomes</option>{!['success', 'failure', 'denied', 'blocked'].includes(outcome) && outcome && <option value={outcome}>{outcome}</option>}<option value="success">Success</option><option value="failure">Failure</option><option value="denied">Denied</option><option value="blocked">Blocked</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
+      {loading ? <LoadingState /> : error ? null : items.length === 0 ? <Empty title="No matching events" detail="Try a broader event type or outcome filter." /> : <>
         <div className="table-wrap"><table className="audit-table">
           <thead><tr><th>Event</th><th>Outcome</th><th>Actor</th><th>Target</th><th>Time</th><th>Reference</th><th scope="col">Actions</th></tr></thead>
           <tbody>{items.map(item => {

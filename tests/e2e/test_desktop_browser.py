@@ -674,6 +674,33 @@ def test_react_audit_filters_follow_bookmarks_history_and_current_request(demo_s
         expect(page).to_have_url(f"{demo_server}/admin/audit?event_type=auth.login")
 
 
+def test_react_audit_reapplies_current_filter_after_error(demo_server) -> None:
+    requests: list[str] = []
+    failure = "Audit temporarily unavailable."
+
+    def respond_audit(route: Route) -> None:
+        requests.append(route.request.url)
+        if len(requests) == 1:
+            route.fulfill(status=503, json={"detail": failure})
+        else:
+            route.continue_()
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.route("**/api/ui/v1/admin/audit?*", respond_audit)
+        page.get_by_role("link", name="Audit log").click()
+        expect(page.get_by_text(failure, exact=False)).to_be_visible()
+        expect(page.get_by_role("heading", name="No matching events")).to_have_count(0)
+
+        page.get_by_role("button", name="Filter", exact=True).click()
+        expect(page.get_by_role("table")).to_be_visible()
+        expect(page.get_by_text(failure, exact=False)).to_have_count(0)
+        expect(page).to_have_url(f"{demo_server}/admin/audit")
+        assert len(requests) == 2
+        assert requests[0] == requests[1]
+
+
 def test_react_skip_link_preserves_deep_link_and_works_in_both_themes(demo_server) -> None:
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(viewport={"width": 1440, "height": 1000})

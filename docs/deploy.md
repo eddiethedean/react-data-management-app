@@ -10,19 +10,17 @@
 
 Have a PostgreSQL `DATABASE_URL` that the deployment and the migration terminal can reach. Use a
 direct connection or a session pool so the app can receive PostgreSQL queue notifications. Have
-Python 3.11 and Node.js 24 on the machine building the app, plus the approved email domains and
-provider hosts for your deployment. Connect also needs publish access, a Python 3.11 runtime, and
-an approved SMTP relay. Review the [production security gate](../SECURITY.md#production-security-gate)
+Python 3.11, plus the approved email domains and provider hosts for your deployment.
+Workbench uses Node.js 24 to build the desktop interface. Connect needs publish access, a
+Python 3.11 runtime, and an approved SMTP relay. Review the [production security gate](../SECURITY.md#production-security-gate)
 and [authentication modes](auth-modes.md) before publishing shared content.
 
-From the checkout, install the app, build the React assets, and prepare a private environment file.
+From the checkout, install the app and prepare a private environment file.
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-npm ci
-npm run build
 test -f .env || cp .env.example .env
 chmod 600 .env
 ```
@@ -59,9 +57,10 @@ backend delivers messages to the session's app log. [Posit's Workbench proxy gui
 
 ### 2. Prepare the database and start
 
-Use the same spool path you set in `.env`.
+Build the React interface and create the spool directory you configured in `.env`.
 
 ```bash
+npm ci && npm run build
 mkdir -p /path/to/data-mover-spool
 chmod 700 /path/to/data-mover-spool
 bash scripts/run-workbench.sh migrate
@@ -80,8 +79,8 @@ Open the printed URL and sign in. For subsequent sessions, run only
 
 ## Connect
 
-Run these steps in Bash from the publishing checkout. Use a clean checkout with the built assets
-from [Before you start](#before-you-start).
+Run these steps in Bash from the checkout of the commit you want to publish. The Connect bundle
+uses the React assets included in that commit. Complete [Before you start](#before-you-start) first.
 
 ### 1. Configure Connect values
 
@@ -107,7 +106,6 @@ set -a
 set +a
 mkdir -p deployment/spool
 chmod 700 deployment/spool
-touch deployment/spool/.keep
 python -m app migrate && python -m app schema-status
 ```
 
@@ -133,14 +131,15 @@ python -m pip install rsconnect-python
 )
 ```
 
-Run this command for the first deployment. Add the `-E` options for any other settings you use.
+Follow [Prepare and inspect a Connect bundle](#prepare-and-inspect-a-connect-bundle) in the same
+shell. Then publish the reviewed manifest. Add the `-E` options for any other settings you use.
 For trusted-header authentication, replace `-E PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED` with
 `-E TRUSTED_PROXY_IPS` and add `-E TRUSTED_IDENTITY_HEADER` if you set a custom header.
 For an authenticated SMTP relay, add `-E SMTP_USERNAME -E SMTP_PASSWORD`.
 
 ```bash
-rsconnect deploy fastapi \
-  --name my-connect --title "Data Mover" --entrypoint app.main:app --new \
+rsconnect deploy manifest \
+  --name my-connect --title "Data Mover" --new \
   -E APP_ENV -E PUBLIC_BASE_URL -E DATABASE_URL \
   -E JWT_SECRET -E SESSION_PEPPER -E CSRF_SECRET \
   -E API_TOKEN_ENCRYPTION_KEYS -E API_TOKEN_ACTIVE_KEY_ID \
@@ -148,16 +147,13 @@ rsconnect deploy fastapi \
   -E COOKIE_SECURE -E COOKIE_PATH -E ALLOWED_EMAIL_DOMAINS \
   -E EMAIL_BACKEND -E EMAIL_REDACT_SENT_BODIES -E EMAIL_FROM -E SMTP_HOST -E SMTP_PORT \
   -E DATA_MOVER_MODE -E PIPELINE_SPOOL_ROOT -E PIPELINE_ALLOWED_HTTPS_HOSTS \
-  --exclude '.env' --exclude '.env.*' --exclude '.dev-*' --exclude '.venv' --exclude 'node_modules' \
-  --exclude '**/__pycache__/*' --exclude '**/*.db' --exclude '**/*.sqlite3' \
-  --exclude 'tests' --exclude 'demo-app' --exclude 'deployment/spool/**' \
-  ./ deployment/spool/.keep
+  "$bundle_dir/manifest.json"
 ```
 
-Connect installs the runtime dependencies from `requirements.txt` and serves the built React
-assets. The extra `.keep` file adds the empty spool directory to the bundle. The `-E NAME` options
-send settings from the shell to Connect's content environment. Add `--no-verify` only if the
-publishing host cannot reach the content URL, then verify from a browser with access.
+Connect installs dependencies from `requirements.txt` and serves the bundled React assets.
+The `-E NAME` options send settings from the shell to Connect's content environment.
+Add `--no-verify` only if the publishing host cannot reach the content URL, then verify from a
+browser with access.
 [Posit's FastAPI publishing guide](https://docs.posit.co/connect/user/fastapi/) ·
 [Posit's CLI environment settings](https://docs.posit.co/connect/user/publishing-cli/#environment-variables).
 
@@ -176,31 +172,63 @@ publishing host cannot reach the content URL, then verify from a browser with ac
 
 ### Redeploy on Connect
 
-1. Build the new checkout with `npm ci && npm run build` and prepare `deployment/spool/.keep`
-   as in step 2. Copy the existing content GUID from Connect's **Info** tab.
-2. For a schema change, schedule a maintenance window, pause submissions, wait for active work to
-   finish, and take a recoverable database backup. Use the deployed database settings to run
-   `python -m app migrate` from the new checkout. Before every publish, confirm that
-   `python -m app schema-status` reports **Current** equal to **Head** using the deployment's
-   database settings.
-   [Migration guide](../migrations/README.md) · [Pause and resume procedure](#update-a-running-deployment).
-3. Publish to the existing GUID. This command preserves the content's saved settings and secrets.
+1. In the checkout of the new commit, activate the Python environment and
+   [prepare and inspect the bundle](#prepare-and-inspect-a-connect-bundle). Copy the existing
+   content GUID from Connect's **Info** tab.
+2. For a schema change, follow [Run a schema-changing update](#update-a-running-deployment).
+   Before every publish, verify with the deployed database settings that
+   `python -m app schema-status` reports **Current** equal to **Head**.
+3. If you locked the content, unlock it immediately before publishing. Publish the reviewed
+   manifest to the existing GUID to preserve the content's settings and secrets.
 
 ```bash
-rsconnect deploy fastapi \
-  --name my-connect --app-id YOUR_EXISTING_CONTENT_GUID --entrypoint app.main:app \
-  --exclude '.env' --exclude '.env.*' --exclude '.dev-*' --exclude '.venv' --exclude 'node_modules' \
-  --exclude '**/__pycache__/*' --exclude '**/*.db' --exclude '**/*.sqlite3' \
-  --exclude 'tests' --exclude 'demo-app' --exclude 'deployment/spool/**' \
-  ./ deployment/spool/.keep
+rsconnect deploy manifest \
+  --name my-connect --guid YOUR_EXISTING_CONTENT_GUID \
+  "$bundle_dir/manifest.json"
 ```
 
-Repeat [the verification in step 4](#4-set-access-and-verify), then resume submissions if paused.
+Repeat [the verification in step 4](#4-set-access-and-verify) and reopen an existing run. Bring
+other app processes back with the matching release, then [resume submissions](#resume-submissions)
+if you paused them.
 To change configuration, edit the content environment in Connect and restart it. If you pass a
 replacement with `-E`, Connect applies it before uploading the bundle, even if the publish fails.
 [Posit's CLI environment settings](https://docs.posit.co/connect/user/publishing-cli/#environment-variables).
 
 ## Operator reference
+
+### Prepare and inspect a Connect bundle
+
+Run from the repository root in the active Python environment with `rsconnect-python` installed.
+Stage the runtime files from the commit in a fresh directory. The staged `.keep` creates the spool
+directory when Connect installs the bundle.
+
+```bash
+bundle_dir="$(mktemp -d)" &&
+(
+  set -e -o pipefail
+  git archive HEAD app migrations alembic.ini requirements.txt | tar -xf - -C "$bundle_dir"
+  mkdir -p "$bundle_dir/deployment/spool"
+  touch "$bundle_dir/deployment/spool/.keep"
+)
+```
+
+If the deployment uses a bundle-relative CA path, copy only its approved public CA certificates
+to that path in the staging directory. Supply secrets through Connect's content environment.
+
+```bash
+(
+  cd "$bundle_dir" &&
+    rsconnect write-manifest fastapi --entrypoint app.main:app \
+      --python "$(command -v python)" ./ deployment/spool/.keep
+) &&
+python -c 'import json, sys; print(*sorted(json.load(open(sys.argv[1]))["files"]), sep="\n")' \
+  "$bundle_dir/manifest.json"
+```
+
+Review the printed file list before publishing. It should contain the application, migrations,
+dependencies, React assets, spool placeholder, and any approved public CA files you added.
+The publish command uploads this manifest and its listed files.
+[Posit Connect manifests](https://docs.posit.co/connect/user/manifest/).
 
 ### Generate application secrets
 
@@ -221,21 +249,34 @@ print("API_TOKEN_ACTIVE_KEY_ID=production-v1")
 SECRETS
 ```
 
-### Update a running deployment
+<a id="update-a-running-deployment"></a>
 
-Use this procedure before maintenance that requires the transfer queue to drain. Run the commands with the
-deployed database settings.
+### Run a schema-changing update
+
+Schedule a maintenance window. With the current release and its deployed database settings,
+pause submissions, then check the queue.
 
 ```bash
 python -m app submissions pause
 python -m app submissions status
 ```
 
-Wait for zero queued or active transfers and zero active diagnostic suites. Review outstanding
-reconciliation and cleanup holds. Publish the new bundle, confirm readiness, sign in through the
-mounted URL, reopen existing runs and suites, and sign out. If rollback is needed, use the previous
-verified package and follow the [database rollback guidance](../migrations/README.md).
-When the deployment is ready, resume new work.
+1. Wait for zero queued or active transfers and zero active diagnostic suites. Review any
+   reconciliation and cleanup holds.
+2. In Connect, lock the content from **General → Danger Zone**. Confirm its processes have
+   stopped. Stop any other Data Mover processes that share the database, including Workbench
+   sessions. Keep them stopped through migration.
+   [Posit Connect content locking](https://docs.posit.co/connect/user/content-settings/#locking-content).
+3. Take a recoverable database backup. From the new checkout, run
+   `python -m app migrate && python -m app schema-status` with the deployed database settings.
+   Confirm **Current** equals **Head** before unlocking anything.
+4. Return to [Redeploy on Connect](#redeployment-preserve-existing-secrets) with the content
+   locked. Keep the maintenance window open through verification. If rollback is needed, use the
+   previous verified bundle and follow the [database rollback guidance](../migrations/README.md).
+
+#### Resume submissions
+
+When verification passes, resume new work with the new release and deployed database settings.
 
 ```bash
 python -m app submissions resume

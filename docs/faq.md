@@ -48,13 +48,11 @@ No. Data Mover encrypts complete credential bundles at rest and provides field-s
 plaintext reveal. Masked placeholders indicate saved values; leave them blank to retain them. Deleting Data Mover's copy does not revoke the credential at its provider.
 
 **What does connection “Connected” mean?**
-In real mode, the latest provider connection check succeeded. Databricks SQL readiness has a
-separate status. In demo mode it means
-only that the saved fields are ready for the process-local emulator; the message explicitly says no
-network request occurred. Demo status never proves that a hostname is reachable or a credential is
-valid. A Foundry health check without a default dataset RID remains **Untested**; a successful
-dataset creation can establish authentication/authorization and set **Connected**. Neither result
-grants access beyond the token's provider permissions.
+Read the check message on the provider card. For MSS and MCS-COP, **Connected** can accompany
+“Default dataset was not found.” Verify the endpoint, token, dataset RID, branch, and permissions
+before relying on dataset access. A message with a branch and file count confirms file listing
+on that branch. Databricks shows SQL readiness separately. In the demo, **Connected** means
+the connection is ready for the local emulator.
 
 **Is Databricks supported?**
 `make demo` includes an offline Databricks connection with a simulated running warehouse,
