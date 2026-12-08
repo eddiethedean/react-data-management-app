@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 
 from fastapi import Request, Response, status
+from fastapi.staticfiles import StaticFiles
 from starlette._utils import get_route_path
+from starlette.types import Scope
 
 from app.infrastructure.http_mount import mounted_path
 from app.security.cookies import COLOR_MODE_COOKIE, request_cookie_values
@@ -27,6 +29,16 @@ _REACT_PATHS = {
     "/admin/audit",
     "/admin/diagnostics",
 }
+
+
+class MountedStaticFiles(StaticFiles):
+    def get_path(self, scope: Scope) -> str:
+        app_root = scope.get("app_root_path", "")
+        root = scope.get("root_path", "")
+        # Workbench can strip the app prefix while keeping it in the ASGI root.
+        if app_root and root.startswith(f"{app_root}/") and get_route_path(scope) == scope["path"]:
+            scope = {**scope, "root_path": root[len(app_root) :]}
+        return super().get_path(scope)
 
 
 def should_serve_react(request: Request) -> bool:

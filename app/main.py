@@ -19,7 +19,6 @@ from urllib.parse import urlencode
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
 from fastapi_workbench import resolve_deployment
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -47,7 +46,7 @@ from app.scheduled_events import midnight_event_scheduler
 from app.schema import assert_schema_current
 from app.services.auth import ensure_default_roles
 from app.services.submission_admission import SubmissionsPaused
-from app.ui.react_shell import react_shell_response, should_serve_react
+from app.ui.react_shell import MountedStaticFiles, react_shell_response, should_serve_react
 
 settings = get_settings()
 configure_logging(level=settings.log_level, log_format=settings.log_format)
@@ -983,7 +982,7 @@ def _build_app(configuration: Settings, app_lifespan) -> FastAPI:
     instance.state.execution = None
     instance.state.runtime_lifecycle = "not_started"
     static = Path(__file__).resolve().parent / "static"
-    instance.mount("/assets", StaticFiles(directory=static), name="assets")
+    instance.mount("/assets", MountedStaticFiles(directory=static), name="assets")
     instance.include_router(react_api_router)
     instance.add_api_route("/health", health, include_in_schema=False)
     instance.add_api_route("/ready", ready, include_in_schema=False)

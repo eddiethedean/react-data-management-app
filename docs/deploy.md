@@ -40,10 +40,10 @@ if you need new keys.
 
 ### 1. Configure the session
 
-In Workbench, choose **New Session → VS Code → Launch**. Open a Bash terminal in the session
-with the Workbench extension enabled. Complete [Before you start](#before-you-start) in that
-terminal, then add the following settings to `.env`. Replace the spool path with an absolute path
-to a private directory you control.
+In Workbench, choose **New Session → VS Code → Launch**. Open the session from the dashboard if
+it does not open automatically. In VS Code, open a Bash terminal with the Workbench extension
+enabled. Complete [Before you start](#before-you-start) in that terminal, then add the following
+settings to `.env`. Replace the spool path with an absolute path to a private directory you control.
 
 ```dotenv
 APP_ENV=development
@@ -163,8 +163,8 @@ This also works when Connect's draft URL fails the CLI startup check.
 1. In Connect, confirm the Python 3.11 runtime. Set `PUBLIC_BASE_URL` in the content environment to
    the exact external content URL, then restart. Use the same URL in your private maintenance
    configuration.
-2. Open the content URL and sign in. Append `/health` and `/ready` to the content URL to confirm
-   they return `{"status":"ok"}` and `{"status":"ready"}`.
+2. Open the content URL in a fresh browser session and sign in. Append `/health` and `/ready`
+   to the content URL to confirm they return `{"status":"ok"}` and `{"status":"ready"}`.
 3. Test an approved connection in **Connections**. An administrator can select **Start readiness
    suite** in **Diagnostics** and review the saved results. Review the Databricks cost notice
    before starting the suite. Run a test transfer only with an approved source and destination.

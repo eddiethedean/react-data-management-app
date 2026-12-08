@@ -423,28 +423,42 @@ def test_upload_part_budget_preserves_full_size_file_and_rejects_extra_parts(
         assert db.scalar(select(func.count()).select_from(PipelineUpload)) == 1
 
 
-def test_react_shell_is_default_and_serves_mounted_assets(access_app, client: TestClient):
+def test_react_shell_is_default(access_app, client: TestClient):
     assert 'id="root"' in client.get("/login").text
     assert 'id="root"' in client.get("/login?legacy=1").text
     assert client.head("/login").status_code == 200
     for path in ("/hedron-static/htmx.js", "/app-assets/hedron-desktop.css", "/assets/app.js"):
         assert client.get(path).status_code == 404
     assert client.post("/login", data={"email": "unused@example.gov"}).status_code == 404
-    mount = "/content/react-test"
+
+
+@pytest.mark.parametrize(
+    ("mount", "proxy_strips_prefix"),
+    [
+        ("/content/react-test", False),
+        ("/s/session/p/react-test", True),
+    ],
+)
+def test_react_shell_serves_mounted_assets(access_app, mount, proxy_strips_prefix):
+    path_prefix = "" if proxy_strips_prefix else mount
     mounted = TestClient(
         access_app, root_path=mount, follow_redirects=False, client=("127.0.0.1", 50000)
     )
     try:
-        page = mounted.get(f"{mount}/profile")
+        page = mounted.get(f"{path_prefix}/profile")
         assert page.status_code == 200, page.text
         assert f'name="api-base" content="{mount}/api/ui/v1"' in page.text
-        manifest = mounted.get(f"{mount}/assets/react/react-assets.json")
+        manifest = mounted.get(f"{path_prefix}/assets/react/react-assets.json")
         assert manifest.status_code == 200
-        script = json.loads(manifest.text)["index.html"]["file"]
+        assets = manifest.json()["index.html"]
+        script = assets["file"]
         assert f'src="{mount}/assets/react/{script}"' in page.text
-        assert mounted.get(f"{mount}/assets/react/{script}").status_code == 200
-        assert mounted.get(f"{mount}/api/ui/v1/session").json()["mount_path"] == mount
-        assert mounted.get(f"{mount}/api/ui/v1/account").status_code == 401
+        assert mounted.get(f"{path_prefix}/assets/react/{script}").status_code == 200
+        for stylesheet in assets["css"]:
+            assert f'href="{mount}/assets/react/{stylesheet}"' in page.text
+            assert mounted.get(f"{path_prefix}/assets/react/{stylesheet}").status_code == 200
+        assert mounted.get(f"{path_prefix}/api/ui/v1/session").json()["mount_path"] == mount
+        assert mounted.get(f"{path_prefix}/api/ui/v1/account").status_code == 401
     finally:
         mounted.close()
 
