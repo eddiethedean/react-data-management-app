@@ -7,10 +7,11 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from urllib.parse import parse_qs, urlparse
 
 import httpx2
 import pytest
-from playwright.sync_api import Page, Route, expect, sync_playwright
+from playwright.sync_api import Dialog, Page, Route, expect, sync_playwright
 
 from tests.test_integration_system import (
     ISOLATED_CLI,
@@ -293,3 +294,555 @@ def test_react_desktop_inline_audit_and_account_feedback(demo_server) -> None:
         expect(confirmation).to_have_attribute("aria-invalid", "true")
         confirmation.fill("Desktop-48!New-Password")
         expect(page.get_by_role("alert")).to_have_count(0)
+
+
+def test_react_admin_promotion_confirmation_refresh_and_focus(demo_server) -> None:
+    target_id = "promotion-target"
+    target_email = "promotion.target@example.gov"
+    unverified_email = "promotion.unverified@example.gov"
+    promoted = False
+    directory_requests: list[dict[str, list[str]]] = []
+    promotion_calls = 0
+    outcomes = ["rejected", "lost", "success"]
+
+    def account(email: str, *, verified: bool = True, roles: list[str] | None = None) -> dict:
+        return {
+            "id": target_id if email == target_email else "promotion-unverified",
+            "email": email,
+            "full_name": "Promotion Target",
+            "status": "active",
+            "roles": roles or ["user"],
+            "verified": verified,
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+
+    def handle_team_api(route: Route) -> None:
+        nonlocal promoted, promotion_calls
+        request = route.request
+        path = urlparse(request.url).path
+        if request.method == "GET" and path.endswith("/admin/users"):
+            query = parse_qs(urlparse(request.url).query)
+            directory_requests.append(query)
+            page_number = int(query.get("page", ["1"])[0])
+            items = (
+                []
+                if page_number == 1
+                else [
+                    account(
+                        target_email, roles=["administrator", "user"] if promoted else ["user"]
+                    ),
+                    account(unverified_email, verified=False),
+                ]
+            )
+            route.fulfill(json={"items": items, "page": page_number, "pages": 2, "total": 26})
+            return
+        if request.method == "POST" and path.endswith(f"/{target_id}/promote"):
+            promotion_calls += 1
+            outcome = outcomes[promotion_calls - 1]
+            if outcome == "rejected":
+                route.fulfill(
+                    status=409,
+                    headers={"X-Support-Reference": "ref-aabbccddeeff0011"},
+                    json={"detail": "Promotion was rejected."},
+                )
+            elif outcome == "lost":
+                route.abort()
+            else:
+                promoted = True
+                route.fulfill(json={"result": "promoted"})
+            return
+        route.continue_()
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.route("**/api/ui/v1/admin/users**", handle_team_api)
+        page.goto(f"{demo_server}/admin/users")
+        page.get_by_placeholder("Search name or email").fill("promotion")
+        page.locator(".filter-row select").select_option("active")
+        page.get_by_role("button", name="Filter").click()
+        expect(page.get_by_text("Page 1 of 2 · 26 accounts")).to_be_visible()
+        page.get_by_role("button", name="Next").click()
+        target = page.get_by_role("row").filter(has_text=target_email)
+        promote = target.get_by_role("button", name="Promote")
+        expect(promote).to_be_visible()
+        expect(
+            page.get_by_role("row")
+            .filter(has_text=unverified_email)
+            .get_by_role("button", name="Promote")
+        ).to_have_count(0)
+        assert directory_requests[-1].get("q") == ["promotion"]
+        assert directory_requests[-1].get("status_filter") == ["active"]
+        assert directory_requests[-1].get("page") == ["2"]
+
+        promote.click()
+        dialog = page.get_by_role("dialog", name="Make administrator")
+        expect(dialog).to_be_visible()
+        expect(dialog).to_contain_text(target_email)
+        expect(dialog).to_contain_text("Their current sessions will end")
+        expect(dialog.get_by_role("button", name="Cancel")).to_be_focused()
+        expect(dialog.get_by_role("button", name="Make administrator")).to_be_enabled()
+        assert promotion_calls == 0
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        expect(promote).to_be_focused()
+
+        promote.click()
+        dialog = page.get_by_role("dialog", name="Make administrator")
+        page.keyboard.press("Tab")
+        expect(dialog.get_by_role("button", name="Make administrator")).to_be_focused()
+        page.keyboard.press("Tab")
+        expect(dialog.get_by_role("button", name="Cancel")).to_be_focused()
+        dialog.get_by_role("button", name="Cancel").click()
+        expect(dialog).to_have_count(0)
+        expect(promote).to_be_focused()
+        assert promotion_calls == 0
+
+        promote.click()
+        dialog = page.get_by_role("dialog", name="Make administrator")
+        dialog.get_by_role("button", name="Make administrator").click()
+        expect(dialog.get_by_role("alert")).to_contain_text("Promotion was rejected.")
+        expect(dialog).to_contain_text("ref-aabbccddeeff0011")
+        expect(dialog.locator("#promotion-dialog-feedback")).to_be_focused()
+        expect(dialog.get_by_role("button", name="Make administrator")).to_be_enabled()
+        assert directory_requests[-1].get("q") == ["promotion"]
+        assert directory_requests[-1].get("status_filter") == ["active"]
+        assert directory_requests[-1].get("page") == ["2"]
+
+        dialog.get_by_role("button", name="Make administrator").click()
+        expect(dialog.get_by_role("alert")).to_contain_text("response was lost")
+        expect(dialog.get_by_role("button", name="Make administrator")).to_be_enabled()
+        assert directory_requests[-1].get("q") == ["promotion"]
+        assert directory_requests[-1].get("status_filter") == ["active"]
+        assert directory_requests[-1].get("page") == ["2"]
+
+        dialog.get_by_role("button", name="Make administrator").click()
+        expect(dialog).to_have_count(0)
+        expect(page.get_by_role("status")).to_contain_text("The account is now an administrator")
+        expect(page.get_by_role("heading", name="Accounts")).to_be_focused()
+        expect(
+            page.get_by_role("row")
+            .filter(has_text=target_email)
+            .get_by_role("button", name="Promote")
+        ).to_have_count(0)
+        assert directory_requests[-1].get("q") == ["promotion"]
+        assert directory_requests[-1].get("status_filter") == ["active"]
+        assert directory_requests[-1].get("page") == ["2"]
+        assert promotion_calls == 3
+
+
+def test_react_invitation_role_defaults_and_admin_requires_confirmation(demo_server) -> None:
+    invitations: list[dict] = []
+
+    def handle_invitations(route: Route) -> None:
+        if route.request.method == "POST":
+            body = route.request.post_data_json or {}
+            invitations.append(body)
+            route.fulfill(
+                json={
+                    "id": f"invite-{len(invitations)}",
+                    "email": body["email"],
+                    "role": body["role_name"],
+                    "expires_at": "2026-12-31T00:00:00Z",
+                }
+            )
+            return
+        route.continue_()
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.route("**/api/ui/v1/admin/invitations**", handle_invitations)
+        page.goto(f"{demo_server}/admin/users")
+        recipient = page.get_by_label("Invitee email")
+        role = page.get_by_label("Invitation role")
+        expect(role).to_have_value("user")
+
+        recipient.fill("new.member@example.gov")
+        page.get_by_role("button", name="Send invite").click()
+        expect(
+            page.get_by_role("status").filter(
+                has_text="Invitation sent to new.member@example.gov as User"
+            )
+        ).to_be_visible()
+        assert invitations == [{"email": "new.member@example.gov", "role_name": "user"}]
+
+        role.select_option("administrator")
+        recipient.fill("new.admin@example.gov")
+        dismissed_dialogs: list[str] = []
+
+        def dismiss_admin_invitation(dialog: Dialog) -> None:
+            dismissed_dialogs.append(dialog.message)
+            dialog.dismiss()
+
+        page.once("dialog", dismiss_admin_invitation)
+        page.get_by_role("button", name="Send invite").click()
+        assert len(dismissed_dialogs) == 1
+        assert "new.admin@example.gov" in dismissed_dialogs[0]
+        assert "administrator" in dismissed_dialogs[0].casefold()
+        assert len(invitations) == 1
+
+        accepted_dialogs: list[str] = []
+
+        def accept_admin_invitation(dialog: Dialog) -> None:
+            accepted_dialogs.append(dialog.message)
+            dialog.accept()
+
+        page.once("dialog", accept_admin_invitation)
+        page.get_by_role("button", name="Send invite").click()
+        expect(
+            page.get_by_role("status").filter(
+                has_text="Invitation sent to new.admin@example.gov as Administrator"
+            )
+        ).to_be_visible()
+        assert len(accepted_dialogs) == 1
+        assert invitations[-1] == {"email": "new.admin@example.gov", "role_name": "administrator"}
+
+
+def test_react_audit_filters_follow_bookmarks_history_and_current_request(demo_server) -> None:
+    held: list[Route] = []
+    requests: list[dict[str, list[str]]] = []
+    reference = "ref-0123456789abcdef"
+
+    def respond_audit(route: Route) -> None:
+        query = parse_qs(urlparse(route.request.url).query)
+        requests.append(query)
+        event_type = query.get("event_type", [""])[0].strip()[:100]
+        outcome = query.get("outcome", [""])[0].strip()[:40]
+        requested_page = int(query.get("page", ["1"])[0])
+        if event_type == "slow.event":
+            held.append(route)
+            return
+        pages = 1 if event_type.startswith("ref-") else 3
+        page_number = min(requested_page, pages)
+        item = {
+            "id": f"audit-{event_type or 'all'}-{page_number}",
+            "event_type": "admin.user.promoted"
+            if event_type.startswith("ref-")
+            else event_type or "auth.login",
+            "outcome": outcome or "success",
+            "occurred_at": "2026-12-08T12:00:00Z",
+            "actor": "admin@example.gov",
+            "target": "member@example.gov",
+            "request_id": reference,
+            "detail": {"source": "desktop test"},
+        }
+        total = 1 if pages == 1 else 101
+        route.fulfill(
+            json={
+                "items": [item],
+                "total": total,
+                "page": page_number,
+                "pages": pages,
+                "event_type": event_type,
+                "outcome": outcome,
+            }
+        )
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.route("**/api/ui/v1/admin/audit**", respond_audit)
+        page.goto(f"{demo_server}/admin/audit?event_type=auth.login&outcome=success&page=2")
+        event_filter = page.get_by_placeholder("Event type or reference")
+        outcome_filter = page.locator(".filter-row select")
+        expect(event_filter).to_have_value("auth.login")
+        expect(outcome_filter).to_have_value("success")
+        expect(page.get_by_text("Page 2 of 3 · 101 events")).to_be_visible()
+        expect(page.get_by_role("row").filter(has_text="auth.login")).to_be_visible()
+
+        page.get_by_role("button", name="Next").click()
+        expect(page).to_have_url(
+            f"{demo_server}/admin/audit?event_type=auth.login&outcome=success&page=3"
+        )
+        expect(page.get_by_text("Page 3 of 3 · 101 events")).to_be_visible()
+        page.get_by_role("button", name="Previous").click()
+        expect(page).to_have_url(
+            f"{demo_server}/admin/audit?event_type=auth.login&outcome=success&page=2"
+        )
+        page.reload()
+        expect(page.get_by_text("Page 2 of 3 · 101 events")).to_be_visible()
+
+        page.goto(f"{demo_server}/admin/audit?event_type=auth.login&outcome=legacy_outcome&page=99")
+        expect(outcome_filter).to_have_value("legacy_outcome")
+        expect(page.get_by_text("Page 3 of 3 · 101 events")).to_be_visible()
+        expect(page).to_have_url(
+            f"{demo_server}/admin/audit?event_type=auth.login&outcome=legacy_outcome&page=3"
+        )
+        event_filter.fill(reference)
+        event_filter.press("Enter")
+        expect(page.get_by_role("row").filter(has_text="admin.user.promoted")).to_be_visible()
+        expect(event_filter).to_have_value(reference)
+        expect(outcome_filter).to_have_value("legacy_outcome")
+        expect(page).to_have_url(
+            f"{demo_server}/admin/audit?event_type={reference}&outcome=legacy_outcome"
+        )
+        page.go_back()
+        expect(event_filter).to_have_value("auth.login")
+        expect(outcome_filter).to_have_value("legacy_outcome")
+        expect(page.get_by_text("Page 3 of 3 · 101 events")).to_be_visible()
+        page.go_forward()
+        expect(event_filter).to_have_value(reference)
+        expect(page.get_by_role("row").filter(has_text="admin.user.promoted")).to_be_visible()
+
+        page.goto(f"{demo_server}/admin/audit?event_type=auth.login&outcome=blocked&page=invalid")
+        expect(page.get_by_text("Page 1 of 3 · 101 events")).to_be_visible()
+        expect(page).to_have_url(
+            f"{demo_server}/admin/audit?event_type=auth.login&outcome=blocked&page=1"
+        )
+        assert requests[-1]["page"] == ["1"]
+
+        page.goto(f"{demo_server}/admin/audit?event_type=slow.event")
+        expect(page.get_by_text("Loading…")).to_be_visible()
+        assert len(held) == 1
+        event_filter.fill("auth.login")
+        page.get_by_role("button", name="Filter").click()
+        expect(page.get_by_role("row").filter(has_text="auth.login")).to_be_visible()
+        held[0].fulfill(
+            json={
+                "items": [
+                    {
+                        "id": "stale",
+                        "event_type": "slow.event",
+                        "outcome": "failure",
+                        "occurred_at": "2026-12-08T12:00:00Z",
+                        "actor": "",
+                        "target": "",
+                        "request_id": reference,
+                        "detail": {},
+                    }
+                ],
+                "total": 1,
+                "page": 1,
+                "pages": 1,
+                "event_type": "slow.event",
+                "outcome": "",
+            }
+        )
+        page.evaluate(
+            "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
+        )
+        expect(page.get_by_role("row").filter(has_text="slow.event")).to_have_count(0)
+        expect(page).to_have_url(f"{demo_server}/admin/audit?event_type=auth.login")
+
+
+def test_react_skip_link_preserves_deep_link_and_works_in_both_themes(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        for theme in ("dark", "light"):
+            if page.locator("html").get_attribute("data-theme") != theme:
+                page.get_by_role("button", name="Toggle color theme").click()
+                expect(page.locator("html")).to_have_attribute("data-theme", theme)
+            deep_link = f"{demo_server}/admin/audit?event_type=auth.login&outcome=success&saved=1"
+            page.goto(deep_link)
+            expect(page.get_by_role("heading", name="Audit log", exact=True)).to_be_visible()
+            page.evaluate("window.focus(); document.activeElement && document.activeElement.blur()")
+            page.keyboard.press("Tab")
+            skip = page.get_by_role("link", name="Skip to main content")
+            expect(skip).to_be_focused()
+            expect(skip).to_be_in_viewport()
+            page.keyboard.press("Enter")
+            main = page.locator("#main-content")
+            expect(main).to_be_focused()
+            expect(page).to_have_url(deep_link)
+            page.keyboard.press("Tab")
+            expect(main.get_by_placeholder("Event type or reference")).to_be_focused()
+
+
+def test_react_parity_screens_render_at_desktop_width_in_both_themes(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        screens = [
+            ("/admin/users", "Team"),
+            ("/admin/audit?event_type=auth.login&outcome=success&page=1", "Audit log"),
+            ("/admin/diagnostics", "Live diagnostics"),
+        ]
+
+        for theme in ("dark", "light"):
+            if page.locator("html").get_attribute("data-theme") != theme:
+                page.get_by_role("button", name="Toggle color theme").click()
+                expect(page.locator("html")).to_have_attribute("data-theme", theme)
+            for path, heading in screens:
+                page.goto(f"{demo_server}{path}")
+                expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+                expect(page.locator("html")).to_have_attribute("data-theme", theme)
+                if heading == "Team":
+                    expect(page.get_by_label("Invitation role")).to_have_value("user")
+                elif heading == "Audit log":
+                    expect(page.get_by_placeholder("Event type or reference")).to_have_value(
+                        "auth.login"
+                    )
+                else:
+                    expect(
+                        page.get_by_text(
+                            "A stopped Databricks cluster or SQL warehouse can start and incur charges when the saved connection allows startup."
+                        )
+                    ).to_be_visible()
+
+            page.get_by_role("button", name="Sign out").click()
+            expect(page.get_by_role("heading", name="Welcome back", exact=True)).to_be_visible()
+            expect(page.locator("html")).to_have_attribute("data-theme", theme)
+            expect(
+                page.get_by_text("Demo mode uses simulated provider data", exact=False)
+            ).to_be_visible()
+            expect(page.get_by_label("Password", exact=True)).to_have_attribute("type", "password")
+            expect(page.get_by_role("button", name="Show password")).to_be_visible()
+            if theme == "dark":
+                _react_login(page, demo_server)
+
+
+def test_react_sign_in_password_demo_and_federated_controls(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.goto(f"{demo_server}/login")
+        expect(
+            page.get_by_text("Demo mode uses simulated provider data", exact=False)
+        ).to_be_visible()
+        password = page.get_by_label("Password", exact=True)
+        password_value = "System-Test-48!Harbor"
+        password.fill(password_value)
+        expect(password).to_have_attribute("type", "password")
+        password.focus()
+        page.keyboard.press("Tab")
+        show_password = page.get_by_role("button", name="Show password")
+        expect(show_password).to_be_focused()
+        page.keyboard.press("Enter")
+        password = page.get_by_label("Password", exact=True)
+        expect(password).to_have_attribute("type", "text")
+        expect(password).to_have_value(password_value)
+        page.keyboard.press("Enter")
+        expect(page.get_by_label("Password", exact=True)).to_have_attribute("type", "password")
+        page.get_by_label("Email address").fill("admin@example.gov")
+        page.get_by_role("button", name="Sign in").click()
+        expect(page.get_by_role("heading", name="Pipelines", exact=True)).to_be_visible()
+
+        standard = browser.new_page()
+
+        def standard_session(route: Route) -> None:
+            response = route.fetch()
+            body = response.json()
+            body["features"]["demo"] = False
+            route.fulfill(response=response, json=body)
+
+        standard.route("**/api/ui/v1/session", standard_session)
+        standard.goto(f"{demo_server}/login")
+        expect(
+            standard.get_by_text("Demo mode uses simulated provider data", exact=False)
+        ).to_have_count(0)
+
+        federated = browser.new_page()
+        federated_login_requests = 0
+        authenticated = False
+
+        def federated_session(route: Route) -> None:
+            body = {
+                "authenticated": authenticated,
+                "user": {
+                    "id": "federated-user",
+                    "email": "federated@example.gov",
+                    "full_name": "Federated Operator",
+                    "organization": "",
+                    "job_title": "",
+                    "phone": "",
+                    "status": "active",
+                    "roles": ["administrator"],
+                    "preferred_color_mode": "dark",
+                    "email_verified": True,
+                }
+                if authenticated
+                else None,
+                "csrf_token": "test-session-csrf-proof",
+                "api_base": "/api/ui/v1",
+                "mount_path": "",
+                "authentication_mode": "trusted_header",
+                "features": {"registration": False, "local_password": False, "demo": False},
+            }
+            route.fulfill(json=body)
+
+        def federated_login(route: Route) -> None:
+            nonlocal authenticated, federated_login_requests
+            federated_login_requests += 1
+            authenticated = True
+            route.fulfill(json={"next": "/pipeline"})
+
+        federated.route("**/api/ui/v1/session", federated_session)
+        federated.route("**/api/ui/v1/auth/federated", federated_login)
+        federated.goto(f"{demo_server}/login")
+        expect(
+            federated.get_by_role("button", name="Continue with organization sign-in")
+        ).to_be_visible()
+        expect(federated.get_by_label("Password", exact=True)).to_have_count(0)
+        federated.get_by_role("button", name="Continue with organization sign-in").click()
+        expect(federated.get_by_text("Federated Operator")).to_be_visible()
+        assert federated_login_requests == 1
+
+
+def test_react_shell_explains_javascript_and_bundle_recovery(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        no_javascript = browser.new_page(java_script_enabled=False)
+        no_javascript.goto(f"{demo_server}/login")
+        expect(no_javascript.get_by_role("heading", name="Loading Data Mover")).to_be_visible()
+        expect(
+            no_javascript.get_by_text(
+                "If this page remains open, enable JavaScript or check that the app bundle is available, then reload Data Mover."
+            )
+        ).to_be_visible()
+
+        blocked_bundle = browser.new_page()
+        blocked_bundle.route("**/assets/react/assets/*.js", lambda route: route.abort())
+        blocked_bundle.goto(f"{demo_server}/login")
+        expect(blocked_bundle.get_by_role("heading", name="Loading Data Mover")).to_be_visible()
+        expect(
+            blocked_bundle.get_by_text(
+                "If this page remains open, enable JavaScript or check that the app bundle is available, then reload Data Mover."
+            )
+        ).to_be_visible()
+
+
+def test_react_diagnostics_cost_warning_and_route_matrix_consent(demo_server) -> None:
+    readiness_requests: list[Route] = []
+    matrix_bodies: list[dict] = []
+
+    def handle_diagnostics(route: Route) -> None:
+        path = urlparse(route.request.url).path
+        if route.request.method == "POST" and path.endswith("/admin/diagnostics"):
+            readiness_requests.append(route)
+            return
+        if route.request.method == "POST" and path.endswith("/admin/diagnostics/matrix/previews"):
+            matrix_bodies.append(route.request.post_data_json or {})
+            route.fulfill(json={"id": "matrix-preview"})
+            return
+        route.continue_()
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.route("**/api/ui/v1/admin/diagnostics**", handle_diagnostics)
+        page.goto(f"{demo_server}/admin/diagnostics")
+        warning = page.get_by_text(
+            "A stopped Databricks cluster or SQL warehouse can start and incur charges when the saved connection allows startup."
+        )
+        readiness = page.locator(".readiness-launch button")
+        expect(warning).to_be_visible()
+        expect(readiness).to_have_attribute("aria-describedby", "readiness-cost-warning")
+
+        if page.locator("html").get_attribute("data-theme") != "light":
+            page.get_by_role("button", name="Toggle color theme").click()
+            expect(page.locator("html")).to_have_attribute("data-theme", "light")
+        expect(warning).to_be_visible()
+        readiness.click()
+        expect(readiness).to_have_text("Submitting…")
+        expect(warning).to_be_visible()
+        assert len(readiness_requests) == 1
+        readiness_requests[0].fulfill(json={"run": {"id": "mock-readiness-run"}, "replayed": False})
+
+        consent = page.locator(".consent-row input")
+        consent.check()
+        expect(consent).to_be_checked()
+        page.get_by_role("button", name="Preview route plan").click()
+        expect(
+            page.get_by_role("status").filter(has_text="Immutable route plan created")
+        ).to_be_visible()
+        assert len(matrix_bodies) == 1 and matrix_bodies[0]["startup"] is True

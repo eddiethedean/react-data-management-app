@@ -102,6 +102,7 @@ function LoginPage() {
   const session = useSession();
   const [params] = useSearchParams();
   const acceptedNext = useRef<string | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
   const [email, setEmail] = useState(''); const [password, setPassword] = useState(''); const [busy, setBusy] = useState(false); const [error, setError] = useState<unknown>(null);
   const next = safeLoginTarget(params.get('next') || '/pipeline');
   if (session.value?.authenticated) return <Navigate to={acceptedNext.current || next} replace />;
@@ -123,10 +124,11 @@ function LoginPage() {
     catch (e) { setError(e); } finally { setBusy(false); }
   }
   return <AuthFrame title="Welcome back" subtitle="Sign in to continue to your data workspace">
+    {session.value?.features.demo && <Notice>Demo mode uses simulated provider data and does not contact remote systems.</Notice>}
     <ErrorText error={error} />
     {session.value?.authentication_mode === 'trusted_header' ? <div className="form-stack"><p className="muted">Sign in with your organization’s trusted identity.</p><Button disabled={busy} onClick={() => void federated()}>{busy ? 'Verifying…' : 'Continue with organization sign-in'}</Button><Link to="/register">Request an account</Link></div> : <form className="form-stack" onSubmit={submit}>
       <Field label="Email address"><TextInput autoComplete="username" type="email" required value={email} onChange={e => setEmail(e.target.value)} /></Field>
-      <Field label="Password"><TextInput autoComplete="current-password" type="password" required value={password} onChange={e => setPassword(e.target.value)} /></Field>
+      <div className="field"><label className="field-label" htmlFor="login-password">Password</label><div className="password-input-row"><TextInput id="login-password" autoComplete="current-password" type={showPassword ? 'text' : 'password'} required value={password} onChange={e => setPassword(e.target.value)} /><button className="button button-secondary password-visibility" type="button" aria-controls="login-password" aria-pressed={showPassword} onClick={() => setShowPassword(value => !value)}>{showPassword ? 'Hide password' : 'Show password'}</button></div></div>
       <Button disabled={busy}>{busy ? 'Signing in…' : 'Sign in'} <span aria-hidden="true">→</span></Button>
       <div className="form-links"><Link to="/password/forgot">Forgot password?</Link>{session.value?.features.registration && <Link to="/register">Request an account</Link>}</div>
     </form>}
@@ -242,6 +244,7 @@ function InviteAcceptPage() {
 
 function AppShell() {
   const { value, refresh } = useSession(); const navigate = useNavigate(); const [logoutError, setLogoutError] = useState<unknown>(null);
+  const mainContent = useRef<HTMLElement>(null);
   const user = value!.user!; const isAdmin = user.roles.includes('administrator');
   useEffect(() => { document.documentElement.dataset.theme = user.preferred_color_mode; }, [user.preferred_color_mode]);
   async function toggleTheme() {
@@ -253,8 +256,8 @@ function AppShell() {
     try { await post('/auth/logout', {}); await refresh(); navigate('/login', { replace: true }); }
     catch (error) { setLogoutError(error); }
   }
-  return <div className="app-frame"><header className="topbar"><Link className="brand" to="/pipeline"><span className="brand-symbol">DM</span><span>Data Mover<small>Workspace</small></span></Link><div className="topbar-right"><span className="environment-tag">{value?.features.demo ? 'DEMO' : 'SECURE WORKSPACE'}</span><button className="icon-button" onClick={() => void toggleTheme()} aria-label="Toggle color theme">{user.preferred_color_mode === 'dark' ? '☼' : '◐'}</button><div className="user-chip"><span className="avatar">{(user.full_name || user.email).slice(0, 1).toUpperCase()}</span><span className="user-name">{user.full_name || user.email}<small>{isAdmin ? 'Administrator' : 'Member'}</small></span></div><Button kind="ghost" onClick={() => void logout()}>Sign out</Button></div></header>
-    <div className="workspace"><aside className="sidebar"><div className="nav-label">WORKSPACE</div><NavLink to="/pipeline" icon="↗" label="Pipelines" /><NavLink to="/security" icon="◈" label="Connections" /><NavLink to="/profile" icon="◎" label="Account" />{isAdmin && <><div className="nav-label nav-spaced">ADMINISTRATION</div><NavLink to="/admin/users" icon="♙" label="Team" /><NavLink to="/admin/audit" icon="≋" label="Audit log" /><NavLink to="/admin/diagnostics" icon="⌁" label="Diagnostics" /></>}<div className="sidebar-foot"><span className="status-light" /> Runtime healthy</div></aside><main className="main-content"><ErrorText error={logoutError} /><Outlet /></main></div>
+  return <div className="app-frame"><a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); mainContent.current?.focus(); mainContent.current?.scrollIntoView({ block: 'start' }); }}>Skip to main content</a><header className="topbar"><Link className="brand" to="/pipeline"><span className="brand-symbol">DM</span><span>Data Mover<small>Workspace</small></span></Link><div className="topbar-right"><span className="environment-tag">{value?.features.demo ? 'DEMO' : 'SECURE WORKSPACE'}</span><button className="icon-button" onClick={() => void toggleTheme()} aria-label="Toggle color theme">{user.preferred_color_mode === 'dark' ? '☼' : '◐'}</button><div className="user-chip"><span className="avatar">{(user.full_name || user.email).slice(0, 1).toUpperCase()}</span><span className="user-name">{user.full_name || user.email}<small>{isAdmin ? 'Administrator' : 'Member'}</small></span></div><Button kind="ghost" onClick={() => void logout()}>Sign out</Button></div></header>
+    <div className="workspace"><aside className="sidebar"><div className="nav-label">WORKSPACE</div><NavLink to="/pipeline" icon="↗" label="Pipelines" /><NavLink to="/security" icon="◈" label="Connections" /><NavLink to="/profile" icon="◎" label="Account" />{isAdmin && <><div className="nav-label nav-spaced">ADMINISTRATION</div><NavLink to="/admin/users" icon="♙" label="Team" /><NavLink to="/admin/audit" icon="≋" label="Audit log" /><NavLink to="/admin/diagnostics" icon="⌁" label="Diagnostics" /></>}<div className="sidebar-foot"><span className="status-light" /> Runtime healthy</div></aside><main id="main-content" className="main-content" tabIndex={-1} ref={mainContent}><ErrorText error={logoutError} /><Outlet /></main></div>
   </div>;
 }
 function NavLink({ to, icon, label }: { to: string; icon: string; label: string }) {
@@ -1013,8 +1016,17 @@ function AdminUsersPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [email, setEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState('user');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState('');
+  const [promotionTarget, setPromotionTarget] = useState<any | null>(null);
+  const [promotionRetryAllowed, setPromotionRetryAllowed] = useState(true);
+  const [promotionError, setPromotionError] = useState<unknown>(null);
+  const promotionDialog = useRef<HTMLElement>(null);
+  const promotionCancel = useRef<HTMLButtonElement>(null);
+  const promotionOpener = useRef<HTMLButtonElement | null>(null);
+  const promotionFeedback = useRef<HTMLDivElement>(null);
+  const directoryHeading = useRef<HTMLHeadingElement>(null);
 
   async function load(selectedPage = page) {
     setLoading(true); setError(null);
@@ -1024,25 +1036,116 @@ function AdminUsersPage() {
         api<{ items: any[] }>('/admin/invitations'),
       ]);
       setItems(users.items); setInvitations(invites.items); setPageInfo({ page: users.page, pages: users.pages, total: users.total });
-    } catch (e) { setError(e); } finally { setLoading(false); }
+      return users.items as any[];
+    } catch (e) { setError(e); return null; } finally { setLoading(false); }
   }
   useEffect(() => { void load(1); }, []);
   async function invite(event: React.FormEvent) {
-    event.preventDefault(); setBusy('invite'); setError(null);
-    try { await post('/admin/invitations', { email, role_name: 'user' }); setNotice(`Invitation sent to ${email}.`); setEmail(''); await load(page); }
+    event.preventDefault();
+    if (inviteRole === 'administrator' && !window.confirm(`Invite ${email} as an Administrator? This grants access to user management, invitations, and organization-wide audit records.`)) return;
+    setBusy('invite'); setError(null);
+    try { await post('/admin/invitations', { email, role_name: inviteRole }); setNotice(`Invitation sent to ${email} as ${inviteRole === 'administrator' ? 'Administrator' : 'User'}.`); setEmail(''); setInviteRole('user'); await load(page); }
     catch (e) { setError(e); } finally { setBusy(''); }
   }
-  async function userAction(user: any, action: 'approve' | 'deny' | 'toggle' | 'promote') {
+  async function userAction(user: any, action: 'approve' | 'deny' | 'toggle') {
     if (action === 'deny' && !window.confirm(`Deny access for ${user.email}?`)) return;
     if (action === 'toggle' && user.status === 'active' && !window.confirm(`Disable ${user.email} and revoke their sessions?`)) return;
     setBusy(`${action}:${user.id}`); setError(null); setNotice('');
     try {
-      if (action === 'promote') await post(`/admin/users/${encodeURIComponent(user.id)}/promote`, {});
-      else await post(`/admin/users/${encodeURIComponent(user.id)}/action`, { action });
-      setNotice(action === 'approve' ? `Approved ${user.email}.` : action === 'deny' ? `Denied ${user.email}.` : action === 'promote' ? `Administrator role granted to ${user.email}.` : user.status === 'active' ? `Disabled ${user.email}; active sessions were revoked.` : `Enabled ${user.email}.`);
+      await post(`/admin/users/${encodeURIComponent(user.id)}/action`, { action });
+      setNotice(action === 'approve' ? `Approved ${user.email}.` : action === 'deny' ? `Denied ${user.email}.` : user.status === 'active' ? `Disabled ${user.email}; active sessions were revoked.` : `Enabled ${user.email}.`);
       await load(page);
     } catch (e) { setError(e); } finally { setBusy(''); }
   }
+  function closePromotion() {
+    setPromotionTarget(null);
+    setPromotionError(null);
+    requestAnimationFrame(() => promotionOpener.current?.focus());
+  }
+  function openPromotion(user: any, opener: HTMLButtonElement) {
+    promotionOpener.current = opener;
+    setPromotionRetryAllowed(true);
+    setPromotionError(null);
+    setPromotionTarget(user);
+  }
+  async function promoteTarget() {
+    if (!promotionTarget || busy) return;
+    const target = promotionTarget;
+    setBusy(`promote:${target.id}`);
+    setError(null);
+    setNotice('');
+    setPromotionError(null);
+    try {
+      await post(`/admin/users/${encodeURIComponent(target.id)}/promote`, {});
+      setPromotionTarget(null);
+      setNotice(`The account is now an administrator. ${target.email} must sign in again.`);
+      await load(page);
+      requestAnimationFrame(() => directoryHeading.current?.focus());
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 0) {
+        setPromotionRetryAllowed(false);
+        const refreshedUsers = await load(page);
+        const refreshedTarget = refreshedUsers?.find((user: any) => user.id === target.id);
+        if (refreshedTarget?.roles.includes('administrator')) {
+          setPromotionTarget(null);
+          setNotice(`The account is now an administrator. ${target.email} must sign in again.`);
+          requestAnimationFrame(() => directoryHeading.current?.focus());
+        } else {
+          if (refreshedTarget) {
+            setPromotionTarget(refreshedTarget);
+            setPromotionRetryAllowed(refreshedTarget.status === 'active' && refreshedTarget.verified && !refreshedTarget.roles.includes('administrator'));
+          }
+          setPromotionError(new ApiError(
+            refreshedTarget?.status === 'active' && refreshedTarget.verified && !refreshedTarget.roles.includes('administrator')
+              ? 'The response was lost. The directory has been refreshed and this account is still eligible. Review its current status before retrying.'
+              : refreshedTarget
+                ? 'The response was lost. The directory has been refreshed, and this account no longer meets the promotion requirements.'
+                : 'The response was lost. Refresh the directory and verify the account status before retrying.',
+            0,
+          ));
+        }
+      } else {
+        setPromotionError(error);
+      }
+    } finally {
+      setBusy('');
+    }
+  }
+  useEffect(() => {
+    if (!promotionTarget) return;
+    if (busy) promotionDialog.current?.focus();
+    else promotionCancel.current?.focus();
+    function handleDialogKeys(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (!busy) closePromotion();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const dialog = promotionDialog.current;
+      if (!dialog) return;
+      const controls = Array.from(dialog.querySelectorAll<HTMLElement>('button:not(:disabled)'));
+      if (controls.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    document.addEventListener('keydown', handleDialogKeys);
+    return () => document.removeEventListener('keydown', handleDialogKeys);
+  }, [promotionTarget, busy]);
+  useEffect(() => {
+    if (promotionError) requestAnimationFrame(() => promotionFeedback.current?.focus());
+  }, [promotionError]);
   async function revokeInvitation(invitation: any) {
     if (!window.confirm(`Revoke the invitation for ${invitation.email}?`)) return;
     setBusy(`invite:${invitation.id}`); setError(null);
@@ -1054,47 +1157,88 @@ function AdminUsersPage() {
   return <>
     <PageTitle eyebrow="ADMINISTRATION" title="Team" description="Review account requests, issue invitations, and manage member access." />
     <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
-    <section className="panel invite-panel"><div><div className="eyebrow">INVITE A MEMBER</div><h2>Send an invitation</h2><p className="muted">The recipient receives a time-limited account setup link.</p></div><form className="inline-form" onSubmit={invite}><TextInput type="email" required placeholder="colleague@organization.gov" value={email} onChange={event => setEmail(event.target.value)} /><Button disabled={busy === 'invite'}>{busy === 'invite' ? 'Sending…' : 'Send invite'}</Button></form></section>
-    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DIRECTORY</div><h2>Accounts <span className="count-badge">{pageInfo.total}</span></h2></div><div className="filter-row"><TextInput placeholder="Search name or email" value={q} onChange={event => setQ(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={status} onChange={event => setStatus(event.target.value)}><option value="">All statuses</option><option value="active">Active</option><option value="pending">Pending</option><option value="disabled">Disabled</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
+    <section className="panel invite-panel"><div><div className="eyebrow">INVITE A MEMBER</div><h2>Send an invitation</h2><p className="muted">The recipient receives a time-limited account setup link.</p></div><form className="inline-form" onSubmit={invite}><TextInput aria-label="Invitee email" type="email" required placeholder="colleague@organization.gov" value={email} onChange={event => setEmail(event.target.value)} /><SelectInput aria-label="Invitation role" value={inviteRole} onChange={event => setInviteRole(event.target.value)}><option value="user">User</option><option value="administrator">Administrator</option></SelectInput><Button disabled={busy === 'invite'}>{busy === 'invite' ? 'Sending…' : 'Send invite'}</Button></form></section>
+    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DIRECTORY</div><h2 ref={directoryHeading} tabIndex={-1}>Accounts <span className="count-badge">{pageInfo.total}</span></h2></div><div className="filter-row"><TextInput placeholder="Search name or email" value={q} onChange={event => setQ(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={status} onChange={event => setStatus(event.target.value)}><option value="">All statuses</option><option value="active">Active</option><option value="pending">Pending</option><option value="disabled">Disabled</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
       {loading ? <LoadingState /> : <><div className="table-wrap"><table><thead><tr><th>Member</th><th>Status</th><th>Verification</th><th>Roles</th><th>Joined</th><th>Actions</th></tr></thead><tbody>{items.map(user => <tr key={user.id}><td><b>{user.full_name || user.email}</b><small className="subcell">{user.email}</small></td><td><StatusPill status={user.status} /></td><td>{user.verified ? 'Verified' : 'Pending'}</td><td>{user.roles.join(', ')}</td><td>{new Date(user.created_at).toLocaleDateString()}</td><td className="admin-actions">
         {user.status === 'pending' && <><Button kind="secondary" disabled={!user.verified || busy !== ''} onClick={() => void userAction(user, 'approve')}>{busy === `approve:${user.id}` ? 'Approving…' : 'Approve'}</Button><Button kind="danger" disabled={busy !== ''} onClick={() => void userAction(user, 'deny')}>Deny</Button></>}
         {user.status !== 'pending' && user.id !== selfId && <Button kind="secondary" disabled={busy !== ''} onClick={() => void userAction(user, 'toggle')}>{user.status === 'active' ? 'Disable' : 'Enable'}</Button>}
-        {user.status === 'active' && !user.roles.includes('administrator') && <Button kind="ghost" disabled={busy !== ''} onClick={() => void userAction(user, 'promote')}>Promote</Button>}
+        {user.status === 'active' && user.verified && !user.roles.includes('administrator') && <Button kind="ghost" disabled={busy !== ''} onClick={event => openPromotion(user, event.currentTarget)}>Promote</Button>}
       </td></tr>)}</tbody></table></div><div className="pagination-row"><Button kind="ghost" disabled={pageInfo.page <= 1} onClick={() => { const nextPage = pageInfo.page - 1; setPage(nextPage); void load(nextPage); }}>Previous</Button><span>Page {pageInfo.page} of {pageInfo.pages} · {pageInfo.total} accounts</span><Button kind="ghost" disabled={pageInfo.page >= pageInfo.pages} onClick={() => { const nextPage = pageInfo.page + 1; setPage(nextPage); void load(nextPage); }}>Next</Button></div></>}
     </section>
     <section className="panel"><div className="panel-heading"><div><div className="eyebrow">INVITATIONS</div><h2>Recent invitations</h2></div><Button kind="secondary" disabled={loading} onClick={() => void load(page)}>Refresh</Button></div>{invitations.length === 0 ? <Empty title="No invitations" detail="New and recent invitation links will appear here." /> : <div className="table-wrap"><table><thead><tr><th>Email</th><th>Role</th><th>Created</th><th>Expires</th><th>Status</th><th /></tr></thead><tbody>{invitations.map(invitation => <tr key={invitation.id}><td>{invitation.email}</td><td>{invitation.role}</td><td>{new Date(invitation.created_at).toLocaleDateString()}</td><td>{new Date(invitation.expires_at).toLocaleDateString()}</td><td>{invitation.accepted ? <StatusPill status="accepted" /> : invitation.revoked ? <StatusPill status="revoked" /> : <StatusPill status="pending" />}</td><td>{!invitation.accepted && !invitation.revoked && <Button kind="danger" disabled={busy !== ''} onClick={() => void revokeInvitation(invitation)}>Revoke</Button>}</td></tr>)}</tbody></table></div>}</section>
+    {promotionTarget && <div className="confirmation-backdrop"><section ref={promotionDialog} className="confirmation-dialog" tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="promotion-dialog-title" aria-describedby="promotion-dialog-description" onClick={event => event.stopPropagation()}>
+      <div className="eyebrow">TEAM ACCESS</div><h2 id="promotion-dialog-title">Make administrator</h2>
+      <p id="promotion-dialog-description"><b>{promotionTarget.email}</b> will be able to manage users, invitations, and application-wide audit records. Their current sessions will end, and they must sign in again.</p>
+      {!promotionTarget.verified || promotionTarget.status !== 'active' || promotionTarget.roles.includes('administrator') ? <Notice tone="danger">This account no longer meets the requirements for administrator promotion.</Notice> : null}
+      <div id="promotion-dialog-feedback" ref={promotionFeedback} tabIndex={promotionError ? -1 : undefined}><ErrorText error={promotionError} /></div>
+      <div className="confirmation-actions"><button ref={promotionCancel} className="button button-secondary" type="button" disabled={Boolean(busy)} onClick={closePromotion}>Cancel</button><button className="button button-primary" type="button" disabled={Boolean(busy) || !promotionRetryAllowed || !promotionTarget.verified || promotionTarget.status !== 'active' || promotionTarget.roles.includes('administrator')} onClick={() => void promoteTarget()}>{busy === `promote:${promotionTarget.id}` ? 'Making administrator…' : 'Make administrator'}</button></div>
+    </section></div>}
   </>;
 }
 
 function AuditPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const searchString = searchParams.toString();
+  const appliedEventType = (searchParams.get('event_type') || '').trim().slice(0, 100);
+  const appliedOutcome = (searchParams.get('outcome') || '').trim().slice(0, 40);
+  const rawPage = searchParams.get('page');
+  const parsedPage = rawPage === null ? 1 : Number(rawPage);
+  const requestedPage = rawPage !== null && /^\d+$/.test(rawPage) && Number.isSafeInteger(parsedPage) && parsedPage >= 1 ? parsedPage : 1;
   const [items, setItems] = useState<any[]>([]);
-  const [filter, setFilter] = useState('');
-  const [outcome, setOutcome] = useState('');
+  const [filter, setFilter] = useState(appliedEventType);
+  const [outcome, setOutcome] = useState(appliedOutcome);
   const [pageInfo, setPageInfo] = useState({ page: 1, pages: 1, total: 0 });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const detailsHeading = useRef<HTMLHeadingElement>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
-  async function load(page = pageInfo.page) {
+  useEffect(() => { setFilter(appliedEventType); setOutcome(appliedOutcome); }, [appliedEventType, appliedOutcome]);
+  useEffect(() => {
+    let current = true;
     setLoading(true); setError(null);
-    try {
-      const result = await api<any>(`/admin/audit?event_type=${encodeURIComponent(filter)}&outcome=${encodeURIComponent(outcome)}&page=${page}`);
-      setItems(result.items); setPageInfo({ page: result.page, pages: result.pages, total: result.total });
-      setSelectedId(current => result.items.some((item: any) => item.id === current) ? current : null);
-    } catch (e) { setError(e); } finally { setLoading(false); }
-  }
-  useEffect(() => { void load(1); }, []);
+    void api<any>(`/admin/audit?event_type=${encodeURIComponent(appliedEventType)}&outcome=${encodeURIComponent(appliedOutcome)}&page=${requestedPage}`)
+      .then(result => {
+        if (!current) return;
+        setItems(result.items); setPageInfo({ page: result.page, pages: result.pages, total: result.total });
+        setSelectedId(selected => result.items.some((item: any) => item.id === selected) ? selected : null);
+        const params = new URLSearchParams(searchString);
+        const normalizedEventType = String(result.event_type || '');
+        const normalizedOutcome = String(result.outcome || '');
+        if (normalizedEventType) params.set('event_type', normalizedEventType); else params.delete('event_type');
+        if (normalizedOutcome) params.set('outcome', normalizedOutcome); else params.delete('outcome');
+        const pageNeedsNormalization = rawPage !== null && (!/^\d+$/.test(rawPage) || !Number.isSafeInteger(parsedPage) || parsedPage !== requestedPage);
+        if (result.page !== requestedPage || pageNeedsNormalization) params.set('page', String(result.page));
+        if (params.toString() !== searchString) setSearchParams(params, { replace: true });
+      })
+      .catch(error => { if (current) setError(error); })
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [appliedEventType, appliedOutcome, requestedPage, rawPage, parsedPage, searchString, setSearchParams]);
   useEffect(() => {
     const heading = detailsHeading.current;
     if (!heading) return;
     heading.focus({ preventScroll: true });
     heading.scrollIntoView({ block: 'nearest' });
   }, [selectedId]);
-  function applyFilter() { setSelectedId(null); void load(1); }
+  function applyFilter() {
+    setSelectedId(null);
+    const params = new URLSearchParams(searchString);
+    const eventType = filter.trim().slice(0, 100);
+    const selectedOutcome = outcome.trim().slice(0, 40);
+    if (eventType) params.set('event_type', eventType); else params.delete('event_type');
+    if (selectedOutcome) params.set('outcome', selectedOutcome); else params.delete('outcome');
+    params.delete('page');
+    setSearchParams(params);
+  }
+  function showPage(page: number) {
+    const params = new URLSearchParams(searchString);
+    params.set('page', String(page));
+    setSearchParams(params);
+  }
   return <>
     <PageTitle eyebrow="ADMINISTRATION" title="Audit log" description="Filter, page through, and inspect security and data-operation events." />
     <ErrorText error={error} />
-    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">EVENT HISTORY</div><h2>Recent activity <span className="count-badge">{pageInfo.total}</span></h2></div><div className="filter-row"><TextInput placeholder="Event type or reference" value={filter} onChange={event => setFilter(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={outcome} onChange={event => setOutcome(event.target.value)}><option value="">All outcomes</option><option value="success">Success</option><option value="failure">Failure</option><option value="denied">Denied</option><option value="blocked">Blocked</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
+    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">EVENT HISTORY</div><h2>Recent activity <span className="count-badge">{pageInfo.total}</span></h2></div><div className="filter-row"><TextInput placeholder="Event type or reference" value={filter} onChange={event => setFilter(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={outcome} onChange={event => setOutcome(event.target.value)}><option value="">All outcomes</option>{!['success', 'failure', 'denied', 'blocked'].includes(outcome) && outcome && <option value={outcome}>{outcome}</option>}<option value="success">Success</option><option value="failure">Failure</option><option value="denied">Denied</option><option value="blocked">Blocked</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
       {loading ? <LoadingState /> : items.length === 0 ? <Empty title="No matching events" detail="Try a broader event type or outcome filter." /> : <>
         <div className="table-wrap"><table>
           <thead><tr><th>Event</th><th>Outcome</th><th>Actor</th><th>Target</th><th>Time</th><th>Reference</th><th /></tr></thead>
@@ -1124,9 +1268,9 @@ function AuditPage() {
           })}</tbody>
         </table></div>
         <div className="pagination-row">
-          <Button kind="ghost" disabled={pageInfo.page <= 1} onClick={() => void load(pageInfo.page - 1)}>Previous</Button>
+          <Button kind="ghost" disabled={pageInfo.page <= 1} onClick={() => showPage(pageInfo.page - 1)}>Previous</Button>
           <span>Page {pageInfo.page} of {pageInfo.pages} · {pageInfo.total} events</span>
-          <Button kind="ghost" disabled={pageInfo.page >= pageInfo.pages} onClick={() => void load(pageInfo.page + 1)}>Next</Button>
+          <Button kind="ghost" disabled={pageInfo.page >= pageInfo.pages} onClick={() => showPage(pageInfo.page + 1)}>Next</Button>
         </div>
       </>}
     </section>
@@ -1292,7 +1436,7 @@ function DiagnosticsPage() {
   function toggleCase(key: string) { setCaseIds(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]); }
   function toggleProvision(provider: string) { setProvisions(current => current.includes(provider) ? current.filter(item => item !== provider) : [...current, provider]); }
   return <>
-    <PageTitle eyebrow="ADMINISTRATION" title="Live diagnostics" description="Preview approved targets, review immutable route plans, and monitor durable provider checks." actions={<Button disabled={Boolean(busy) || active || state?.deployment_busy} onClick={() => void start()}>{busy === 'readiness' ? 'Submitting…' : active ? 'Diagnostic active' : state?.deployment_busy ? 'Deployment suite active' : 'Start readiness suite'}</Button>} />
+    <PageTitle eyebrow="ADMINISTRATION" title="Live diagnostics" description="Preview approved targets, review immutable route plans, and monitor durable provider checks." actions={<div className="readiness-launch"><p id="readiness-cost-warning" className="readiness-cost-warning" role="note">A stopped Databricks cluster or SQL warehouse can start and incur charges when the saved connection allows startup.</p><Button aria-describedby="readiness-cost-warning" disabled={Boolean(busy) || active || state?.deployment_busy} onClick={() => void start()}>{busy === 'readiness' ? 'Submitting…' : active ? 'Diagnostic active' : state?.deployment_busy ? 'Deployment suite active' : 'Start readiness suite'}</Button></div>} />
     <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
     {state?.deployment_busy && <Notice tone="info">Another administrator has a deployment-wide diagnostics suite active. New suites are blocked until it settles.</Notice>}
     {loading ? <LoadingState /> : <>

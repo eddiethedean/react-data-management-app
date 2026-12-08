@@ -67,6 +67,9 @@ def react_shell_response(request: Request) -> Response:
         f'<meta name="app-page-path" content="{html.escape(page_path, quote=True)}">'
         f'<meta name="api-base" content="{html.escape(mounted_path(request, "/api/ui/v1"), quote=True)}">'
         f'<meta name="theme-color" content="#111b2b"><title>{title}</title>{links}</head>'
-        f'<body><div id="root"></div><script type="module" src="{html.escape(script, quote=True)}"></script></body></html>'
+        '<body><div id="root"><main class="shell-recovery"><h1>Loading Data Mover</h1>'
+        "<p>If this page remains open, enable JavaScript or check that the app bundle is available, then reload Data Mover.</p>"
+        "</main></div>"
+        f'<script type="module" src="{html.escape(script, quote=True)}"></script></body></html>'
     )
     return Response(document, media_type="text/html", headers={"Cache-Control": "no-store"})

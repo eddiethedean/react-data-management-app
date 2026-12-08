@@ -228,15 +228,17 @@ def test_databricks_authoring_resolves_selection_and_round_trips_picker_namespac
     )
 
 
+@pytest.mark.parametrize("role_name", ["user", "administrator"])
 def test_signed_in_browser_can_accept_an_invitation_with_separate_preauth_proof(
-    client: TestClient, api_headers
+    client: TestClient, api_headers, role_name: str
 ):
     settings = get_settings()
+    invitee_email = f"incoming.{role_name}@example.gov"
     with SessionLocal() as db:
         admin = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
         assert admin is not None
         _, invitation_token = create_invitation(
-            db, settings, email="incoming@example.gov", role_name="user", inviter=admin
+            db, settings, email=invitee_email, role_name=role_name, inviter=admin
         )
 
     proof = client.get(f"{API}/auth/preauth")
@@ -255,6 +257,9 @@ def test_signed_in_browser_can_accept_an_invitation_with_separate_preauth_proof(
     )
     assert result.status_code == 200, result.text
     assert client.get(f"{API}/account").json()["user"]["email"] == ADMIN_EMAIL
+    with SessionLocal() as db:
+        invitee = db.scalar(select(User).where(User.email == invitee_email))
+        assert invitee is not None and role_name in invitee.role_names
 
 
 @pytest.mark.parametrize(

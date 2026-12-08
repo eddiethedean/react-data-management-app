@@ -227,9 +227,14 @@ Rollback uses the previous verified deployable package. See the [deployment proc
 ## Desktop parity follow-up
 
 The side-by-side Hedron and React review found gaps in administrator actions, bookmarked audit
-filters, keyboard navigation, and the warning before a readiness suite. Fix the promotion action
-first. The remaining screen changes can be developed independently and verified together against
-the bundled React app served by FastAPI.
+filters, keyboard navigation, and the warning before a readiness suite. This follow-up covers five
+areas: promotion confirmation, shareable audit state, keyboard navigation, readiness cost guidance,
+and the affected sign-in and invitation controls.
+
+**Status (December 8, 2026).** All five items are implemented in the React app. `make check` passed
+against the production bundle and disposable test fixtures. Desktop browser coverage exercises the
+affected flows at a 1440px viewport, including both themes, bookmarked audit state, lost promotion
+responses, and mounted-shell asset paths.
 
 ### 1. Require explicit confirmation for administrator promotion
 
