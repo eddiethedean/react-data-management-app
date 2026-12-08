@@ -24,12 +24,38 @@ Use `make migrate` and `make schema-status` to run the same commands from the re
 Keep the configured encryption key ring with the recovery plan. Saved pipelines may reference
 CSV uploads and diagnostics can retain unresolved resource holds.
 
+## Configure the PostgreSQL clients
+
+Before a logical backup or restore, set these variables in the shell that will run `pg_dump`,
+`createdb`, and `pg_restore`. These tools use the PostgreSQL client settings independently of
+Data Mover's `DATABASE_URL`.
+
+```bash
+export PGHOST=db.example.com
+export PGPORT=5432
+export PGUSER=data_mover_backup
+export PGSSLMODE=verify-full
+export PGSSLROOTCERT=/absolute/path/to/postgres-ca.pem
+```
+
+Use the database server's DNS name from its TLS certificate, its port, your authorized PostgreSQL
+login, and the CA certificate bundle supplied by your provider or database administrator.
+`verify-full` checks the certificate chain and the server name. If your server requires a client
+certificate, set `PGSSLCERT` and `PGSSLKEY` to its certificate and private key files.
+[PostgreSQL TLS settings](https://www.postgresql.org/docs/16/libpq-ssl.html).
+
+Enter the database password at the prompt, or set `PGPASSFILE` to the path of a PostgreSQL
+password file with mode `0600`. For a restore, make sure its entries cover the new database and
+the maintenance database used by `createdb`, usually `postgres`.
+[PostgreSQL password file format](https://www.postgresql.org/docs/16/libpq-pgpass.html).
+
 ## Back up PostgreSQL
 
 With Data Mover stopped, take a recoverable backup of its application database. For managed
 PostgreSQL, you can use your provider's backup and restore procedure. For a logical backup,
-configure the PostgreSQL client connection for an authorized backup account. Set `SOURCE_DB` to
-the application database name and `BACKUP_FILE` to a new file in a private backup directory.
+[configure the PostgreSQL clients](#configure-the-postgresql-clients) for the source server and
+an authorized backup account. Set `SOURCE_DB` to the application database name and `BACKUP_FILE`
+to a new file in a private backup directory.
 
 ```bash
 umask 077
@@ -42,11 +68,14 @@ Continue with the migration after the backup succeeds.
 
 Keep Data Mover stopped and viewer access restricted during the restore. Use the backup taken
 just before the update. For a managed backup, follow your provider's restore procedure. For the
-custom-format archive above, connect as an account that can create a database and restore its
-owners and grants. Set `RESTORE_DB` to a new database name on the PostgreSQL server.
+custom-format archive above, [configure the PostgreSQL clients](#configure-the-postgresql-clients)
+for the restore server. Use the path to the pre-update archive for `BACKUP_FILE`, a new database
+name for `RESTORE_DB`, and the original database owner role for `RESTORE_OWNER`. The restore
+login must be allowed to create a database owned by that role and restore the archive's object
+owners and grants.
 
 ```bash
-createdb --template=template0 "$RESTORE_DB" &&
+createdb --template=template0 --owner "$RESTORE_OWNER" "$RESTORE_DB" &&
   pg_restore --exit-on-error --dbname "$RESTORE_DB" "$BACKUP_FILE"
 ```
 
