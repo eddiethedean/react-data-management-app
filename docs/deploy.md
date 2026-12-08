@@ -1,76 +1,23 @@
-# Deploy Data Mover to Posit Connect
+# Deploy Data Mover on Posit
 
-Choose one of the two supported paths:
+- **Workbench** runs Data Mover inside your current session and stops when the session ends.
+  [Open the Workbench steps](#workbench).
+- Choose **Connect** for the persistent PostgreSQL-backed application. Shared content runs
+  independently of your Workbench session. [Open the Connect steps](#connect).
+- **Updating existing Connect content?** Go to [Redeploy on Connect](#redeployment-preserve-existing-secrets).
 
-- **Workbench** for a session-scoped live deployment;
-- **Connect** for the persistent PostgreSQL-backed application.
+## Before you start
 
-Both deployment paths use real provider connections and PostgreSQL. SQLite and demo-only fixtures
-are for local development and tests only. Build the React bundle with `npm ci && npm run build`
-before packaging. The wheel and app image include the built assets, and FastAPI serves them in
-production.
+Have a PostgreSQL `DATABASE_URL` that the deployment and the migration terminal can reach. Use a
+direct connection or a session pool so the app can receive PostgreSQL queue notifications. Have
+Python 3.11 and Node.js 24 on the machine building the app, plus the approved email domains and
+provider hosts for your deployment. Connect also needs publish access, a Python 3.11 runtime, and
+an approved SMTP relay. Review the [production security gate](../SECURITY.md#production-security-gate)
+and [authentication modes](auth-modes.md) before publishing shared content.
 
-Before deploying, review the [production security gate](../SECURITY.md#production-security-gate) and
-[configuration reference](configuration.md).
-
-Databricks appears in Connections by default, including on Posit Connect. Set
-`PIPELINE_ENABLE_DATABRICKS=false` to hide it. An existing false environment override takes
-precedence over the default; remove it or set it to true, then restart the app.
-Catalog browsing and compute startup controls also default to enabled. Source transfers and Delta
-create/append/replace require metadata visibility verification; only after verifying coverage for
-the deployment's principals and workspaces, set `PIPELINE_DATABRICKS_METADATA_VISIBILITY_VERIFIED=true`.
-The unspecified writer follows all prerequisites, so false verification overrides disable the
-writer without preventing startup. Explicit writer=true with a false prerequisite is rejected.
-Configure the workspace host allowlist and an existing private `PIPELINE_DATABRICKS_STAGING_SCHEMA`
-for writes (default: `main.data_mover_staging`). See the [Databricks operator guide](providers/databricks.md)
-for permissions, startup consent, and the live acceptance record.
-
-PostgreSQL background recovery uses committed notifications and known work deadlines instead of
-polling empty queues. Apply all migrations through the current schema head before startup;
-`0027_queue_notifications` installs pipeline wakeups and `0029_durable_diagnostic_suites`
-extends those wakeups to diagnostic suites. Allow one additional persistent database connection
-per app process. Use a direct or session-pooled endpoint;
-transaction pooling is incompatible with the listener. Disabled notifications use polling;
-unavailable notifications log a warning and fall back to `PIPELINE_BACKGROUND_POLL_SECONDS`
-(default: 60 seconds).
-Setting that override to `60` and restarting the content also reduces query volume on earlier
-versions. Change or remove any old `=2` override; redeployment preserves environment settings.
-See the [runtime runbook](runbooks/pipeline-worker.md#database-audit-volume) for rollout and verification.
-Application `LOG_LEVEL` does not control database auditing.
-
-## Switch the frontend
-
-Run the operator commands with the same database settings as the deployment.
+From the checkout, install the app, build the React assets, and prepare a private environment file.
 
 ```bash
-python -m app submissions pause
-python -m app submissions status
-```
-
-The database records the pause for all instances. New transfer and diagnostic submissions stop at
-the queue boundary. Existing runs, diagnostic child work, status reads, and safe replays continue.
-Wait until the status command shows zero queued or active transfers and zero active diagnostic suites
-before restarting. Check the existing run history for reconciliation and cleanup holds.
-
-Deploy the React-only bundle through your normal release process. Reopen existing run and suite
-history and verify readiness, mounted sign-in, and sign-out. If rollback is required, redeploy the
-previous verified application package. Then run:
-
-```bash
-python -m app submissions resume
-```
-
-Run `make connect-smoke` with a Connect license to check the packaged React shell, mounted assets,
-credentials, session refresh, and logout. The licensed `make workbench-test` suite covers React
-sign-in and reload through the session mount and the legacy proxy entry point.
-
-## Workbench
-
-Use this path for a live, single-session Workbench deployment. Create the environment file and
-install the app and build its React frontend:
-
-```bash
-cd /path/to/react-data-management-app
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
@@ -80,314 +27,251 @@ test -f .env || cp .env.example .env
 chmod 600 .env
 ```
 
-Edit `.env` with these values, replacing the development secrets with strong values:
+Both paths use real providers. In `.env`, supply these common settings. Use [the configuration
+reference](configuration.md) for the complete list and [the secret recipe](#generate-application-secrets)
+if you need new keys.
+
+| Settings | What to put in `.env` |
+| --- | --- |
+| Database | `DATABASE_URL='postgresql+psycopg://USER:URL_ENCODED_PASSWORD@HOST:5432/DBNAME'` |
+| Secrets | Separate values for `JWT_SECRET`, `SESSION_PEPPER`, and `CSRF_SECRET`. Set `API_TOKEN_ENCRYPTION_KEYS` and `API_TOKEN_ACTIVE_KEY_ID` together. Keep the same values across restarts. |
+| Browser access | `COOKIE_SECURE=true`, `COOKIE_PATH=auto`, and your approved `ALLOWED_EMAIL_DOMAINS` |
+| Transfers | `DATA_MOVER_MODE=real` and `PIPELINE_ALLOWED_HTTPS_HOSTS` with the approved provider hosts |
+
+## Workbench
+
+### 1. Configure the session
+
+Open a Bash terminal inside the Workbench session. Complete [Before you start](#before-you-start)
+in that terminal, then add the following settings to `.env`. Replace the spool path with an
+absolute path to a private directory you control.
 
 ```dotenv
 APP_ENV=development
-DATA_MOVER_MODE=real
-DATABASE_URL='postgresql+psycopg://USER:PASSWORD@HOST:5432/DBNAME'
-PUBLIC_BASE_URL='https://workbench.example.gov'
-COOKIE_SECURE=true
-COOKIE_PATH=auto
-ALLOWED_EMAIL_DOMAINS='example.gov,example.mil,socom.mil'
-PIPELINE_SPOOL_ROOT='/path/to/data-mover-spool'
-PIPELINE_ALLOWED_HTTPS_HOSTS='mss.example.gov,mcscop.example.gov'
+AUTHENTICATION_MODE=local_password
 EMAIL_BACKEND=console
+PIPELINE_SPOOL_ROOT='/path/to/data-mover-spool'
 ```
 
-MSS, MCS-COP, and PostgreSQL are enabled as both sources and destinations by default. CSV is
-source-only. To suspend writes to one remote provider without removing its source access, set that
-provider's `PIPELINE_ENABLE_*_WRITER=false` and restart the app.
+The launcher discovers the HTTPS session URL and sets `PUBLIC_BASE_URL` for you. It uses port
+8765 by default. Set `WORKBENCH_PORT` in `.env` if you need a different port. The console email
+backend delivers messages to the session's app log. [Posit's Workbench proxy guide](https://docs.posit.co/ide/server-pro/user/vs-code/guide/proxying-web-servers.html#fastapi).
 
-Create the spool directory:
+### 2. Prepare the database and start
+
+Use the same spool path you set in `.env`.
 
 ```bash
 mkdir -p /path/to/data-mover-spool
 chmod 700 /path/to/data-mover-spool
+bash scripts/run-workbench.sh migrate
 ```
 
-Then initialize and run the app:
+When the migration output shows **Current** equal to **Head**, create the administrator and start
+the app. Replace `admin@example.gov` with an address on your approved domain list.
 
 ```bash
-scripts/run-workbench.sh migrate
-scripts/run-workbench.sh admin --email admin@example.gov
-scripts/run-workbench.sh web
+bash scripts/run-workbench.sh admin --email admin@example.gov
+bash scripts/run-workbench.sh web
 ```
 
-The `web` command prints the current Workbench URL and keeps the single app process running. Ending
-the Workbench session stops the deployment.
+Open the printed URL and sign in. For subsequent sessions, run only
+`bash scripts/run-workbench.sh web` and use the new URL. Ending the Workbench session stops the app.
 
 ## Connect
 
-### 1. Install
+Run these steps in Bash from the publishing checkout. Use a clean checkout with the built assets
+from [Before you start](#before-you-start).
 
-Run these commands from the checkout that will be published:
+### 1. Configure Connect values
 
-```bash
-cd /path/to/react-data-management-app
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e . rsconnect-python
-npm ci
-npm run build
-python -m pip check
-```
+Complete the common settings in `.env`, then add these Connect settings.
 
-### 2. Configure
+| Settings | What to put in `.env` |
+| --- | --- |
+| App | `APP_ENV=production` and `PIPELINE_SPOOL_ROOT=deployment/spool` |
+| Public URL | Set `PUBLIC_BASE_URL` to the external HTTPS content URL. If Connect has yet to assign it, use the HTTPS Connect server URL for the first publish and update it in step 4. |
+| Sign-in | Choose `AUTHENTICATION_MODE`. For `local_password`, obtain approval and set `PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED=true`. For `trusted_header`, configure the approved identity proxy, its `TRUSTED_PROXY_IPS`, and `TRUSTED_IDENTITY_HEADER` if it differs from the default. [Authentication modes](auth-modes.md) |
+| Email | Set `EMAIL_BACKEND=smtp`, `EMAIL_REDACT_SENT_BODIES=true`, `EMAIL_FROM`, `SMTP_HOST`, and `SMTP_PORT`. Add `SMTP_USERNAME` and `SMTP_PASSWORD` if required by the approved relay. Use a protected network path because the app's SMTP client does not negotiate TLS. |
 
-For the first deployment, create a private environment file and fill in the production values from
-[`.env.example`](../.env.example):
+Keep `.env` private. Quote values containing spaces or shell characters because the deployment
+steps load it as Bash assignments.
 
-```bash
-test -f .env || cp .env.example .env
-chmod 600 .env
-```
+### 2. Prepare the database
 
-At minimum, set:
-
-- `APP_ENV=production` and the final HTTPS `PUBLIC_BASE_URL`;
-- PostgreSQL `DATABASE_URL`;
-- independent `JWT_SECRET`, `SESSION_PEPPER`, and `CSRF_SECRET` values;
-- `API_TOKEN_ENCRYPTION_KEYS` and `API_TOKEN_ACTIVE_KEY_ID`;
-- `AUTHENTICATION_MODE`, `COOKIE_SECURE=true`, and `ALLOWED_EMAIL_DOMAINS`;
-- `EMAIL_BACKEND=smtp`, `EMAIL_REDACT_SENT_BODIES=true`, and the approved SMTP settings; and
-- `DATA_MOVER_MODE=real`, `PIPELINE_SPOOL_ROOT=deployment/spool`, and
-  `PIPELINE_ALLOWED_HTTPS_HOSTS`.
-
-The default writer policy allows PostgreSQL, MSS, and MCS-COP destinations. If deployment policy
-requires a narrower set, add the relevant `PIPELINE_ENABLE_*_WRITER=false` override to `.env` and
-pass that variable through `rsconnect deploy`. CSV cannot be configured as a destination.
-
-Generate application secrets without putting them in shell history:
-
-```bash
-python - <<'PY'
-import base64, json, secrets
-print("JWT_SECRET=" + secrets.token_urlsafe(48))
-print("SESSION_PEPPER=" + secrets.token_urlsafe(48))
-print("CSRF_SECRET=" + secrets.token_urlsafe(48))
-print("API_TOKEN_ENCRYPTION_KEYS=" + json.dumps({"production-v1": base64.b64encode(secrets.token_bytes(32)).decode()}))
-print("API_TOKEN_ACTIVE_KEY_ID=production-v1")
-PY
-```
-
-### 3. Initialize the database
-
-Source the private environment file, create the bundle-local spool directory, and run the
-migrations:
+Load the private settings and apply migrations from the checkout you will publish.
 
 ```bash
 set -a
 . ./.env
 set +a
 mkdir -p deployment/spool
-touch deployment/spool/.keep
 chmod 700 deployment/spool
-python -m app migrate
-python -m app schema-status
+touch deployment/spool/.keep
+python -m app migrate && python -m app schema-status
+```
+
+When **Current** equals **Head**, create the first administrator using an approved email address.
+The command prompts for a password in local-password mode.
+
+```bash
 python -m app create-admin --email admin@example.gov
 ```
 
-Use an administrator address from `ALLOWED_EMAIL_DOMAINS`. `schema-status` must report that
-`Current` equals `Head`.
+### 3. Register the server and publish
 
-### 4. Register Connect
-
-Register the Connect server once on the publishing host:
+In the same shell, install the publishing CLI. Register your Connect server once using a Connect
+API key. Replace the example server URL and keep the server name consistent across commands.
 
 ```bash
-read -rsp 'Connect API key: ' CONNECT_API_KEY
-printf '\n'
-rsconnect add \
-  --server https://connect.example.gov/ \
-  --name my-connect \
-  --api-key "$CONNECT_API_KEY"
-unset CONNECT_API_KEY
+python -m pip install rsconnect-python
+(
+  read -rsp 'Connect API key: ' CONNECT_API_KEY
+  printf '\n'
+  export CONNECT_API_KEY
+  rsconnect add --server https://connect.example.gov/ --name my-connect
+)
 ```
 
-### 5. Publish
-
-#### First deployment
-
-For the first deployment, create a new Connect content item:
+Run this command for the first deployment. Add the `-E` options for any other settings you use.
+For trusted-header authentication, replace `-E PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED` with
+`-E TRUSTED_PROXY_IPS` and add `-E TRUSTED_IDENTITY_HEADER` if you set a custom header.
+For an authenticated SMTP relay, add `-E SMTP_USERNAME -E SMTP_PASSWORD`.
 
 ```bash
 rsconnect deploy fastapi \
-  --name my-connect \
-  --title "Data Mover" \
-  --entrypoint app.main:app \
-  --new \
-  --no-verify \
-  -E APP_ENV \
-  -E PUBLIC_BASE_URL \
-  -E DATABASE_URL \
-  -E JWT_SECRET \
-  -E SESSION_PEPPER \
-  -E CSRF_SECRET \
-  -E API_TOKEN_ENCRYPTION_KEYS \
-  -E API_TOKEN_ACTIVE_KEY_ID \
-  -E AUTHENTICATION_MODE \
-  -E PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED \
-  -E COOKIE_SECURE \
-  -E COOKIE_PATH \
-  -E ALLOWED_EMAIL_DOMAINS \
-  -E EMAIL_BACKEND \
-  -E EMAIL_REDACT_SENT_BODIES \
-  -E EMAIL_FROM \
-  -E SMTP_HOST \
-  -E SMTP_PORT \
-  -E DATA_MOVER_MODE \
-  -E PIPELINE_SPOOL_ROOT \
-  -E PIPELINE_ALLOWED_HTTPS_HOSTS \
-  --exclude '.env' \
-  --exclude '.venv' \
-  --exclude 'node_modules' \
-  --exclude '**/__pycache__/*' \
-  --exclude '**/*.db' \
-  --exclude '**/*.sqlite3' \
-  --exclude 'tests' \
-  --exclude 'demo-app' \
+  --name my-connect --title "Data Mover" --entrypoint app.main:app --new \
+  -E APP_ENV -E PUBLIC_BASE_URL -E DATABASE_URL \
+  -E JWT_SECRET -E SESSION_PEPPER -E CSRF_SECRET \
+  -E API_TOKEN_ENCRYPTION_KEYS -E API_TOKEN_ACTIVE_KEY_ID \
+  -E AUTHENTICATION_MODE -E PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED \
+  -E COOKIE_SECURE -E COOKIE_PATH -E ALLOWED_EMAIL_DOMAINS \
+  -E EMAIL_BACKEND -E EMAIL_REDACT_SENT_BODIES -E EMAIL_FROM -E SMTP_HOST -E SMTP_PORT \
+  -E DATA_MOVER_MODE -E PIPELINE_SPOOL_ROOT -E PIPELINE_ALLOWED_HTTPS_HOSTS \
+  --exclude '.env' --exclude '.env.*' --exclude '.dev-*' --exclude '.venv' --exclude 'node_modules' \
+  --exclude '**/__pycache__/*' --exclude '**/*.db' --exclude '**/*.sqlite3' \
+  --exclude 'tests' --exclude 'demo-app' --exclude 'deployment/spool/**' \
   ./ deployment/spool/.keep
 ```
 
-The `-E NAME` options send values from the current shell without putting secret values in the
-command line. The extra `.keep` file ensures the writable spool directory is included in the
-bundle. `rsconnect-python` discovers the root `requirements.txt` automatically, so this command
-does not require the newer `--requirements-file` option. Add `-E NAME` for any optional settings
-used by this deployment, such as
-`SMTP_USERNAME`, `SMTP_PASSWORD`, or a CA bundle path.
+Connect installs the runtime dependencies from `requirements.txt` and serves the built React
+assets. The extra `.keep` file adds the empty spool directory to the bundle. The `-E NAME` options
+send settings from the shell to Connect's content environment. Add `--no-verify` only if the
+publishing host cannot reach the content URL, then verify from a browser with access.
+[Posit's FastAPI publishing guide](https://docs.posit.co/connect/user/fastapi/) ·
+[Posit's CLI environment settings](https://docs.posit.co/connect/user/publishing-cli/#environment-variables).
 
-After the first deployment, set `PUBLIC_BASE_URL` to the exact Connect content URL in the app's
-Connect environment settings. Keep the local `.env` consistent if it is used for maintenance.
-Use `--no-verify` only when the publishing host cannot reach the deployed URL; otherwise omit it.
+### 4. Set access and verify
+
+1. In Connect, restrict access to the intended users or groups and confirm the Python 3.11 runtime.
+2. Set `PUBLIC_BASE_URL` in the content environment to the exact external content URL. Restart
+   after changing settings. Use the same URL in your private maintenance configuration.
+3. Open the content URL and sign in. Append `/health` and `/ready` to the content URL to confirm
+   they return `{"status":"ok"}` and `{"status":"ready"}`.
+4. Test an approved connection in **Connections**. An administrator can select **Start readiness
+   suite** in **Diagnostics** and review the saved results. Review the Databricks cost notice
+   before starting the suite. Run a test transfer only with an approved source and destination.
 
 <a id="redeployment-preserve-existing-secrets"></a>
 
-#### Redeployment: migrate before publishing and preserve existing secrets
+### Redeploy on Connect
 
-Open the existing app in Connect and copy its content GUID from the **Info** tab. Target that GUID
-explicitly with `--app-id` and the same registered server (`--name my-connect`) on every
-redeployment. `rsconnect info .` can also show the locally saved deployment target, but the explicit
-GUID ensures the command targets the intended content item even from a different checkout.
-`--new` creates a separate content item with separate environment settings; omit it for updates.
-
-**Required before publishing a new build:** Arrange an approved maintenance window, stop the
-existing content from processing work, and take a recoverable backup. Using the deployment
-database credentials through the approved maintenance environment, run
-`python -m app migrate` from the checkout being published and verify
-`python -m app schema-status` reports **Current** equal to **Head**. This is required for every
-schema-changing deployment, even if diagnostic scratch writes are not enabled. Publishing may
-start the new process, and the app refuses startup against an older schema. Do not publish
-until the migration succeeds. See the [migration guide](../migrations/README.md).
-
-Once the schema is current, use this command for routine redeployments. It omits all `-E` options,
-so Connect retains every previously established environment variable, including secrets, and supplies them to the new app
-version. There is no need to regenerate, source, or resend application secrets just to publish a
-new version. Prepare `deployment/spool/.keep` as in step 3 if publishing from a fresh checkout.
+1. Build the new checkout with `npm ci && npm run build` and prepare `deployment/spool/.keep`
+   as in step 2. Copy the existing content GUID from Connect's **Info** tab.
+2. For a schema change, schedule a maintenance window, pause submissions, wait for active work to
+   finish, and take a recoverable database backup. Use the deployed database settings to run
+   `python -m app migrate` from the new checkout. Before every publish, confirm that
+   `python -m app schema-status` reports **Current** equal to **Head** using the deployment's
+   database settings.
+   [Migration guide](../migrations/README.md) · [Pause and resume procedure](#switch-the-frontend).
+3. Publish to the existing GUID. This command preserves the content's saved settings and secrets.
 
 ```bash
 rsconnect deploy fastapi \
-  --name my-connect \
-  --app-id YOUR_EXISTING_CONTENT_GUID \
-  --entrypoint app.main:app \
-  --exclude '.env' \
-  --exclude '.venv' \
-  --exclude 'node_modules' \
-  --exclude '**/__pycache__/*' \
-  --exclude '**/*.db' \
-  --exclude '**/*.sqlite3' \
-  --exclude 'tests' \
-  --exclude 'demo-app' \
+  --name my-connect --app-id YOUR_EXISTING_CONTENT_GUID --entrypoint app.main:app \
+  --exclude '.env' --exclude '.env.*' --exclude '.dev-*' --exclude '.venv' --exclude 'node_modules' \
+  --exclude '**/__pycache__/*' --exclude '**/*.db' --exclude '**/*.sqlite3' \
+  --exclude 'tests' --exclude 'demo-app' --exclude 'deployment/spool/**' \
   ./ deployment/spool/.keep
 ```
 
-Replace `YOUR_EXISTING_CONTENT_GUID` with the GUID copied from Connect. Add `--no-verify` only if
-the publishing host cannot reach the deployed URL. Redeployment does not require creating another admin.
+Repeat [the verification in step 4](#4-set-access-and-verify), then resume submissions if paused.
+To change configuration, edit the content environment in Connect and restart it. If you pass a
+replacement with `-E`, Connect applies it before uploading the bundle, even if the publish fails.
+[Posit's CLI environment settings](https://docs.posit.co/connect/user/publishing-cli/#environment-variables).
 
-The token-expiry UI requires migration `0026_token_expiry`. Run `make migrate` against the
-deployment database before starting the updated application. It adds nullable expiry dates and
-an `unknown` source for existing connections, preserving encrypted credentials. Users can then
-retest their connections to detect available expiry metadata, or edit only the token expiry date
-under **Connections → Credentials** and choose **Save changes**. Leave other saved values blank
-or unchanged; expiry-only changes do not require re-entering credentials or retesting. No
-additional environment variable is required.
+## Operator reference
 
-Migration `0027_queue_notifications` adds PostgreSQL queue-change triggers and their notification
-function. Apply it before starting the new app; otherwise startup rejects the older schema. It is
-a no-op for SQLite apart from advancing the migration revision. Leave
-`PIPELINE_QUEUE_NOTIFICATIONS_ENABLED=true` for PostgreSQL's idle wait behavior. The fallback
-interval does not become an idle polling timer while the notification connection is healthy.
+### Generate application secrets
 
-#### Explicitly replace an environment value
+For a new deployment, generate values in a private terminal and save them in the approved secret
+store or the private `.env` file. Keep existing values when redeploying.
 
-Change a saved value only when the user explicitly intends to replace it. Either edit that variable
-in the app's Connect environment settings, or export its intended replacement in the publishing
-shell and add only that variable's `-E NAME` option to the redeployment command above. For example,
-add `-E SMTP_PASSWORD` to send an explicitly supplied replacement SMTP password. Omitted variables
-remain unchanged. Do not reuse the first-deployment `-E` list for routine updates: those options
-overwrite saved values with the current shell values.
+```bash
+python - <<'SECRETS'
+import base64
+import json
+import secrets
 
-Connect applies supplied environment updates before uploading and deploying the bundle, so an
-explicit replacement takes effect even if deployment fails. See
-[Posit's environment-variable deployment behavior](https://docs.posit.co/connect/user/publishing-cli/#environment-variables).
+for setting in ("JWT_SECRET", "SESSION_PEPPER", "CSRF_SECRET"):
+    print(f"{setting}={secrets.token_urlsafe(48)}")
+key = base64.b64encode(secrets.token_bytes(32)).decode()
+print("API_TOKEN_ENCRYPTION_KEYS='" + json.dumps({"production-v1": key}) + "'")
+print("API_TOKEN_ACTIVE_KEY_ID=production-v1")
+SECRETS
+```
+
+### Switch the frontend
+
+Use this procedure when a rollout needs the transfer queue drained. Run the commands with the
+deployed database settings.
+
+```bash
+python -m app submissions pause
+python -m app submissions status
+```
+
+Wait for zero queued or active transfers and zero active diagnostic suites. Review outstanding
+reconciliation and cleanup holds. Publish the new bundle, confirm readiness, sign in through the
+mounted URL, reopen existing runs and suites, and sign out. If rollback is needed, use the previous
+verified package and follow the [database rollback guidance](../migrations/README.md).
+When the deployment is ready, resume new work.
+
+```bash
+python -m app submissions resume
+```
+
+### Runtime and provider settings
+
+- PostgreSQL queue notifications require a direct or session-pooled connection and one extra
+  persistent database connection per app process. If notifications are unavailable, the app falls
+  back to `PIPELINE_BACKGROUND_POLL_SECONDS` (default 60). Review an older `=2` override during rollout.
+  [Database audit volume runbook](runbooks/pipeline-worker.md#database-audit-volume).
+- MSS, MCS-COP, and PostgreSQL can each be used as a source or destination. CSV is source-only.
+  PostgreSQL, MSS, and MCS-COP writes default to enabled. Set the corresponding writer override
+  to false if your deployment allows reads only. Databricks appears by default, with separate
+  gates for live transfers and writes.
+  [Provider and writer configuration](configuration.md) · [Databricks operator guide](providers/databricks.md).
+- No separate worker, email service, janitor, cookie proxy, or Nginx rule is required. The FastAPI
+  app handles email, transfers, recovery, and retention.
+- For licensed release checks, use `make connect-smoke` and `make workbench-test`.
+  [Deployment smoke tests](../docker/README.md).
 
 ### Configure approved live diagnostics on Connect
 
-Readiness diagnostics need no scratch mapping. They can test configured connections and,
-when explicitly permitted by the saved Databricks connection and deployment gates, start
-compute and wait for SQL readiness. Scratch writes are disabled by default.
+Readiness works with the administrator's saved connections. Scratch transfers additionally require
+operator approval for dedicated test targets. Configure the approval before restarting Connect,
+then follow the relevant procedure.
 
-For the optional LD-5 (CDO-5054) smoke test:
+- [CSV to PostgreSQL smoke test](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md)
+  and [scratch configuration](configuration.md#configure-the-postgresql-smoke-transfer). Verify
+  all six rows, typed readback, and cleanup.
+- [Route and write mode matrix](stories/live-deployment-diagnostics-route-and-write-mode-coverage.md)
+  and [matrix configuration](configuration.md#configure-route-and-write-mode-diagnostics).
+  Start with CSV fan-out or a small subset and record which cases passed readback and cleanup.
 
-Complete the mandatory database upgrade in the initialization or redeployment procedure
-*before* publishing; it is not dependent on scratch configuration.
-
-1. Have the deployment operator provision a dedicated, existing PostgreSQL scratch schema on
-   an approved endpoint other than the application database. Grant only the required role
-   permissions. Generate its non-secret endpoint fingerprint and prepare the JSON approval
-   using the [PostgreSQL smoke configuration instructions](configuration.md#configure-the-postgresql-smoke-transfer).
-2. Configure `DIAGNOSTIC_SCRATCH_APPROVALS` in the Connect content's environment settings
-   and confirm `PIPELINE_ENABLE_POSTGRES_WRITER=true`, writable private
-   `PIPELINE_SPOOL_ROOT`, and suitable `PIPELINE_MAX_SOURCE_BYTES`. Set
-   `DIAGNOSTIC_RUN_RETENTION_DAYS` only if approved policy requires a different support window.
-   Leave the scratch approval empty if the deployment is not authorized for diagnostic writes.
-   Pass only deliberately supplied new values with `-E NAME` when publishing; routine
-   redeployments must not overwrite stored settings. Never add credentials to the approval JSON.
-3. Restart the content and confirm readiness. The initiating administrator saves their own
-   PostgreSQL credentials in **Connections**. Run **Admin → Diagnostics → Run connection checks**
-   first; absence of an approved scratch mapping does not block that readiness workflow.
-
-For LD-6, follow the [route matrix configuration](configuration.md#configure-route-and-write-mode-diagnostics)
-and prepare the exact synthetic source fixtures before launch. Use dedicated test-only destination
-and staging namespaces, separate source and destination grants, explicit write modes, and optional
-Foundry sibling/parent-folder grants. Do not configure production schemas or bypass disabled
-writer, metadata or compute gates. Start with CSV fan-out or a smaller selected subset; record
-which cases actually run and whether readback and cleanup are confirmed.
-
-### 6. Start and verify
-
-In Connect:
-
-1. Select Python 3.11.
-2. Restrict access to the intended users or groups.
-3. Confirm the environment values and restart the content.
-4. Open the content URL and confirm `/health` returns `{"status":"ok"}` and `/ready` returns
-   `{"status":"ready"}`.
-5. Sign in, test a non-sensitive connection, run a test pipeline, and confirm audit events.
-6. As the authorized administrator, run **Admin → Diagnostics → Run connection checks**.
-   If LD-5 scratch approval is configured, follow the [smoke test guide](stories/live-deployment-diagnostics-postgresql-smoke-transfer.md):
-   create, accept and explicitly launch a current preview. Wait for the suite (not just the
-   child transfer) to finish. Confirm six expected and observed rows, verified typed readback,
-   and automatic removal or the recorded manual cleanup obligation. Reopen the run, resolve
-   any holds using the approved workflow, and review/copy the sanitized report. Record the
-   environment and safe suite/child references and share through the approved support channel.
-   If access or permissions are unavailable, record live acceptance as pending; do not treat
-   a local demo or CI result as NIPR evidence.
-
-No separate worker, email service, janitor, cookie proxy, or Nginx rule is required. The Connect
-content process owns the UI, email delivery, pipeline execution, lease recovery, and retention
-cleanup.
+Record live acceptance in the deployed environment with sanitized suite and transfer references.
+Keep provider credentials out of the approval JSON and support reports.
 
 ### Midnight event during inactive hours
 
@@ -421,7 +305,6 @@ needs durable scheduling, persisted run state, and coordination across workers.
 
 - [Data Mover configuration](configuration.md)
 - [Authentication modes](auth-modes.md)
+- [Troubleshooting](troubleshooting.md)
 - [Pipeline runtime runbook](runbooks/pipeline-worker.md)
-- [Security policy and production gate](../SECURITY.md)
-- [Posit Connect FastAPI documentation](https://docs.posit.co/connect/user/fastapi/)
-- [Posit Connect command-line publishing](https://docs.posit.co/connect/user/publishing-cli/)
+- [Security policy and production gate](../SECURITY.md#production-security-gate)

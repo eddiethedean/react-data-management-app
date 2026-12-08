@@ -15,6 +15,7 @@ the work you need to do, then use the maintainer guide for the detailed rules.
 | Fix a bug or add a feature | [Contributing guide](../CONTRIBUTING.md) | [Maintainer guide](maintainer-guide.md), [Troubleshooting](troubleshooting.md) |
 | Add or change a provider | [Provider checklist](../CONTRIBUTING.md#data-movement-feature-checklist) | [Provider notes](providers/mss.md), [MCS-COP notes](providers/mcscop.md), [PostgreSQL notes](providers/postgres.md), [Databricks demo and operator gates](providers/databricks.md) |
 | Change authentication or secrets | [Authentication modes](auth-modes.md) | [Security gate](../SECURITY.md), [Configuration reference](configuration.md) |
+| Deploy on Posit | [Workbench](deploy.md#workbench) or [Connect](deploy.md#connect) | [Redeploy on Connect](deploy.md#redeployment-preserve-existing-secrets), [Troubleshooting](troubleshooting.md) |
 | Change the database schema | [Migration guide](../migrations/README.md) | [Deployment guide](deploy.md), [Troubleshooting](troubleshooting.md) |
 | Operate or recover transfers | [Pipeline runbook](runbooks/pipeline-worker.md) | [Data pipeline lifecycle](data-pipelines.md), [Troubleshooting](troubleshooting.md) |
 | Promote an existing user to administrator | [Current user guide](user-guide.md#make-an-existing-user-an-administrator) | [Promotion story and acceptance history](stories/administrator-promotion-promote-existing-user.md), [implementation record](plans/administrator-promotion.md) |

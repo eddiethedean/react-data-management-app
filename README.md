@@ -275,8 +275,11 @@ SMTP, rate limits, and more). Checklist: [SECURITY.md — Production security ga
 
 ## Posit Workbench and Connect
 
-For Posit Workbench live deployment, use the [two-path deployment guide](docs/deploy.md). The
-Workbench path uses real provider connections, PostgreSQL, and one session-scoped app process.
+| To run Data Mover… | Follow |
+| --- | --- |
+| In one live Workbench session | [Workbench setup and launch](docs/deploy.md#workbench) |
+| As shared Connect content | [First Connect deployment](docs/deploy.md#connect) |
+| As an update to existing Connect content | [Redeploy on Connect](docs/deploy.md#redeployment-preserve-existing-secrets) |
 
 For a local fake-connector demo:
 
@@ -284,10 +287,6 @@ For a local fake-connector demo:
 source .venv/bin/activate
 make demo
 ```
-
-For Posit Connect, use the short [Connect deployment guide](docs/deploy.md). The supported path
-uses PostgreSQL, direct `rsconnect` commands, native Connect cookie handling, and the app's
-in-process email, transfer, recovery, and retention runtime. There is no SQLite Connect path.
 
 Optional local regression against a real Workbench image (put a trial key in `.env` only —
 never commit it):
