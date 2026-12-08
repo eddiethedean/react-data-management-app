@@ -7,6 +7,10 @@
 - Updated the desktop parity behavior and documentation for the React/FastAPI interface.
 - Refreshed current React screenshots and marked pre-cutover Hedron/HTMX material as historical.
 
+### Fixed
+
+- Keep the sign-in password field flexible while sizing the visibility button to its label.
+
 ## [021226.2] — 2026-12-02
 
 ### Added

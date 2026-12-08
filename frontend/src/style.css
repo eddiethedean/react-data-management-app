@@ -125,7 +125,7 @@
 
 .password-input-row { display: flex; align-items: stretch; gap: 8px; }
 .password-input-row .input { min-width: 0; flex: 1; }
-.password-visibility { flex: none; }
+.auth-card .password-input-row .password-visibility { flex: none; width: auto; }
 
 .confirmation-backdrop {
   position: fixed;

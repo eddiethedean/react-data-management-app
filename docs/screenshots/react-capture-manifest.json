@@ -15,13 +15,13 @@
       "file": "react-login.jpg",
       "route": "/login",
       "theme": "dark",
-      "sha256": "8dc622ced57e521849935b35e18a1f729ee288c6110c9b5dcfacff958a975c45"
+      "sha256": "3f744f22e59d83681830e21345c46b3b5a8c98a6254e82c4d2624cbac0402d74"
     },
     {
       "file": "react-login-light.jpg",
       "route": "/login",
       "theme": "light",
-      "sha256": "7357e8958d98e6c4994bd66be74c10658ddf60858992c522b287f5f606485ed5"
+      "sha256": "ad86f762ae3a4db77b1120f34f19ca1344f0ecab5081dfc89de213aa38e07fa9"
     },
     {
       "file": "react-pipelines.jpg",
