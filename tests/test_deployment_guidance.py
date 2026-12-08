@@ -78,3 +78,13 @@ def test_connect_redeploy_verifies_by_default_and_has_a_guarded_fallback() -> No
         < fallback.index("restore the recorded sharing settings")
     )
     assert "(#roll-back-a-connect-redeploy)" in fallback
+
+
+def test_connect_redeploy_prepares_local_spool_before_schema_checks() -> None:
+    deploy = DEPLOY_DOC.read_text(encoding="utf-8")
+    redeploy = deploy.split("### Redeploy on Connect\n", 1)[1].split("\n#### ", 1)[0]
+    maintenance = deploy.split("### Prepare a maintenance checkout\n", 1)[1].split("\n### ", 1)[0]
+
+    assert redeploy.index("(#prepare-a-maintenance-checkout)") < redeploy.index("app schema-status")
+    assert 'mkdir -p "$PIPELINE_SPOOL_ROOT"' in maintenance
+    assert 'chmod 700 "$PIPELINE_SPOOL_ROOT"' in maintenance

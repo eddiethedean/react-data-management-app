@@ -174,7 +174,7 @@ This also works when Connect's draft URL fails the CLI startup check.
 
 ### Redeploy on Connect
 
-1. In the checkout of the new commit, activate the Python environment and
+1. [Prepare a maintenance checkout](#prepare-a-maintenance-checkout) of the new commit. Then
    [prepare and inspect the bundle](#prepare-and-inspect-a-connect-bundle). Copy the existing
    content GUID from Connect's content information. In **Settings → Source → Active Bundle**,
    note the ID of the last verified bundle for rollback.
@@ -247,12 +247,13 @@ Use this path when your Connect server's draft URL is known to fail the CLI prob
 #### Roll back a Connect redeploy
 
 1. [Limit access](#limit-access-during-maintenance) if viewers still have access. If submissions
-   are open, pause them with `python -m app submissions pause` using the release that matches
-   the deployed database schema.
+   are open, pause them with `python -m app submissions pause` from a
+   [maintenance checkout](#prepare-a-maintenance-checkout) of the release that matches the
+   deployed database schema.
 2. If the schema changed, lock the content, stop other app processes sharing the database,
    and [restore the pre-update backup](../migrations/README.md). Confirm
-   `python -m app schema-status` reports **Current** equal to **Head** from the previous release
-   before unlocking.
+   `python -m app schema-status` reports **Current** equal to **Head** from the
+   [maintenance checkout](#prepare-a-maintenance-checkout) of the previous release before unlocking.
 3. With viewer access still restricted, unlock the content if needed and restore any content
    environment settings changed during the update. In **Settings → Source → Active Bundle →
    View all bundles**, select the last verified bundle and choose **Activate**.
@@ -262,6 +263,22 @@ Use this path when your Connect server's draft URL is known to fail the CLI prob
    and restore the recorded sharing settings.
 
 ## Operator reference
+
+### Prepare a maintenance checkout
+
+In each checkout you use for database or queue commands, activate its Python environment and
+put the deployed settings in a private `.env`. Use a database URL that reaches the deployed
+database from the maintenance host. Set `PIPELINE_SPOOL_ROOT` to a private writable path on that
+host, such as `deployment/spool`. Load the settings and create the directory before running
+the CLI.
+
+```bash
+set -a
+. ./.env
+set +a
+mkdir -p "$PIPELINE_SPOOL_ROOT"
+chmod 700 "$PIPELINE_SPOOL_ROOT"
+```
 
 ### Prepare and inspect a Connect bundle
 
@@ -334,7 +351,8 @@ SECRETS
 
 #### Pause submissions and drain work
 
-Run these commands with the current release and its deployed database settings.
+Run these commands from a [prepared maintenance checkout](#prepare-a-maintenance-checkout)
+of the current release.
 
 ```bash
 python -m app submissions pause
