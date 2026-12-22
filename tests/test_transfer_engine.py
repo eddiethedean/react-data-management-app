@@ -436,6 +436,87 @@ def test_missing_abort_result_is_treated_as_uncertain() -> None:
     assert transfer_engine._abort_quietly(LegacyDestination(), object()) == AbortResult.UNCERTAIN
 
 
+def test_run_history_keeps_native_postgres_source_types(monkeypatch) -> None:
+    class NativeSource(_Source):
+        def inspect_object(self, credentials: Credentials, locator: Locator) -> ObjectSchema:
+            return ObjectSchema(
+                locator=locator,
+                columns=(
+                    ColumnSchema(name="id", data_type="uuid"),
+                    ColumnSchema(name="price", data_type="money"),
+                ),
+            )
+
+        def extract(
+            self, credentials: Credentials, locator: Locator, *, batch_rows: int, batch_bytes: int
+        ) -> Iterator[TransferBatch]:
+            frame = pl.DataFrame({"id": ["6f1c1f0e"], "price": ["1.50"]})
+            yield TransferBatch(frame, 1, int(frame.estimated_size()), 1)
+
+    class CapturingDestination(_Destination):
+        prepared: ObjectSchema | None = None
+
+        def prepare_destination(
+            self,
+            credentials: Credentials,
+            locator: Locator,
+            schema: ObjectSchema,
+            write_policy: WritePolicy,
+            *,
+            run_id: str,
+        ) -> LoadSession:
+            self.prepared = schema
+            return LoadSession(locator=locator, write_policy=write_policy, columns=("id", "price"))
+
+    destination = CapturingDestination()
+    completed: dict[str, Any] = {}
+    monkeypatch.setattr(transfer_engine, "route_allowed", lambda *_args: True)
+    monkeypatch.setattr(transfer_engine, "writer_enabled", lambda provider, **kwargs: True)
+    for name in (
+        "heartbeat",
+        "transition",
+        "add_counters",
+        "append_event",
+        "record_guardrail_review",
+    ):
+        monkeypatch.setattr(transfer_engine.pipeline_runs, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        transfer_engine.pipeline_runs,
+        "complete_run",
+        lambda *args, **kwargs: completed.update(kwargs),
+    )
+    transfer_engine.execute_transfer(
+        Mock(),
+        run=_run("native-types"),
+        lease_token="lease",
+        snapshot=_snapshot_with_policy(PostgresAppendPolicy()).model_copy(
+            update={"source_provider": "postgres", "source": postgres_table("ops", "events")}
+        ),
+        source_credentials={},
+        destination_credentials={},
+        settings=_settings(
+            is_demo_mode=True,
+            app_env="test",
+            pipeline_lease_seconds=120,
+            pipeline_batch_rows=100,
+            pipeline_batch_target_bytes=1_048_576,
+            pipeline_max_run_seconds=60,
+            pipeline_max_source_bytes=1_048_576,
+            pipeline_max_spool_bytes=1_048_576,
+        ),
+        cancel_requested=lambda: False,
+        source_resolver=lambda _provider: NativeSource(),
+        destination_resolver=lambda _provider: destination,
+    )
+
+    def types(columns) -> list[str]:
+        return [column["data_type"] for column in columns]
+
+    assert types(completed["source_manifest"]["schema"]["columns"]) == ["uuid", "money"]
+    assert destination.prepared is not None
+    assert [column.data_type for column in destination.prepared.columns] == ["text", "money"]
+
+
 def test_polars_panic_rolls_back_the_open_destination(monkeypatch) -> None:
     class PanickingDestination(_Destination):
         def write_batch(self, load_session: LoadSession, batch: TransferBatch) -> BatchWriteResult:

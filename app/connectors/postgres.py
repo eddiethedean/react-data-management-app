@@ -1085,6 +1085,11 @@ class PostgresConnector(DiagnosticScratchCleaner):
                 # ISO 8601 preserves component signs when another server parses
                 # the extracted value under a different setting.
                 transaction_cursor.execute("SET LOCAL intervalstyle = 'iso_8601'")
+                # Ranges, arrays and composites embed dates and floats in their
+                # text. Fix both forms so that server settings cannot change them.
+                transaction_cursor.execute("SET LOCAL datestyle = 'ISO'")
+                transaction_cursor.execute("SET LOCAL extra_float_digits = 3")
+                _reject_nested_money(transaction_cursor, locator)
             with conn.cursor(name=f"dm_{uuid4().hex}") as cursor:
                 query = sql.SQL("SELECT {} FROM {}").format(
                     sql.SQL(", ").join(selections),
@@ -1184,6 +1189,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
         override_identity = False
         supplied_sequence_columns: list[str] = []
         integer_float_targets: dict[str, str] = {}
+        money_columns: list[str] = []
         definitions = [
             sql.SQL("{} {}").format(
                 sql.Identifier(column.name),
@@ -1334,11 +1340,22 @@ class PostgresConnector(DiagnosticScratchCleaner):
                         "AND column_name = ANY(%s)",
                         (locator.schema_name, locator.table, columns),
                     )
-                    integer_float_targets = {
-                        str(column_name): float_type
+                    destination_types = {
+                        str(column_name): str(data_type)
                         for column_name, data_type in cursor.fetchall()
-                        if (float_type := _postgres_float_type(str(data_type))) is not None
                     }
+                    integer_float_targets = {
+                        column_name: float_type
+                        for column_name, data_type in destination_types.items()
+                        if (float_type := _postgres_float_type(data_type)) is not None
+                    }
+                    money_columns = [
+                        column.name
+                        for column in schema.columns
+                        if column.data_type.casefold() == "money"
+                        and destination_types.get(column.name) == "money"
+                        and column.name not in generated_columns
+                    ]
                     if schema.removed_columns:
                         # LOCK without ONLY includes all current descendants and
                         # prevents concurrent index creation or partition changes.
@@ -1362,6 +1379,18 @@ class PostgresConnector(DiagnosticScratchCleaner):
                     for column_name in generated_columns:
                         cursor.execute(
                             sql.SQL("ALTER TABLE {} DROP COLUMN {}").format(
+                                sql.Identifier(locator.schema_name, staging),
+                                sql.Identifier(column_name),
+                            )
+                        )
+                    for column_name in money_columns:
+                        # COPY would parse the amount with the destination's
+                        # lc_monetary, so stage a locale-independent number.
+                        cursor.execute(
+                            sql.SQL(
+                                "ALTER TABLE {0} ALTER COLUMN {1} DROP DEFAULT, "
+                                "ALTER COLUMN {1} TYPE NUMERIC USING {1}::numeric"
+                            ).format(
                                 sql.Identifier(locator.schema_name, staging),
                                 sql.Identifier(column_name),
                             )
@@ -1429,6 +1458,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
                 "override_identity": "true" if override_identity else "",
                 "supplied_sequence_columns": json.dumps(supplied_sequence_columns),
                 "integer_float_targets": json.dumps(integer_float_targets),
+                "money_columns": json.dumps(money_columns),
             },
         )
 
@@ -1499,6 +1529,9 @@ class PostgresConnector(DiagnosticScratchCleaner):
                 fence = getattr(self, "_matrix_fence", None)
                 if fence is not None:
                     fence.authorize()
+                _validate_staged_money(
+                    cursor, stage, json.loads(load_session.metadata.get("money_columns", "[]"))
+                )
                 if supplied_sequence_columns:
                     _advance_owned_sequences(
                         cursor, locator, load_session.staging_name, supplied_sequence_columns
@@ -1889,7 +1922,7 @@ def _pg_type(data_type: str) -> str:
         return "DOUBLE PRECISION"
     if folded in {"real", "float4"}:
         return "REAL"
-    if "decimal" in folded or folded == "numeric":
+    if "decimal" in folded or folded in {"numeric", "money"}:
         return "NUMERIC"
     if "bool" in folded:
         return "BOOLEAN"
@@ -1958,7 +1991,7 @@ def _validate_existing_decimal_columns(
 
     if not any(
         "decimal" in column.data_type.casefold()
-        or column.data_type.casefold() in {"numeric", "decimal"}
+        or column.data_type.casefold() in {"numeric", "decimal", "money"}
         for column in schema.columns
     ):
         return
@@ -1985,6 +2018,67 @@ def _validate_existing_decimal_columns(
         for name, data_type, precision, scale in rows
     )
     validate_decimal_destination_schema(schema.columns, destination_columns)
+
+
+def _reject_nested_money(cursor, locator: PostgresTableLocator) -> None:
+    """Reject money inside arrays or composites, whose text depends on lc_monetary."""
+
+    cursor.execute(
+        """
+        WITH RECURSIVE nested(column_name, type_oid, depth) AS (
+            SELECT a.attname, a.atttypid, 0
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relname = %s AND a.attnum > 0 AND NOT a.attisdropped
+            UNION
+            SELECT nested.column_name, part.type_oid,
+                   CASE WHEN t.typtype = 'd' THEN nested.depth ELSE 1 END
+            FROM nested
+            JOIN pg_type t ON t.oid = nested.type_oid
+            CROSS JOIN LATERAL (
+                SELECT t.typelem AS type_oid WHERE t.typcategory = 'A'
+                UNION ALL
+                SELECT t.typbasetype WHERE t.typtype = 'd'
+                UNION ALL
+                SELECT a.atttypid FROM pg_attribute a
+                WHERE t.typtype = 'c' AND a.attrelid = t.typrelid
+                  AND a.attnum > 0 AND NOT a.attisdropped
+            ) AS part
+        )
+        SELECT DISTINCT column_name FROM nested
+        WHERE depth > 0 AND type_oid = 'pg_catalog.money'::regtype
+        ORDER BY column_name
+        """,
+        (locator.schema_name, locator.table),
+    )
+    names = [str(row[0]) for row in cursor.fetchall()]
+    if names:
+        raise ConnectorError(
+            TransferErrorCode.UNSUPPORTED_TYPE,
+            "MONEY values inside arrays or composite types cannot be transferred safely: "
+            + ", ".join(names)
+            + ".",
+            retryable=False,
+        )
+
+
+def _validate_staged_money(cursor, stage: sql.Composable, columns: Sequence[str]) -> None:
+    """Confirm that the destination's MONEY type holds each staged amount exactly."""
+
+    for name in columns:
+        cursor.execute(
+            sql.SQL(
+                "SELECT EXISTS (SELECT 1 FROM {0} WHERE {1}::money::numeric IS DISTINCT FROM {1})"
+            ).format(stage, sql.Identifier(name))
+        )
+        if cursor.fetchone()[0]:
+            raise ConnectorError(
+                TransferErrorCode.SCHEMA_DRIFT,
+                f"Destination MONEY column '{name}' cannot store the source amounts "
+                "without rounding.",
+                retryable=False,
+            )
 
 
 def _validate_upsert_policy(

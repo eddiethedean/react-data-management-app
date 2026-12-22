@@ -49,9 +49,13 @@ Read namespaces and tables from `information_schema` / `pg_catalog`. Inspect col
   reduced to fit a Polars decimal.
 
 - Types without a matching Polars type, such as `UUID`, `JSON`, `JSONB`, arrays, `INET`, ranges and
-  enums, are extracted as PostgreSQL's own text form. `MONEY` is extracted as plain decimal text.
-  Existing destination columns parse that text; a new destination table stores it as `TEXT`.
-  Databricks destinations receive `STRING`.
+  enums, are extracted as PostgreSQL's own text form, with ISO dates and exact floats regardless of
+  server settings. Existing destination columns parse that text; a new destination table stores it
+  as `TEXT`. Databricks destinations receive `STRING`.
+- `MONEY` is extracted as a plain decimal and staged as `NUMERIC`, so neither server's `lc_monetary`
+  can change the amount. A load into an existing `MONEY` column rolls back if any amount would
+  round. A new destination table uses `NUMERIC`. `MONEY` inside an array or composite type stops the
+  run with `unsupported_type`.
 - A run stops before destination writes with `unsupported_type` when a value has no lossless
   equivalent: `NaN` in a `NUMERIC(p,s)` column, an infinite date or timestamp, the time `24:00`, or
   a year outside 1 to 9999.

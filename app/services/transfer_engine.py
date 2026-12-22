@@ -284,6 +284,7 @@ def _normalized_source_type(data_type: object) -> str:
         "timestamp with time zone": "timestamptz",
         "datetime(time_unit='us', time_zone='utc')": "timestamptz",
         "interval": "string",
+        "money": "string",
         "duration(time_unit='us')": "duration(time_unit='us')",
     }
     if value.startswith(("varchar(", "character varying(", "char(", "character(")):
@@ -1128,7 +1129,9 @@ def execute_transfer(
             )
             return
 
-        source_manifest_schema = schema
+        extracted_schema = schema
+        # Run evidence keeps the provider's own types, not their transfer form.
+        source_manifest_schema = source_schema if source_schema.columns else schema
         original_schema = apply_column_type_overrides_to_schema(
             schema, snapshot.write_policy.column_type_overrides
         )
@@ -1159,7 +1162,7 @@ def execute_transfer(
         if diagnostic_matrix_fence is not None:
             from app.services.diagnostic_matrix_verification import verify_input
 
-            verify_input(source_manifest_schema, spool.batches(), diagnostic_matrix_fence)
+            verify_input(extracted_schema, spool.batches(), diagnostic_matrix_fence)
             if diagnostic_authorization_check is not None:
                 diagnostic_authorization_check()
 

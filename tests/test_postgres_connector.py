@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import date
 from decimal import Decimal
 from typing import LiteralString
@@ -328,6 +329,7 @@ def test_postgres_types_without_a_polars_dtype_round_trip_as_text(postgres_crede
         "integer",
         "text",
         "character",
+        "money",
     }
     for table in ("native_destination", "created_destination"):
         destination = postgres_table("public", table)
@@ -351,7 +353,139 @@ def test_postgres_types_without_a_polars_dtype_round_trip_as_text(postgres_crede
         postgres_credentials,
         "SELECT DISTINCT data_type FROM information_schema.columns "
         "WHERE table_name = 'created_destination' ORDER BY data_type",
-    ) == [("bigint",), ("text",)]
+    ) == [("bigint",), ("numeric",), ("text",)]
+
+
+def _transfer(credentials, source: str, destination: str, policy, run_id: str):
+    connector = PostgresConnector(connector_settings())
+    locator = postgres_table("public", source)
+    schema = source_transfer_schema(connector.inspect_object(credentials, locator))
+    frame = pl.concat(
+        [
+            batch.frame
+            for batch in connector.extract(credentials, locator, batch_rows=10, batch_bytes=100_000)
+        ]
+    )
+    target = postgres_table("public", destination)
+    connector.preflight_destination(credentials, target, schema, policy)
+    return _load(credentials, target, policy, frame, run_id, schema=schema)
+
+
+def _use_monetary_locale(credentials, locale: LiteralString) -> None:
+    try:
+        _execute(credentials, f"ALTER DATABASE test SET lc_monetary = '{locale}'")
+    except psycopg.Error:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip(f"The {locale} locale is not installed")
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        PostgresAppendPolicy(),
+        PostgresUpsertPolicy(conflict_columns=["id"], action="update"),
+        PostgresReplacePolicy(),
+    ],
+    ids=["append", "upsert", "replace"],
+)
+def test_postgres_money_is_exact_with_a_decimal_comma_destination(
+    postgres_credentials, policy
+) -> None:
+    for table in ("money_source", "money_destination"):
+        _execute(
+            postgres_credentials,
+            f"CREATE TABLE public.{table} (id INTEGER PRIMARY KEY, price MONEY DEFAULT 1)",
+        )
+    _execute(
+        postgres_credentials,
+        "INSERT INTO public.money_source VALUES (1, 1234.5), (2, -0.01), (3, NULL)",
+    )
+    _use_monetary_locale(postgres_credentials, "de_DE.UTF-8")
+
+    _transfer(postgres_credentials, "money_source", "money_destination", policy, "money-locale")
+
+    assert _fetchall(
+        postgres_credentials, "SELECT price::numeric FROM public.money_destination ORDER BY id"
+    ) == [(Decimal("1234.50"),), (Decimal("-0.01"),), (None,)]
+
+
+def test_postgres_money_rejects_a_destination_locale_that_would_round(postgres_credentials) -> None:
+    _execute(postgres_credentials, "CREATE TABLE public.money_destination (price MONEY)")
+    _use_monetary_locale(postgres_credentials, "ja_JP.UTF-8")
+    locator = postgres_table("public", "money_destination")
+
+    with pytest.raises(ConnectorError, match="without rounding") as raised:
+        _load(
+            postgres_credentials,
+            locator,
+            PostgresAppendPolicy(),
+            pl.DataFrame({"price": ["1234.50"]}),
+            "money-round",
+            schema=ObjectSchema(
+                locator=locator, columns=(ColumnSchema(name="price", data_type="money"),)
+            ),
+        )
+    assert raised.value.code == TransferErrorCode.SCHEMA_DRIFT
+
+
+@pytest.mark.parametrize("column_type", ["MONEY[]", "public.quote", "public.quote[]"])
+def test_postgres_rejects_money_nested_in_other_types(
+    postgres_credentials, column_type: LiteralString
+) -> None:
+    _execute(postgres_credentials, "CREATE TYPE public.quote AS (label TEXT, price MONEY)")
+    _execute(postgres_credentials, f"CREATE TABLE public.nested_money (quote {column_type})")
+
+    with pytest.raises(ConnectorError, match="cannot be transferred safely: quote") as raised:
+        list(
+            PostgresConnector(connector_settings()).extract(
+                postgres_credentials,
+                postgres_table("public", "nested_money"),
+                batch_rows=10,
+                batch_bytes=1024,
+            )
+        )
+    assert raised.value.code == TransferErrorCode.UNSUPPORTED_TYPE
+
+
+def test_postgres_nested_dates_and_floats_ignore_server_format_settings(
+    postgres_credentials,
+) -> None:
+    for table in ("format_source", "format_destination"):
+        _execute(
+            postgres_credentials,
+            f"CREATE TABLE public.{table} (stay DATERANGE, days DATE[], spot POINT)",
+        )
+    _execute(
+        postgres_credentials,
+        "INSERT INTO public.format_source VALUES "
+        "('[2024-02-03,2024-03-04)', '{2024-02-03}', '(0.1,0.30000000000000004)')",
+    )
+    _execute(postgres_credentials, "ALTER DATABASE test SET datestyle = 'SQL, DMY'")
+    _execute(postgres_credentials, "ALTER DATABASE test SET extra_float_digits = 0")
+    connector = PostgresConnector(connector_settings())
+    source = postgres_table("public", "format_source")
+    schema = source_transfer_schema(connector.inspect_object(postgres_credentials, source))
+    frame = next(
+        connector.extract(postgres_credentials, source, batch_rows=10, batch_bytes=10_000)
+    ).frame
+
+    _execute(postgres_credentials, "ALTER DATABASE test SET datestyle = 'SQL, MDY'")
+    _load(
+        postgres_credentials,
+        postgres_table("public", "format_destination"),
+        PostgresAppendPolicy(),
+        frame,
+        "format-settings",
+        schema=schema,
+    )
+
+    assert _fetchall(
+        postgres_credentials,
+        "SELECT lower(stay) = DATE '2024-02-03', upper(stay) = DATE '2024-03-04', "
+        "days[1] = DATE '2024-02-03', spot[1] = 0.30000000000000004::float8 "
+        "FROM public.format_destination",
+    ) == [(True, True, True, True)]
 
 
 @pytest.mark.parametrize(

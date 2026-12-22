@@ -1584,6 +1584,7 @@ def _sql_type(data_type: str) -> str:
         "text": "STRING",
         "character varying": "STRING",
         "character": "STRING",
+        "money": "STRING",
         "smallint": "SMALLINT",
         "integer": "INT",
         "bigint": "BIGINT",

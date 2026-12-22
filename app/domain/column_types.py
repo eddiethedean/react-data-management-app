@@ -52,6 +52,7 @@ _POSTGRES_NATIVE_TYPES = frozenset(
         "double precision",
         "integer",
         "interval",
+        "money",
         "numeric",
         "real",
         "smallint",
