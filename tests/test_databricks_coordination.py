@@ -5,12 +5,14 @@ import sys
 from collections.abc import Callable
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
 
 from app import cli
+from app.api import release_run_target
 from app.config import get_settings
 from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.database import SessionLocal
@@ -42,6 +44,7 @@ from app.services.databricks_publication import (
     release_publication_target,
 )
 from app.services.pipeline_runs import (
+    append_event,
     claim_run,
     defer_run_for_databricks_compute,
     require_destination_reconciled,
@@ -735,6 +738,29 @@ def test_owner_can_release_a_target_after_review(access_app, make_user, state: s
         assert event is not None
         with pytest.raises(ValueError, match="no longer locks"):
             release_publication_target(db, run_id=run_id, actor=owner)
+
+
+def test_release_response_includes_the_release_event_after_a_long_run(
+    access_app, make_user
+) -> None:
+    owner = make_user("dbx.release.events@example.gov")
+    with SessionLocal() as db:
+        run_id = _create_recovery_candidate(
+            db, owner=owner, generation="revision-1", state="uncertain"
+        )
+        run = db.get(PipelineRun, run_id)
+        assert run is not None
+        for batch in range(205):
+            append_event(db, run, f"Loaded batch {batch}.", stage="transfer")
+        db.commit()
+
+        response = release_run_target(
+            run_id, cast(Any, None), cast(Any, SimpleNamespace(user=owner)), db
+        )
+
+        assert response["run"]["events"][-1]["message"] == (
+            "Databricks table lock released after a manual check."
+        )
 
 
 def test_operator_command_releases_a_target_but_not_an_active_run(access_app, make_user) -> None:

@@ -2294,7 +2294,7 @@ def release_run_target(run_id: str, request: Request, auth: Auth, db: DbSession)
         raise HTTPException(status_code=404, detail="Run not found.") from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"run": _run_dto(run, events_after(db, run=run), db=db)}
+    return {"run": _run_dto(run, events_after(db, run=run, latest=True), db=db)}
 
 
 @router.post(

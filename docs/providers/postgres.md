@@ -80,6 +80,8 @@ Read namespaces and tables from `information_schema` / `pg_catalog`. Inspect col
   - `postgres_upsert`: require one or more conflict columns from a real unique/primary constraint; `action=update|ignore`.
   - `postgres_replace`: load staging completely, then swap/replace according to `schema_policy=require_compatible|recreate`.
 - Create the destination schema/table only when the pipeline explicitly requests it and the credential can.
+  If a pipeline uses an existing table that has since been dropped, append and replace runs stop with
+  `destination_not_found` instead of recreating it.
 - Keep preparation, staged COPY, and final application in one transaction on a dedicated connection.
   For recreate, the live table is dropped and staging is renamed only during finalization immediately
   before commit. Abort or connection loss rolls back staging and preserves live data.
@@ -94,10 +96,13 @@ reject existing timestamp columns whose timezone semantics differ from the sourc
 upsert, and compatible replace. Schema recreation builds a new table from the source schema.
 An explicit reviewed cast can change the outgoing type; it does not alter an existing column.
 
-Integer batches destined for existing `REAL` or `DOUBLE PRECISION` columns are checked for exact
-representability. A value that would round raises `schema_drift` and rolls back the transaction;
-choose an exact integer/numeric destination or an intentional explicit cast. Decimal destination
-precision/scale checks also reject implicit rounding. Counts cannot detect these value changes.
+Integer batches destined for existing `REAL` or `DOUBLE PRECISION` columns, and `DOUBLE PRECISION`
+batches destined for existing `REAL` columns, are checked for exact representability. Most decimal
+fractions, including `0.1`, have no exact `REAL` equivalent. A value that would round raises
+`schema_drift` during loading, not preflight, and rolls back the transaction. Choose a destination
+type with enough precision, or set the column's destination type to **Float (32-bit)** when rounding
+to `REAL` is intentional. Decimal destination precision/scale checks also reject implicit rounding.
+Counts cannot detect these value changes.
 
 ## Verification
 
