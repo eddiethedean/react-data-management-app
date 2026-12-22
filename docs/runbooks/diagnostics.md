@@ -99,7 +99,10 @@ for every generated object.
    operator and verify the exact target in the provider before removing it. For Foundry, preserve
    the source and sibling. For Databricks, check the target and private staging separately.
 3. Open the linked transfer if destination impact is uncertain. Follow the
-   [pipeline reconciliation procedure](pipeline-worker.md#reconciliation-review).
+   [pipeline reconciliation procedure](pipeline-worker.md#reconciliation-review). If the owner is
+   unavailable, a deployment operator can find the linked PostgreSQL or Foundry run and record its
+   review [from the CLI](pipeline-worker.md#when-the-run-owner-is-unavailable). The scratch resource
+   remains held until the separate cleanup procedure confirms its disposition.
 4. Use **Confirm cleanup or absence** only after verifying the target and completing any required
    cleanup or confirming its absence. An unresolved identity keeps the target on hold. Refresh
    the suite to confirm settlement, then create a new preview for any new attempt.

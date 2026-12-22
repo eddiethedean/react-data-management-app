@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
 
@@ -10,8 +11,16 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.connectors.locators import FoundryUploadLocator, PostgresTableLocator, parse_locator
-from app.models import LiveDiagnosticChild, PipelineDefinition, PipelineRun, PipelineRunStatus
+from app.models import (
+    LiveDiagnosticChild,
+    LiveDiagnosticResource,
+    LiveDiagnosticRun,
+    PipelineRun,
+    PipelineRunStatus,
+)
 from app.services.audit import record_event
+from app.services.diagnostic_scratch import ACTIVE_RESOURCE_STATES
+from app.services.live_diagnostics import ACTIVE_DIAGNOSTIC_STATUSES
 from app.services.pipeline_runs import mark_reconciliation_reviewed, reconciliation_review_pending
 
 OPERATOR_RECONCILIATION_PROVIDERS = ("postgres", "mss", "mcscop")
@@ -22,19 +31,63 @@ _REVIEWABLE_STATUSES = (
 )
 
 
-def _ordinary_runs():
-    return select(PipelineRun).where(
-        PipelineRun.is_diagnostic.is_(False),
-        ~select(LiveDiagnosticChild.id)
-        .where(LiveDiagnosticChild.pipeline_run_id == PipelineRun.id)
-        .exists(),
-        ~select(PipelineDefinition.id)
-        .where(
-            PipelineDefinition.id == PipelineRun.pipeline_definition_id,
-            PipelineDefinition.diagnostic_suite_id.is_not(None),
+@dataclass(frozen=True)
+class _DiagnosticContext:
+    suite_id: str | None = None
+    suite_status: str | None = None
+    check_key: str | None = None
+
+
+def _diagnostic_context(db: Session, run: PipelineRun) -> _DiagnosticContext | None:
+    # The child link survives definition deletion. Use the definition for a
+    # dispatch whose child has not yet linked its run.
+    linked = db.execute(
+        select(LiveDiagnosticRun.id, LiveDiagnosticRun.status, LiveDiagnosticChild.check_key)
+        .join(LiveDiagnosticChild, LiveDiagnosticChild.run_id == LiveDiagnosticRun.id)
+        .where(LiveDiagnosticChild.pipeline_run_id == run.id)
+    ).first()
+    if linked is not None:
+        return _DiagnosticContext(linked.id, linked.status, linked.check_key)
+    if run.pipeline is not None and run.pipeline.diagnostic_suite_id is not None:
+        suite_id = run.pipeline.diagnostic_suite_id
+        suite_status = db.scalar(
+            select(LiveDiagnosticRun.status).where(LiveDiagnosticRun.id == suite_id)
         )
-        .exists(),
-    )
+        return _DiagnosticContext(suite_id, suite_status, run.pipeline.diagnostic_check_key)
+    # The durable origin remains after the suite and child history are pruned.
+    return _DiagnosticContext() if run.is_diagnostic else None
+
+
+def _diagnostic_details(
+    db: Session, diagnostic: _DiagnosticContext | None
+) -> dict[str, Any] | None:
+    if diagnostic is None:
+        return None
+    cleanup_holds = []
+    if diagnostic.suite_id is not None:
+        statement = select(
+            LiveDiagnosticResource.id,
+            LiveDiagnosticResource.check_key,
+            LiveDiagnosticResource.state,
+            LiveDiagnosticResource.cleanup_status,
+        ).where(
+            LiveDiagnosticResource.run_id == diagnostic.suite_id,
+            LiveDiagnosticResource.state.in_(ACTIVE_RESOURCE_STATES),
+        )
+        if diagnostic.check_key is not None:
+            statement = statement.where(
+                LiveDiagnosticResource.check_key == diagnostic.check_key.removesuffix(".seed")
+            )
+        cleanup_holds = [
+            dict(row)
+            for row in db.execute(statement.order_by(LiveDiagnosticResource.id)).mappings()
+        ]
+    return {
+        "suite_id": diagnostic.suite_id,
+        "suite_status": diagnostic.suite_status,
+        "check_key": diagnostic.check_key,
+        "cleanup_holds": cleanup_holds,
+    }
 
 
 def _destination(
@@ -60,17 +113,18 @@ def _destination(
 def list_operator_reconciliations(
     db: Session, *, provider: str | None = None, run_id: str | None = None
 ) -> list[dict[str, Any]]:
-    """List outstanding reviews independently of the owner or saved pipeline."""
+    """List outstanding reviews, or look up a reviewed run with cleanup pending."""
 
-    statement = _ordinary_runs().where(
+    statement = select(PipelineRun).where(
         PipelineRun.status.in_(_REVIEWABLE_STATUSES),
-        PipelineRun.reconciliation_reviewed_at.is_(None),
         or_(
             PipelineRun.status == PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value,
             PipelineRun.pipeline_definition_id.is_not(None),
         ),
     )
-    if run_id is not None:
+    if run_id is None:
+        statement = statement.where(PipelineRun.reconciliation_reviewed_at.is_(None))
+    else:
         statement = statement.where(PipelineRun.id == run_id)
     matches = []
     for run in db.scalars(
@@ -79,10 +133,16 @@ def list_operator_reconciliations(
         )
     ):
         destination = _destination(run)
-        if destination is None or not reconciliation_review_pending(run):
+        if destination is None:
             continue
         destination_provider, locator = destination
         if provider is not None and provider != destination_provider:
+            continue
+        review_pending = reconciliation_review_pending(run)
+        if run_id is None and not review_pending:
+            continue
+        diagnostic = _diagnostic_details(db, _diagnostic_context(db, run))
+        if not review_pending and (diagnostic is None or not diagnostic["cleanup_holds"]):
             continue
         matches.append(
             {
@@ -99,6 +159,8 @@ def list_operator_reconciliations(
                 "source_rows": run.source_rows if run.source_rows_measured else None,
                 "loaded_rows": run.loaded_rows if run.loaded_rows_measured else None,
                 "error_code": run.error_code,
+                "review_pending": review_pending,
+                "diagnostic": diagnostic,
             }
         )
     return matches
@@ -109,12 +171,17 @@ def record_operator_reconciliation(
 ) -> bool:
     """Record an operator's destination inspection and its audit event atomically."""
 
-    run = db.scalar(_ordinary_runs().where(PipelineRun.id == run_id))
+    run = db.get(PipelineRun, run_id)
     if run is None or (destination := _destination(run)) is None:
-        raise LookupError("No ordinary PostgreSQL or Foundry run matches that ID.")
+        raise LookupError("No PostgreSQL or Foundry run matches that ID.")
     if run.status not in _REVIEWABLE_STATUSES:
         raise ValueError("Only a failed or cancelled run can be reconciled.")
-    if not reconciliation_review_pending(run) or not mark_reconciliation_reviewed(db, run):
+    if not reconciliation_review_pending(run):
+        return False
+    diagnostic = _diagnostic_context(db, run)
+    if diagnostic is not None and diagnostic.suite_status in ACTIVE_DIAGNOSTIC_STATUSES:
+        raise ValueError("Wait until the diagnostic suite finishes before recording this review.")
+    if not mark_reconciliation_reviewed(db, run):
         return False
     provider, _ = destination
     record_event(
@@ -128,6 +195,15 @@ def record_operator_reconciliation(
             "destination_checked": True,
             "operator_uid": operator_uid,
             "operator_account": operator_account,
+            **(
+                {
+                    "diagnostic_run": True,
+                    "diagnostic_suite_id": diagnostic.suite_id,
+                    "diagnostic_check_key": diagnostic.check_key,
+                }
+                if diagnostic is not None
+                else {}
+            ),
         },
     )
     db.commit()

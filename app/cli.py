@@ -151,7 +151,9 @@ def main() -> None:
         "list-reconciliation-runs", help="List PostgreSQL and Foundry runs awaiting review"
     )
     list_reconciliation_parser.add_argument("--provider", choices=OPERATOR_RECONCILIATION_PROVIDERS)
-    list_reconciliation_parser.add_argument("--run-id")
+    list_reconciliation_parser.add_argument(
+        "--run-id", help="Find one run, including a reviewed diagnostic with pending cleanup"
+    )
     reconcile_parser = subparsers.add_parser(
         "record-reconciliation", help="Record an operator's review of a PostgreSQL or Foundry run"
     )
