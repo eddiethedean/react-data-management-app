@@ -395,23 +395,46 @@ def test_postgres_money_is_exact_with_a_decimal_comma_destination(
     for table in ("money_source", "money_destination"):
         _execute(
             postgres_credentials,
-            f"CREATE TABLE public.{table} (id INTEGER PRIMARY KEY, price MONEY DEFAULT 1)",
+            f"CREATE TABLE public.{table} "
+            "(id INTEGER PRIMARY KEY, price MONEY DEFAULT 1, tiers MONEY[] DEFAULT '{}')",
         )
     _execute(
         postgres_credentials,
-        "INSERT INTO public.money_source VALUES (1, 1234.5), (2, -0.01), (3, NULL)",
+        "INSERT INTO public.money_source VALUES (1, 1234.5, '{1234.5,NULL}'), "
+        "(2, -0.01, '{}'), (3, NULL, NULL)",
     )
     _use_monetary_locale(postgres_credentials, "de_DE.UTF-8")
 
     _transfer(postgres_credentials, "money_source", "money_destination", policy, "money-locale")
 
     assert _fetchall(
-        postgres_credentials, "SELECT price::numeric FROM public.money_destination ORDER BY id"
-    ) == [(Decimal("1234.50"),), (Decimal("-0.01"),), (None,)]
+        postgres_credentials,
+        "SELECT price::numeric, tiers::numeric[] FROM public.money_destination ORDER BY id",
+    ) == [
+        (Decimal("1234.50"), [Decimal("1234.50"), None]),
+        (Decimal("-0.01"), []),
+        (None, None),
+    ]
 
 
-def test_postgres_money_rejects_a_destination_locale_that_would_round(postgres_credentials) -> None:
-    _execute(postgres_credentials, "CREATE TABLE public.money_destination (price MONEY)")
+@pytest.mark.parametrize(
+    ("destination_type", "column", "value", "native_types"),
+    [
+        ("MONEY", ColumnSchema(name="price", data_type="money"), "1234.50", ()),
+        (
+            "MONEY[]",
+            ColumnSchema(name="price", data_type="text"),
+            "{1234.50}",
+            (("price", "money[]"),),
+        ),
+    ],
+)
+def test_postgres_money_rejects_a_destination_locale_that_would_round(
+    postgres_credentials, destination_type: LiteralString, column, value: str, native_types
+) -> None:
+    _execute(
+        postgres_credentials, f"CREATE TABLE public.money_destination (price {destination_type})"
+    )
     _use_monetary_locale(postgres_credentials, "ja_JP.UTF-8")
     locator = postgres_table("public", "money_destination")
 
@@ -420,16 +443,16 @@ def test_postgres_money_rejects_a_destination_locale_that_would_round(postgres_c
             postgres_credentials,
             locator,
             PostgresAppendPolicy(),
-            pl.DataFrame({"price": ["1234.50"]}),
+            pl.DataFrame({"price": [value]}),
             "money-round",
             schema=ObjectSchema(
-                locator=locator, columns=(ColumnSchema(name="price", data_type="money"),)
+                locator=locator, columns=(column,), native_column_types=native_types
             ),
         )
     assert raised.value.code == TransferErrorCode.SCHEMA_DRIFT
 
 
-@pytest.mark.parametrize("column_type", ["MONEY[]", "public.quote", "public.quote[]"])
+@pytest.mark.parametrize("column_type", ["public.quote", "public.quote[]"])
 def test_postgres_rejects_money_nested_in_other_types(
     postgres_credentials, column_type: LiteralString
 ) -> None:
@@ -446,6 +469,64 @@ def test_postgres_rejects_money_nested_in_other_types(
             )
         )
     assert raised.value.code == TransferErrorCode.UNSUPPORTED_TYPE
+
+
+@pytest.mark.parametrize(
+    ("source_type", "destination_type", "value", "allowed"),
+    [
+        ("NUMERIC(10, 2)[]", "NUMERIC(10, 1)[]", "{1.55}", False),
+        ("TIMESTAMPTZ[]", "TIMESTAMP[]", "{2024-01-01 10:00+05}", False),
+        ("TSTZRANGE", "TSRANGE", "[2024-01-01 10:00+05,2024-01-02 10:00+05)", False),
+        ("DOUBLE PRECISION[]", "REAL[]", "{0.123456789}", False),
+        ("JSONB", "NUMERIC(10, 1)", "1.55", False),
+        ("NUMERIC(10, 2)[]", "NUMERIC(10, 2)[]", "{1.55}", True),
+        ("NUMERIC(10, 2)[]", "NUMERIC[]", "{1.55}", True),
+        ("TIMESTAMPTZ(3)[]", "TIMESTAMPTZ[]", "{2024-01-01 10:00+05}", True),
+        ("INTEGER[]", "BIGINT[]", "{1}", True),
+        ("NUMERIC(10, 2)[]", "TEXT", "{1.55}", True),
+    ],
+)
+def test_postgres_text_carried_values_cannot_change_in_an_existing_column(
+    postgres_credentials,
+    source_type: LiteralString,
+    destination_type: LiteralString,
+    value: str,
+    allowed: bool,
+) -> None:
+    _execute(postgres_credentials, f"CREATE TABLE public.typed_source (value {source_type})")
+    _execute(
+        postgres_credentials, f"CREATE TABLE public.typed_destination (value {destination_type})"
+    )
+    conn = connect(postgres_credentials, connector_settings())
+    try:
+        conn.execute(
+            sql.SQL("INSERT INTO public.typed_source VALUES ({})").format(sql.Literal(value))
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    def transfer() -> None:
+        _transfer(
+            postgres_credentials,
+            "typed_source",
+            "typed_destination",
+            PostgresAppendPolicy(),
+            "typed-text",
+        )
+
+    if allowed:
+        transfer()
+        assert _fetchall(
+            postgres_credentials,
+            "SELECT s.value::text = d.value::text "
+            "FROM public.typed_source s, public.typed_destination d",
+        ) == [(True,)]
+        return
+    with pytest.raises(ConnectorError, match="Use the same type or a text column") as raised:
+        transfer()
+    assert raised.value.code == TransferErrorCode.SCHEMA_DRIFT
+    assert "Destination column value" in raised.value.field_errors
 
 
 def test_postgres_nested_dates_and_floats_ignore_server_format_settings(

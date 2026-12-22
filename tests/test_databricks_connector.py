@@ -43,6 +43,7 @@ from app.connectors.locators import (
 from app.connectors.postgres import PostgresConnector
 from app.connectors.postgres import connect as connect_postgres
 from app.domain.catalogs import ColumnSchema, ObjectSchema
+from app.services.column_casting import source_transfer_schema
 from app.services.csv_uploads import inspect_csv
 from tests.postgres_support import connector_settings
 
@@ -647,6 +648,12 @@ def test_postgres_source_types_publish_to_databricks(postgres_credentials, polic
         datetime(2026, 10, 21, 12, 30),
         b"payload",
         Decimal("123.45"),
+        "6f1c1f0e-7f0a-4c55-9d8c-0a1b2c3d4e5f",
+        '{"a": 1}',
+        '{x,"y,z"}',
+        "[2026-10-21,2026-10-22)",
+        "1234.50",
+        "{1234.50,NULL}",
     )
     conn = connect_postgres(postgres_credentials, connector_settings())
     try:
@@ -654,10 +661,13 @@ def test_postgres_source_types_publish_to_databricks(postgres_credentials, polic
             cursor.execute(
                 "CREATE TABLE public.databricks_source ("
                 "id INTEGER, label TEXT, ready BOOLEAN, score REAL, weight DOUBLE PRECISION, "
-                "day DATE, occurred TIMESTAMP WITHOUT TIME ZONE, payload BYTEA, amount NUMERIC(10,2))"
+                "day DATE, occurred TIMESTAMP WITHOUT TIME ZONE, payload BYTEA, amount NUMERIC(10,2), "
+                "uid UUID, doc JSONB, tags TEXT[], stay DATERANGE, price MONEY, tiers MONEY[])"
             )
             cursor.execute(
-                "INSERT INTO public.databricks_source VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "INSERT INTO public.databricks_source VALUES "
+                "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::numeric::money,"
+                "%s::numeric[]::money[])",
                 values,
             )
         conn.commit()
@@ -666,7 +676,8 @@ def test_postgres_source_types_publish_to_databricks(postgres_credentials, polic
 
     source = PostgresConnector(connector_settings())
     source_locator = postgres_table("public", "databricks_source")
-    schema = source.inspect_object(postgres_credentials, source_locator)
+    schema = source_transfer_schema(source.inspect_object(postgres_credentials, source_locator))
+    text_columns = ("uid", "doc", "tags", "stay", "price", "tiers")
     harness = _SQLHarness(
         exists=exists,
         columns=[
@@ -679,6 +690,7 @@ def test_postgres_source_types_publish_to_databricks(postgres_credentials, polic
             ("occurred", "timestamp_ntz", "TIMESTAMP_NTZ", "YES"),
             ("payload", "binary", "BINARY", "YES"),
             ("amount", "decimal", "DECIMAL(10,2)", "YES"),
+            *((name, "string", "STRING", "YES") for name in text_columns),
         ],
     )
     destination, credentials = _sql_connector(harness)
@@ -708,6 +720,7 @@ def test_postgres_source_types_publish_to_databricks(postgres_credentials, polic
         "`day` DATE, `occurred` TIMESTAMP_NTZ, `payload` BINARY, `amount` DECIMAL(10,2)"
         in declarations
     )
+    assert all(f"`{name}` STRING" in declarations for name in text_columns)
     written_rows = [
         row
         for statement, parameters in harness.statements

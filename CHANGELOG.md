@@ -11,6 +11,8 @@
 
 - Transfer PostgreSQL source tables with `UUID`, `JSON`, `JSONB`, array, network, range, enum and
   `MONEY` columns instead of failing the run.
+- Reject a PostgreSQL load that would silently round, truncate or drop the time zone of array, range
+  or JSON values in an existing column.
 - Stop a run with a clear message when a PostgreSQL source holds `NaN` in a fixed-precision column
   or a date or time that cannot be transferred, and keep the background worker running when Polars
   panics.

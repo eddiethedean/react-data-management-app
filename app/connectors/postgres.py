@@ -47,6 +47,7 @@ from app.connectors.locators import (
     postgres_table,
 )
 from app.connectors.registry import connector_settings, register_connector
+from app.domain.column_types import postgres_transfer_type
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 _DECIMAL = re.compile(
@@ -652,6 +653,21 @@ class PostgresConnector(DiagnosticScratchCleaner):
                     raise ConnectorError(
                         TransferErrorCode.SOURCE_NOT_FOUND, "That table was not found."
                     )
+                text_columns = {
+                    column.name
+                    for column in columns
+                    if column.data_type != "text"
+                    and postgres_transfer_type(column.data_type) == "text"
+                }
+                native_column_types = (
+                    tuple(
+                        (name, native_type)
+                        for name, native_type in _exact_column_types(cursor, locator).items()
+                        if name in text_columns
+                    )
+                    if text_columns
+                    else ()
+                )
                 cursor.execute(
                     """
                     SELECT a.attname
@@ -690,6 +706,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
                 columns=columns,
                 primary_key=primary_key,
                 unique_constraints=tuple(tuple(items) for items in unique_columns.values()),
+                native_column_types=native_column_types,
             )
         finally:
             conn.close()
@@ -941,6 +958,9 @@ class PostgresConnector(DiagnosticScratchCleaner):
                 primary_key=source_schema.primary_key,
                 unique_constraints=source_schema.unique_constraints,
                 estimated_rows=source_schema.estimated_rows,
+                native_column_types=tuple(
+                    item for item in source_schema.native_column_types if item[0] not in generated
+                ),
             )
             for row in destination_rows:
                 (
@@ -1062,11 +1082,16 @@ class PostgresConnector(DiagnosticScratchCleaner):
                 TransferErrorCode.SOURCE_NOT_FOUND, "PostgreSQL locator is invalid."
             )
         schema = self.inspect_object(credentials, locator)
+        native_types = dict(schema.native_column_types)
         polars_schema = {column.name: _polars_type(column.data_type) for column in schema.columns}
         # Convert values without a lossless Polars dtype on the server before
         # psycopg or Polars can coerce them into a narrower representation.
         selections = [
-            _extract_expression(column.name, column.data_type, polars_schema[column.name])
+            _extract_expression(
+                column.name,
+                native_types.get(column.name, column.data_type),
+                polars_schema[column.name],
+            )
             for column in schema.columns
         ]
         decimal_columns = [
@@ -1189,7 +1214,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
         override_identity = False
         supplied_sequence_columns: list[str] = []
         integer_float_targets: dict[str, str] = {}
-        money_columns: list[str] = []
+        money_columns: dict[str, str] = {}
         definitions = [
             sql.SQL("{} {}").format(
                 sql.Identifier(column.name),
@@ -1291,6 +1316,11 @@ class PostgresConnector(DiagnosticScratchCleaner):
                         primary_key=schema.primary_key,
                         unique_constraints=schema.unique_constraints,
                         estimated_rows=schema.estimated_rows,
+                        native_column_types=tuple(
+                            item
+                            for item in schema.native_column_types
+                            if item[0] not in generated_columns
+                        ),
                     )
                     _validate_existing_decimal_columns(cursor, locator, transferable_schema)
                     if isinstance(write_policy, PostgresUpsertPolicy):
@@ -1349,13 +1379,25 @@ class PostgresConnector(DiagnosticScratchCleaner):
                         for column_name, data_type in destination_types.items()
                         if (float_type := _postgres_float_type(data_type)) is not None
                     }
-                    money_columns = [
-                        column.name
+                    money_columns = {
+                        column.name: "NUMERIC"
                         for column in schema.columns
                         if column.data_type.casefold() == "money"
                         and destination_types.get(column.name) == "money"
                         and column.name not in generated_columns
-                    ]
+                    }
+                    money_arrays = {
+                        name
+                        for name, native_type in schema.native_column_types
+                        if native_type == "money[]" and name not in generated_columns
+                    }
+                    if money_arrays:
+                        exact_types = _exact_column_types(cursor, locator)
+                        money_columns.update(
+                            (name, "NUMERIC[]")
+                            for name in sorted(money_arrays)
+                            if exact_types.get(name) == "money[]"
+                        )
                     if schema.removed_columns:
                         # LOCK without ONLY includes all current descendants and
                         # prevents concurrent index creation or partition changes.
@@ -1383,16 +1425,17 @@ class PostgresConnector(DiagnosticScratchCleaner):
                                 sql.Identifier(column_name),
                             )
                         )
-                    for column_name in money_columns:
+                    for column_name, staged_type in money_columns.items():
                         # COPY would parse the amount with the destination's
                         # lc_monetary, so stage a locale-independent number.
                         cursor.execute(
                             sql.SQL(
                                 "ALTER TABLE {0} ALTER COLUMN {1} DROP DEFAULT, "
-                                "ALTER COLUMN {1} TYPE NUMERIC USING {1}::numeric"
+                                "ALTER COLUMN {1} TYPE {2} USING {1}::{2}"
                             ).format(
                                 sql.Identifier(locator.schema_name, staging),
                                 sql.Identifier(column_name),
+                                sql.SQL(staged_type),  # type: ignore[arg-type]
                             )
                         )
                     for column_name in schema.removed_columns:
@@ -1530,7 +1573,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
                 if fence is not None:
                     fence.authorize()
                 _validate_staged_money(
-                    cursor, stage, json.loads(load_session.metadata.get("money_columns", "[]"))
+                    cursor, stage, json.loads(load_session.metadata.get("money_columns", "{}"))
                 )
                 if supplied_sequence_columns:
                     _advance_owned_sequences(
@@ -2020,8 +2063,61 @@ def _validate_existing_decimal_columns(
     validate_decimal_destination_schema(schema.columns, destination_columns)
 
 
+def _exact_column_types(cursor, locator: PostgresTableLocator) -> dict[str, str]:
+    """Return full column types, including array elements and type modifiers."""
+
+    cursor.execute(
+        """
+        SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = %s AND c.relname = %s AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum
+        """,
+        (locator.schema_name, locator.table),
+    )
+    return {str(name): str(data_type) for name, data_type in cursor.fetchall()}
+
+
+# Input functions of these types round, truncate or drop a time zone without an error.
+_ROUNDING_TYPE = re.compile(
+    r"numeric|real|double precision|money|date|time|interval|(?:num|ts|tstz)(?:multi)?range"
+)
+
+
+def _validate_native_text_columns(
+    cursor, locator: PostgresTableLocator, source_schema: ObjectSchema
+) -> None:
+    """Reject existing columns that would silently change values carried as text."""
+
+    if not source_schema.native_column_types:
+        return
+    destination_types = _exact_column_types(cursor, locator)
+    for name, native_type in source_schema.native_column_types:
+        destination_type = destination_types.get(name)
+        if destination_type is None or not _ROUNDING_TYPE.match(destination_type):
+            continue
+        without_modifier = re.sub(r"\(\d+(?:,-?\d+)?\)", "", native_type)
+        if destination_type in {native_type, without_modifier, "numeric", "numeric[]"}:
+            continue
+        message = (
+            f"The destination type {destination_type} can change values of the source type "
+            f"{native_type}. Use the same type or a text column."
+        )
+        raise ConnectorError(
+            TransferErrorCode.SCHEMA_DRIFT,
+            f"Destination column '{name}': {message}",
+            retryable=False,
+            field_errors={f"Destination column {name}": message},
+        )
+
+
 def _reject_nested_money(cursor, locator: PostgresTableLocator) -> None:
-    """Reject money inside arrays or composites, whose text depends on lc_monetary."""
+    """Reject money inside composites and domains over arrays.
+
+    Their text depends on lc_monetary. A plain MONEY[] is extracted as numbers instead.
+    """
 
     cursor.execute(
         """
@@ -2031,6 +2127,7 @@ def _reject_nested_money(cursor, locator: PostgresTableLocator) -> None:
             JOIN pg_class c ON c.oid = a.attrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = %s AND c.relname = %s AND a.attnum > 0 AND NOT a.attisdropped
+              AND a.atttypid <> 'pg_catalog.money[]'::regtype
             UNION
             SELECT nested.column_name, part.type_oid,
                    CASE WHEN t.typtype = 'd' THEN nested.depth ELSE 1 END
@@ -2056,21 +2153,27 @@ def _reject_nested_money(cursor, locator: PostgresTableLocator) -> None:
     if names:
         raise ConnectorError(
             TransferErrorCode.UNSUPPORTED_TYPE,
-            "MONEY values inside arrays or composite types cannot be transferred safely: "
+            "MONEY values inside composite types cannot be transferred safely: "
             + ", ".join(names)
             + ".",
             retryable=False,
         )
 
 
-def _validate_staged_money(cursor, stage: sql.Composable, columns: Sequence[str]) -> None:
+def _validate_staged_money(cursor, stage: sql.Composable, columns: Mapping[str, str]) -> None:
     """Confirm that the destination's MONEY type holds each staged amount exactly."""
 
-    for name in columns:
+    for name, staged_type in columns.items():
+        money_type = "MONEY[]" if staged_type.endswith("[]") else "MONEY"
         cursor.execute(
             sql.SQL(
-                "SELECT EXISTS (SELECT 1 FROM {0} WHERE {1}::money::numeric IS DISTINCT FROM {1})"
-            ).format(stage, sql.Identifier(name))
+                "SELECT EXISTS (SELECT 1 FROM {0} WHERE {1}::{2}::{3} IS DISTINCT FROM {1})"
+            ).format(
+                stage,
+                sql.Identifier(name),
+                sql.SQL(money_type),
+                sql.SQL(staged_type),  # type: ignore[arg-type]
+            )
         )
         if cursor.fetchone()[0]:
             raise ConnectorError(
@@ -2183,6 +2286,7 @@ def _validate_destination_column_casts(
 ) -> None:
     """Ask PostgreSQL's planner to validate source-to-target column casts without writing."""
 
+    _validate_native_text_columns(cursor, locator, source_schema)
     # COPY parses text values using the destination type's input function, so a schema-only
     # TEXT-to-target cast check would reject valid values before they can be inspected.
     cast_columns = tuple(
@@ -2441,6 +2545,8 @@ def _extract_expression(name: str, data_type: str, polars_type) -> sql.Composabl
     if folded == "money":
         # Money text carries the server locale's currency symbol and separators.
         return sql.SQL("{}::numeric::text").format(column)
+    if folded == "money[]":
+        return sql.SQL("{}::numeric[]::text").format(column)
     return sql.SQL("{}::text").format(column)
 
 

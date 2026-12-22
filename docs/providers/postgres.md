@@ -54,8 +54,11 @@ Read namespaces and tables from `information_schema` / `pg_catalog`. Inspect col
   as `TEXT`. Databricks destinations receive `STRING`.
 - `MONEY` is extracted as a plain decimal and staged as `NUMERIC`, so neither server's `lc_monetary`
   can change the amount. A load into an existing `MONEY` column rolls back if any amount would
-  round. A new destination table uses `NUMERIC`. `MONEY` inside an array or composite type stops the
-  run with `unsupported_type`.
+  round. `MONEY[]` works the same way. A new destination table uses `NUMERIC` for `MONEY` and `TEXT`
+  for `MONEY[]`. `MONEY` inside a composite type stops the run with `unsupported_type`.
+- A type carried as text cannot load into an existing column whose type could silently round,
+  truncate or drop a time zone, such as `TIMESTAMPTZ[]` into `TIMESTAMP[]`. Preflight reports
+  `schema_drift`; use the same type, unbounded `NUMERIC` or a text column.
 - A run stops before destination writes with `unsupported_type` when a value has no lossless
   equivalent: `NaN` in a `NUMERIC(p,s)` column, an infinite date or timestamp, the time `24:00`, or
   a year outside 1 to 9999.
