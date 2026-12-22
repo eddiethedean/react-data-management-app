@@ -37,6 +37,7 @@ from app.connectors.base import (
 )
 from app.connectors.csv_source import CsvSourceConnector
 from app.connectors.errors import ConnectorError, DiagnosticConnectorError, TransferErrorCode
+from app.connectors.float_validation import validate_postgres_float_batch
 from app.connectors.foundry import MAX_FOUNDRY_SCHEMA_PREVIEW_BYTES
 from app.connectors.locators import (
     FoundryDatasetFilesLocator,
@@ -356,6 +357,13 @@ class _DemoBackend:
                 and target.identity_column not in incoming.columns
             )
             if target is not None and not recreates_schema:
+                target_types = {
+                    name: "real" if dtype == pl.Float32 else "double precision"
+                    for name, dtype in target.frame.schema.items()
+                    if dtype in (pl.Float32, pl.Float64)
+                }
+                for frame in pending.frames:
+                    validate_postgres_float_batch(frame, target_types)
                 incoming = self._coerce_for_table(incoming, target)
             if isinstance(policy, PostgresAppendPolicy):
                 result = (

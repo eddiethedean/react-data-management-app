@@ -6,9 +6,7 @@ import csv
 import io
 import json
 import logging
-import math
 import re
-import struct
 from collections.abc import Iterator, Mapping, Sequence
 from decimal import Decimal
 from uuid import uuid4
@@ -37,6 +35,7 @@ from app.connectors.base import (
 )
 from app.connectors.decimal_validation import validate_decimal_destination_schema
 from app.connectors.errors import ConnectorError, TransferErrorCode
+from app.connectors.float_validation import validate_postgres_float_batch
 from app.connectors.locators import (
     Locator,
     PostgresAppendPolicy,
@@ -75,16 +74,6 @@ _POLARS_TO_PG = {
     pl.Duration: "INTERVAL",
     pl.Binary: "BYTEA",
 }
-_INTEGER_POLARS_TYPES = (
-    pl.Int8,
-    pl.Int16,
-    pl.Int32,
-    pl.Int64,
-    pl.UInt8,
-    pl.UInt16,
-    pl.UInt32,
-    pl.UInt64,
-)
 
 
 def _ident(value: str) -> str:
@@ -1519,7 +1508,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
         assert isinstance(locator, PostgresTableLocator)
         buffer = io.StringIO()
         frame: pl.DataFrame = batch.frame.select(list(load_session.columns))
-        _validate_float_batch(
+        validate_postgres_float_batch(
             frame,
             json.loads(load_session.metadata.get("float_targets", "{}")),
         )
@@ -1989,53 +1978,6 @@ def _postgres_float_type(data_type: str) -> str | None:
     if folded in {"double precision", "float8"}:
         return "double precision"
     return None
-
-
-def _is_exactly_representable_as_float(value: int | float, target_type: str) -> bool:
-    """Check whether a PostgreSQL floating-point conversion preserves a numeric value."""
-
-    try:
-        if target_type == "real":
-            converted = struct.unpack("!f", struct.pack("!f", value))[0]
-        else:
-            converted = float(value)
-    except (OverflowError, ValueError, struct.error):
-        return False
-    return converted == value or (
-        isinstance(value, float) and math.isnan(value) and math.isnan(converted)
-    )
-
-
-def _validate_float_batch(frame: pl.DataFrame, target_types: Mapping[str, str]) -> None:
-    """Reject integer or Float64 values that a floating-point destination would round."""
-
-    for name, target_type in target_types.items():
-        dtype = frame.schema.get(name)
-        if dtype not in _INTEGER_POLARS_TYPES and not (
-            dtype == pl.Float64 and target_type == "real"
-        ):
-            continue
-        if target_type not in {"real", "double precision"}:
-            continue
-        if any(
-            value is not None and not _is_exactly_representable_as_float(value, target_type)
-            for value in frame.get_column(name)
-        ):
-            float_name = "REAL" if target_type == "real" else "DOUBLE PRECISION"
-            value_kind = "integer" if dtype in _INTEGER_POLARS_TYPES else "value"
-            raise ConnectorError(
-                TransferErrorCode.SCHEMA_DRIFT,
-                f"Destination column '{name}' cannot store every source {value_kind} exactly as "
-                f"{float_name}.",
-                retryable=False,
-                field_errors={
-                    f"Destination column {name}": (
-                        "At least one source value would be rounded. Choose a destination type "
-                        "with sufficient precision, or set an explicit column type override if the "
-                        "conversion is intentional."
-                    )
-                },
-            )
 
 
 def _validate_existing_decimal_columns(

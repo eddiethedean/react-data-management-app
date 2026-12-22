@@ -256,6 +256,63 @@ def test_emulated_new_postgres_table_keeps_selected_and_generated_keys() -> None
     assert conflict.value.code == TransferErrorCode.DESTINATION_CONFLICT
 
 
+@pytest.mark.parametrize(
+    ("source_type", "target_type", "unsafe_value", "exact_value"),
+    [
+        (pl.Float64, pl.Float32, 16_777_217.0, 16_777_216.0),
+        (pl.Int64, pl.Float64, 9_007_199_254_740_993, 9_007_199_254_740_992),
+    ],
+)
+def test_emulated_postgres_rejects_rounding_before_committing_any_rows(
+    source_type, target_type, unsafe_value, exact_value
+) -> None:
+    load_builtin_connectors(demo=True)
+    credentials = DEMO_CONNECTION_CREDENTIALS["postgres"]
+    writer = destination_writer_for("postgres")
+    reader = source_reader_for("postgres")
+    target = postgres_table("public", "rounding_qa")
+
+    initial = pl.DataFrame({"value": pl.Series([3], dtype=target_type)})
+    create = writer.prepare_destination(
+        credentials,
+        target,
+        _schema_for(initial, target),
+        PostgresAppendPolicy(allow_create=True),
+        run_id="float-seed",
+    )
+    writer.write_batch(create, _batch(initial))
+    writer.finalize(create)
+
+    exact = pl.DataFrame({"value": pl.Series([exact_value], dtype=source_type)})
+    unsafe = pl.DataFrame({"value": pl.Series([unsafe_value], dtype=source_type)})
+    policy = PostgresAppendPolicy(allow_create=False)
+    session = writer.prepare_destination(
+        credentials, target, _schema_for(exact, target), policy, run_id="float-loss"
+    )
+    writer.write_batch(session, _batch(exact, sequence=1))
+    writer.write_batch(session, _batch(unsafe, sequence=2))
+    with pytest.raises(ConnectorError) as failure:
+        writer.finalize(session)
+    assert failure.value.code == TransferErrorCode.SCHEMA_DRIFT
+    assert "Destination column value" in failure.value.field_errors
+    assert [
+        row
+        for batch in reader.extract(credentials, target, batch_rows=10, batch_bytes=4096)
+        for row in batch.frame.rows()
+    ] == [(3.0,)]
+
+    session = writer.prepare_destination(
+        credentials, target, _schema_for(exact, target), policy, run_id="float-exact"
+    )
+    writer.write_batch(session, _batch(exact))
+    assert writer.finalize(session).rows == 1
+    assert [
+        row
+        for batch in reader.extract(credentials, target, batch_rows=10, batch_bytes=4096)
+        for row in batch.frame.rows()
+    ] == [(3.0,), (float(exact_value),)]
+
+
 def test_emulated_foundry_upload_is_visible_to_later_connector_instances() -> None:
     load_builtin_connectors(demo=True)
     credentials = {**DEMO_CONNECTION_CREDENTIALS["mss"], "branch": "release"}

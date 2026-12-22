@@ -29,10 +29,11 @@
 - Record the run ID in Delta history when publishing through a warehouse that is not serverless, so
   an uncertain publication can be confirmed. The history entry previously held a literal `?`.
 - Require a destination review when PostgreSQL or Foundry does not confirm a publication, even if
-  local cleanup succeeds.
+  local cleanup succeeds. The database upgrade also restores the review requirement for affected
+  runs previously reported as rolled back.
 - Reject a PostgreSQL load that would round `DOUBLE PRECISION` values in an existing `REAL` column.
   Most decimal fractions are affected. Set the column's destination type to Float (32-bit) to allow
-  the rounding.
+  the rounding. Demo mode applies the same rounding checks.
 - Stop a PostgreSQL append or replace run when its existing destination table has been dropped,
   instead of recreating the table.
 - Keep hashed values consistent when a pipeline is deleted while its run is queued.

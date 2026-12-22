@@ -16,7 +16,9 @@ Application startup and `create-admin` require the database to be at Alembic hea
    `python -m app create-admin --email admin@example.gov`. For an update, start the application
    and check an existing pipeline and run history.
 
-The current schema head is `0033_diag_matrix_plan`.
+The current schema head is `0034_repair_uncertain_publish`. This upgrade flags prior uncertain
+publications that were reported as rolled back for destination review. Those destinations remain
+blocked until an operator verifies their state and records the review.
 
 Use `make migrate` and `make schema-status` to run the same commands from the repository. The
 [deployment guide](../docs/deploy.md) shows how to run them for Posit Workbench and Connect.
