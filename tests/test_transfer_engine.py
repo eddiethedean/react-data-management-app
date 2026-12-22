@@ -363,6 +363,29 @@ def test_upsert_reconciliation_covers_ignored_and_updated_rows() -> None:
     assert updated_error is None
 
 
+def test_kept_findings_are_resolved_without_a_transform() -> None:
+    findings: list[dict[str, object]] = [
+        {"detector": "ssn", "column": name, "count": 2} for name in ("order_id", "ssn", "other")
+    ]
+    effective, resolved = transfer_engine._effective_actions(
+        findings,
+        [
+            GuardrailAction(detector="ssn", column="order_id", action="keep"),
+            GuardrailAction(detector="ssn", column="ssn", action="hash"),
+        ],
+    )
+
+    assert effective == {"ssn": "hash"}
+    assert [finding["action"] for finding in resolved] == ["keep", "hash", None]
+
+    schema = ObjectSchema(
+        locator=postgres_table("ops", "events"),
+        columns=(ColumnSchema(name="order_id", data_type="Int64"),),
+    )
+    kept = GuardrailAction(detector="ssn", column="order_id", action="keep")
+    assert project_guardrail_schema(schema, [kept]).columns == schema.columns
+
+
 def test_demo_stage_pause_uses_injected_sleeper() -> None:
     calls: list[float] = []
     settings = _settings(is_demo_mode=True, app_env="development")

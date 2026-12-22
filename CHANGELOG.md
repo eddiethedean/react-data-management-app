@@ -9,6 +9,14 @@
 
 ### Fixed
 
+- Stop treating ordinary seven- and eight-digit numbers as SSNs, and let a person keep a flagged
+  column after reviewing it as not sensitive.
+- Load Databricks staging tables with many rows per statement instead of one request per row.
+- Report a write that Databricks refused as a failure with no change, instead of locking the table
+  as uncertain. Owners and operators can release a lock that recovery cannot clear.
+- Let other users start shared Databricks compute once a stopped readiness check passes its deadline.
+- Show the password rule when a reset, verification or invitation password breaks it, instead of
+  reporting the link as invalid.
 - Transfer PostgreSQL source tables with `UUID`, `JSON`, `JSONB`, array, network, range, enum and
   `MONEY` columns instead of failing the run.
 - Reject a PostgreSQL load that would silently round, truncate or drop the time zone of array, range

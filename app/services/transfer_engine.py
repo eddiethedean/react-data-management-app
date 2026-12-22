@@ -435,7 +435,8 @@ def _effective_actions(
         resolved["action"] = selected
         resolved["outcome"] = "applied" if selected else "review_required"
         resolved_findings.append(resolved)
-        if selected:
+        # A kept column was reviewed as not sensitive, so it needs no transform.
+        if selected and selected != "keep":
             effective.setdefault(column, set()).add(selected)
     resolved_actions = {
         column: "remove" if "remove" in values else "hash" for column, values in effective.items()
@@ -1104,7 +1105,7 @@ def execute_transfer(
             if unresolved and blocked_reason == "One or more findings still need an action.":
                 summary = (
                     "Sensitive-data guardrails blocked the run before destination writes. "
-                    "Review the flagged source columns and choose Hash or Remove."
+                    "Review the flagged source columns and choose an action for each."
                 )
             elif "destination key" in blocked_reason:
                 summary = (
@@ -1412,13 +1413,19 @@ def execute_transfer(
             ),
             guardrail={
                 **guardrail,
-                "outcome": "applied" if applied_actions else "clear",
-                "execution_outcome": "completed" if applied_actions else "not_applicable",
+                "outcome": "applied" if effective_actions else "clear",
+                "execution_outcome": "completed" if effective_actions else "not_applicable",
                 "destination_outcome": "committed",
                 "findings": [
                     {
                         **finding,
-                        "outcome": ("applied" if finding.get("action") else finding.get("outcome")),
+                        "outcome": (
+                            "kept"
+                            if finding.get("action") == "keep"
+                            else "applied"
+                            if finding.get("action")
+                            else finding.get("outcome")
+                        ),
                     }
                     for finding in resolved_findings
                 ],

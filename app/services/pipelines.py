@@ -352,6 +352,9 @@ def save_pipeline(
             "source": f"{source_provider}:{final_source_schema}.{final_source_table}",
             "destination": f"{destination_provider}:{final_destination_schema}.{final_destination_table}",
             "destination_create": destination_create,
+            "kept_sensitive_columns": sorted(
+                item.column for item in actions if item.action == "keep"
+            ),
         },
     )
     db.commit()

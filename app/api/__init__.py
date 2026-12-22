@@ -84,6 +84,7 @@ from app.security.csrf import (
     require_preauth_csrf,
     set_preauth_csrf_cookie,
 )
+from app.security.passwords import PasswordPolicyError
 from app.services.accounts import (
     ProfileValues,
     change_password,
@@ -94,6 +95,7 @@ from app.services.audit import AUDIT_PAGE_SIZE, list_audit_events, record_event
 from app.services.auth_common import AuthenticationError, TokenFlowError, lock_administrator_action
 from app.services.csv_uploads import MAX_CSV_UPLOAD_BYTES, inspection_from_upload, store_csv_upload
 from app.services.databricks_compute import cancel_compute_observation, resume_compute_observation
+from app.services.databricks_publication import release_publication_target
 from app.services.databricks_start import start_databricks_compute_in_thread
 from app.services.diagnostic_matrix import (
     accept_matrix_plan,
@@ -1199,6 +1201,9 @@ def verify_registration(
         user = complete_self_registration(
             db, settings, raw_token=body.token, password=body.password, request=request
         )
+    except PasswordPolicyError as exc:
+        # The link itself is valid and stays usable.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (TokenFlowError, ValueError) as exc:
         log_event(
             log,
@@ -1266,6 +1271,9 @@ def reset_password(
         complete_password_reset(
             db, settings, raw_token=body.token, password=body.password, request=request
         )
+    except PasswordPolicyError as exc:
+        # The link itself is valid and stays usable.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (TokenFlowError, ValueError) as exc:
         log_event(
             log,
@@ -1311,6 +1319,9 @@ def accept_invite(
             full_name=body.full_name,
             request=request,
         )
+    except PasswordPolicyError as exc:
+        # The link itself is valid and stays usable.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (TokenFlowError, ValueError) as exc:
         log_event(
             log,
@@ -2230,6 +2241,22 @@ def cancel_run(run_id: str, auth: Auth, db: DbSession):
 def reconcile_run(run_id: str, auth: Auth, db: DbSession):
     try:
         run = record_reconciliation_review(db, user=auth.user, run_id=run_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Run not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"run": _run_dto(run, events_after(db, run=run), db=db)}
+
+
+@router.post(
+    "/runs/{run_id}/release-target",
+    dependencies=[Depends(require_api_csrf)],
+    response_model=PipelineRunResponse,
+)
+def release_run_target(run_id: str, request: Request, auth: Auth, db: DbSession):
+    try:
+        release_publication_target(db, run_id=run_id, actor=auth.user, request=request)
+        run = owned_run(db, user=auth.user, run_id=run_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="Run not found.") from exc
     except ValueError as exc:

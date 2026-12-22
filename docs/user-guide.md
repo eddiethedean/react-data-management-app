@@ -166,7 +166,8 @@ stores the upload for your account. CSV is source-only.
 
 Use a UTF-8 `.csv` file up to 5 MiB. Include a header with up to 200 unique, non-empty column
 names and use a consistent column count. Comma, semicolon, tab, and pipe delimiters are supported.
-Review inferred types and sensitive-data findings. Identifiers with leading zeros are kept as
+Review inferred types and sensitive-data findings. If a column flagged for SSN patterns holds
+ordinary ID numbers, choose **Not sensitive, keep values** after checking it. Identifiers with leading zeros are kept as
 text. Date, time, timestamp, and numeric conversion rules are in the [pipeline lifecycle](data-pipelines.md).
 
 ## Save and reuse pipelines

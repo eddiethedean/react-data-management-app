@@ -64,6 +64,12 @@ def test_password_change_and_recovery_revoke_sessions(client, access_app):
         web_login(client, password=NEW_PASSWORD)
         assert preauth_post(client, "/password/forgot", {"email": ADMIN_EMAIL}).status_code == 200
         token = latest_email_token(ADMIN_EMAIL, subject_like="%reset%")
+        short = preauth_post(
+            client,
+            "/password/reset",
+            {"token": token, "password": "short", "password_confirm": "short"},
+        )
+        assert (short.status_code, short.json()["detail"]) == (422, "Use at least 15 characters.")
         reset = preauth_post(client, "/password/reset", {**credentials, "token": token})
         assert reset.status_code == 200, reset.text
         assert client.get(f"{API}/account").status_code == 401
@@ -138,6 +144,9 @@ def test_application_invites_can_be_reissued_accepted_or_revoked(client):
         ).status_code
         == 422
     )
+    short = {"token": current_token, "password": "short", "password_confirm": "short"}
+    rejected = preauth_post(client, "/invitations/accept", {**details, **short})
+    assert (rejected.status_code, rejected.json()["detail"]) == (422, "Use at least 15 characters.")
     assert (
         preauth_post(client, "/invitations/accept", {**details, "token": current_token}).status_code
         == 200

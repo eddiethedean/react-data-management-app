@@ -34,6 +34,10 @@ def test_registration_requires_verified_email_and_admin_approval(client):
     credentials = {"token": token, "password": USER_PASSWORD, "password_confirm": USER_PASSWORD}
     mismatch = preauth_post(client, "/verify", {**credentials, "password_confirm": "different"})
     assert mismatch.status_code == 422
+    short = preauth_post(
+        client, "/verify", {**credentials, "password": "short", "password_confirm": "short"}
+    )
+    assert (short.status_code, short.json()["detail"]) == (422, "Use at least 15 characters.")
     verified = preauth_post(client, "/verify", credentials)
     assert verified.status_code == 200, verified.text
     assert verified.json() == {"status": "pending", "verified": True}

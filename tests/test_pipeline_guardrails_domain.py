@@ -179,11 +179,30 @@ def test_ssn_detection_rejects_invalid_numeric_values(value) -> None:
 def test_scan_frame_detects_leading_zero_ssns_in_float_and_decimal_columns() -> None:
     frame = pl.DataFrame(
         {
-            "floating": [12345678.0, None, 12345678.5],
-            "decimal": [Decimal("12345678.00"), None, Decimal("12345678.01")],
+            "Employee_SSN": [12345678.0, None, 12345678.5],
+            # A full nine-digit match elsewhere in the column also makes short values count.
+            "decimal": [Decimal("12345678.00"), Decimal("123456789.00"), Decimal("12345678.01")],
         }
     )
-    assert scan_ssn_frame(frame) == {"floating": 1, "decimal": 1}
+    assert scan_ssn_frame(frame) == {"Employee_SSN": 1, "decimal": 2}
+
+
+def test_scan_frame_ignores_short_numeric_ids() -> None:
+    frame = pl.DataFrame(
+        {
+            "order_id": [1234567, 12345678],
+            "loaded_on": [20251222, 20251223],
+            "text_id": ["1234567", "12345678"],
+        }
+    )
+    assert scan_ssn_frame(frame) == {}
+
+
+def test_only_content_findings_can_be_kept_as_not_sensitive() -> None:
+    assert GuardrailAction(detector="ssn", column="id", action="keep").action == "keep"
+    for detector in ("foundry_metadata", "databricks_metadata"):
+        with pytest.raises(ValueError, match="Only a content-scan finding"):
+            GuardrailAction(detector=detector, column="id", action="keep")
 
 
 def test_action_lookup_keys_detector_and_column() -> None:

@@ -9,6 +9,7 @@ from typing import Any, Literal
 from sqlalchemy.orm import Session
 
 from app.models import DatabricksPublication, PipelineRun
+from app.services.databricks_publication import RELEASABLE_STATES
 from app.services.pipeline_metadata import provenance_label, schema_diff
 
 
@@ -21,6 +22,8 @@ class PublicationEvidence:
     staged_rows: str
     target_protected: bool
     recovery_pending: bool
+    releasable: bool
+    staging_name: str
 
 
 def publication_evidence(db: Session, run: PipelineRun) -> PublicationEvidence | None:
@@ -62,6 +65,20 @@ def publication_evidence(db: Session, run: PipelineRun) -> PublicationEvidence |
         title = "Destination unchanged"
         message = "Data Mover confirmed that publication did not change the destination."
         tone = "info"
+    elif record.state == "cleanup_required":
+        title = "Manual cleanup required"
+        message = (
+            "The saved Databricks connection changed or is unavailable, so Data Mover can no "
+            "longer finish cleanup. Check the destination, then release the table lock."
+        )
+        tone = "danger"
+    elif record.state == "released":
+        title = "Table lock released"
+        message = (
+            "The table lock was released after a manual check. Data Mover never confirmed "
+            "whether this run changed the destination, and its private staging table may remain."
+        )
+        tone = "warning"
     elif record.state == "publishing":
         title = "Publication submitted"
         message = (
@@ -85,6 +102,12 @@ def publication_evidence(db: Session, run: PipelineRun) -> PublicationEvidence |
         target_protected=record.active_target_key is not None,
         recovery_pending=record.state
         in {"preparing", "staging", "publishing", "uncertain", "committed", "cleanup_pending"},
+        releasable=record.active_target_key is not None and record.state in RELEASABLE_STATES,
+        staging_name=(
+            record.staging_name
+            if record.state in {"uncertain", "cleanup_required", "released"}
+            else ""
+        ),
     )
 
 

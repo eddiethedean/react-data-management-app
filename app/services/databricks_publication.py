@@ -106,6 +106,15 @@ def record_publication_event(
         record.state = "committed"
         record.active_target_key = None
         record.confirmed_at = utcnow()
+    elif event == "publish_rejected":
+        # Databricks refused the statement, so no submission is outstanding. The target
+        # stays protected until the staging table is dropped.
+        record.state = "staging"
+        record.submitted_at = None
+        record.last_error_code = str(error.code)[:64] if error else "publish_rejected"
+        record.last_error_summary = (
+            error.summary[:240] if error else "Databricks rejected the publication."
+        )
     elif event == "publish_uncertain":
         record.state = "uncertain"
         record.active_target_key = target_key
@@ -153,6 +162,75 @@ def record_publication_event(
     return record
 
 
+RELEASABLE_STATES = frozenset({"uncertain", "cleanup_pending", "cleanup_required"})
+_TERMINAL_RUN_STATUSES = (
+    PipelineRunStatus.BLOCKED.value,
+    PipelineRunStatus.SUCCEEDED.value,
+    PipelineRunStatus.FAILED.value,
+    PipelineRunStatus.CANCELLED.value,
+    PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value,
+)
+
+
+def release_publication_target(
+    db: Session,
+    *,
+    run_id: str,
+    actor: User | None,
+    request: Any = None,
+) -> DatabricksPublication:
+    """Release a table lock that recovery could not clear, after a person checked the table.
+
+    An owner passes themselves as ``actor``. The operator command passes none and may release
+    any run's lock. The commit outcome stays unproven, so the record ends as ``released``.
+    """
+
+    from app.services.audit import record_event
+    from app.services.pipeline_runs import append_event, owned_run
+
+    run = (
+        owned_run(db, user=actor, run_id=run_id)
+        if actor is not None
+        else db.get(PipelineRun, run_id)
+    )
+    record = db.scalar(
+        select(DatabricksPublication)
+        .where(DatabricksPublication.run_id == run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if run is None or record is None:
+        raise LookupError("No Databricks publication was found for that run.")
+    if record.active_target_key is None:
+        raise ValueError("This run no longer locks its Databricks table.")
+    if run.status not in _TERMINAL_RUN_STATUSES or record.state not in RELEASABLE_STATES:
+        raise ValueError("Data Mover is still working on this Databricks table. Try again later.")
+    if actor is not None and run.reconciliation_required and not run.reconciliation_reviewed_at:
+        raise ValueError("Record your destination review before releasing the table lock.")
+    previous_state = record.state
+    record.state = "released"
+    record.active_target_key = None
+    record.cleanup_updated_at = utcnow()
+    # A recovery pass that is already running can no longer write its result.
+    record.recovery_token = None
+    record.recovery_expires_at = None
+    append_event(db, run, "Databricks table lock released after a manual check.", stage="reconcile")
+    record_event(
+        db,
+        "databricks.publication_target_released",
+        request=request,
+        actor=actor,
+        target=record.user,
+        detail={
+            "run_id": run_id,
+            "previous_state": previous_state,
+            "source": "owner" if actor is not None else "operator_command",
+        },
+    )
+    db.commit()
+    return record
+
+
 def _require_run_lease(db: Session, *, run_id: str, lease_token: str, user_id: str) -> None:
     current = db.execute(
         select(PipelineRun.user_id, PipelineRun.lease_token).where(PipelineRun.id == run_id)
@@ -189,13 +267,6 @@ def process_pending_publication_recovery(
 
     from app.services.secrets import SecretStorageError, decrypt_user_credentials_for_run
 
-    terminal = (
-        PipelineRunStatus.BLOCKED.value,
-        PipelineRunStatus.SUCCEEDED.value,
-        PipelineRunStatus.FAILED.value,
-        PipelineRunStatus.CANCELLED.value,
-        PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value,
-    )
     now = utcnow()
     with session_factory() as db:
         candidate = db.execute(
@@ -217,7 +288,7 @@ def process_pending_publication_recovery(
                     DatabricksPublication.recovery_expires_at <= now,
                 ),
                 or_(
-                    PipelineRun.status.in_(terminal),
+                    PipelineRun.status.in_(_TERMINAL_RUN_STATUSES),
                     PipelineRun.lease_expires_at.is_(None),
                     PipelineRun.lease_expires_at <= now,
                 ),

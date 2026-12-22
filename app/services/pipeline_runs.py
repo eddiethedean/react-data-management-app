@@ -1168,7 +1168,8 @@ def _record_guardrail_terminal_outcome(
         return
     scanned_rows = document.get("scanned_rows")
     has_selected_action = isinstance(findings, list) and any(
-        isinstance(finding, dict) and finding.get("action") for finding in findings
+        isinstance(finding, dict) and finding.get("action") not in {None, "", "keep"}
+        for finding in findings
     )
     transformed_rows = max(0, int(run.source_rows or 0))
     scanned_rows = max(0, scanned_rows) if isinstance(scanned_rows, int) else 0
@@ -1695,7 +1696,7 @@ def janitor(db: Session, settings) -> dict[str, int]:
         db.scalars(
             select(DatabricksPublication.run_id).where(
                 or_(
-                    DatabricksPublication.state.not_in(("complete", "unchanged")),
+                    DatabricksPublication.state.not_in(("complete", "unchanged", "released")),
                     DatabricksPublication.active_target_key.is_not(None),
                 )
             )

@@ -10,12 +10,12 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.domain.csv_inference import is_numeric_text
 
 GuardrailDetector = Literal["foundry_metadata", "databricks_metadata", "ssn"]
-GuardrailActionName = Literal["hash", "remove"]
+GuardrailActionName = Literal["hash", "remove", "keep"]
 
 
 class GuardrailAction(BaseModel):
@@ -44,6 +44,14 @@ class GuardrailAction(BaseModel):
             raise ValueError("Guardrail source identity is invalid.")
         return value
 
+    @model_validator(mode="after")
+    def validate_keep(self) -> GuardrailAction:
+        # A content match can be an ordinary ID number, so a person may review it as
+        # not sensitive. A provider's own marking is not open to that judgement.
+        if self.action == "keep" and self.detector != "ssn":
+            raise ValueError("Only a content-scan finding can be kept as not sensitive.")
+        return self
+
 
 @dataclass(frozen=True)
 class GuardrailFinding:
@@ -68,6 +76,9 @@ class GuardrailFinding:
 
 
 _SSN_PATTERN = re.compile(r"(?<!\d)(?!000|666|9\d\d)\d{3}[- ]?(?!00)\d{2}[- ]?(?!0000)\d{4}(?!\d)")
+
+
+_SSN_NAME_HINTS = ("ssn", "socialsec", "socsec", "taxpayer")
 
 
 def guardrail_source_key(
@@ -176,7 +187,10 @@ def parse_guardrail_action_values(
                 source_key=(submitted_source_key if bind_source_key else ""),
             )
         except ValueError as exc:
-            raise ValueError("Choose Hash or Remove for each sensitive-data finding.") from exc
+            raise ValueError(
+                "Choose Hash or Remove for each sensitive-data finding. "
+                "Only a content-scan finding can be kept as not sensitive."
+            ) from exc
         key = (parsed.detector, parsed.column)
         if key in seen:
             raise ValueError("Each detector and column can have only one action.")
@@ -312,13 +326,14 @@ def matching_metadata_markers(metadata: object, configured: frozenset[str]) -> t
     return tuple(sorted(hits))
 
 
-def contains_supported_ssn(value: object) -> bool:
-    """Check one cell without returning or retaining any matched source text."""
+def _ssn_match(value: object) -> Literal["", "full", "padded"]:
+    """Classify one cell; "padded" means leading zeros had to be restored to match."""
 
     if value is None:
-        return False
+        return ""
     if isinstance(value, bool):
-        return False
+        return ""
+    padded = False
     text = str(value).strip()
     if isinstance(value, (int, float, Decimal)) or is_numeric_text(text):
         # Numeric storage can discard leading zeros and retain a decimal
@@ -328,19 +343,39 @@ def contains_supported_ssn(value: object) -> bool:
         try:
             number = Decimal(text)
         except InvalidOperation:
-            return False
+            return ""
         if (
             not number.is_finite()
             or not 0 <= number <= 999_999_999
             or number != number.to_integral_value()
         ):
-            return False
-        text = str(int(number)).zfill(9)
-    return _SSN_PATTERN.search(text) is not None
+            return ""
+        digits = str(int(number))
+        padded = len(digits) < 9
+        text = digits.zfill(9)
+    if _SSN_PATTERN.search(text) is None:
+        return ""
+    return "padded" if padded else "full"
+
+
+def contains_supported_ssn(value: object) -> bool:
+    """Check one cell without returning or retaining any matched source text."""
+
+    return bool(_ssn_match(value))
+
+
+def _names_ssn(column: str) -> bool:
+    name = normalize_marker(column)
+    return any(hint in name for hint in _SSN_NAME_HINTS)
 
 
 def scan_ssn_frame(frame: Any, *, ignored_columns: Sequence[str] = ()) -> dict[str, int]:
-    """Count matching cells by column; no matched values leave this function."""
+    """Count matching cells by column; no matched values leave this function.
+
+    Restoring leading zeros makes almost every seven- or eight-digit ID look like an SSN.
+    Those shorter numbers count only when the column's name suggests an SSN or the column
+    also holds a full nine-digit match.
+    """
 
     columns = getattr(frame, "columns", ())
     ignored = set(ignored_columns)
@@ -349,9 +384,9 @@ def scan_ssn_frame(frame: Any, *, ignored_columns: Sequence[str] = ()) -> dict[s
         if str(column) in ignored:
             continue
         values = frame.get_column(column).to_list()
-        count = sum(1 for value in values if contains_supported_ssn(value))
-        if count:
-            findings[str(column)] = count
+        matches = [match for value in values if (match := _ssn_match(value))]
+        if matches and ("full" in matches or _names_ssn(str(column))):
+            findings[str(column)] = len(matches)
     return findings
 
 

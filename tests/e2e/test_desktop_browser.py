@@ -229,6 +229,8 @@ def test_react_edit_preserves_saved_actions_until_explicitly_cleared(demo_server
         source.get_by_role("button", name="Review source schema").click()
         expect(score).to_contain_text("1 matches")
         expect(score.get_by_role("option", name="No longer needed")).to_have_count(0)
+        score.get_by_label("Action").select_option(label="Not sensitive, keep values")
+        expect(score.get_by_label("Action")).to_have_value("keep")
         unit.get_by_label("Action").select_option(label="No longer needed")
         save = page.get_by_role("button", name="Save pipeline")
         score.get_by_label("Action").select_option("")
