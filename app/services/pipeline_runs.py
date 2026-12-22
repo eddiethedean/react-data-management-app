@@ -6,9 +6,10 @@ import json
 import logging
 import re
 import shutil
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 
 from fastapi import Request
@@ -20,7 +21,7 @@ from app.connectors.errors import TransferErrorCode
 from app.connectors.locators import DefinitionSnapshot
 from app.connectors.redaction import redact_mapping, redact_text
 from app.connectors.registry import route_allowed, writer_enabled
-from app.db_compat import insert_for, scalar_returning
+from app.db_compat import execute_dml, insert_for, scalar_returning
 from app.domain.feedback import DataImpact
 from app.logging_config import log_event
 from app.models import (
@@ -49,6 +50,10 @@ from app.services.pipeline_state import (
 from app.services.submission_admission import require_new_submission
 
 _STATE_MACHINE = PipelineRunStateMachine()
+_FOUNDRY_SPOOL_NAME = re.compile(
+    r"(?P<run_id>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+    r"(?P<suffix>\.snappy\.parquet|\.chunks)"
+)
 log = logging.getLogger(__name__)
 
 __all__ = [
@@ -712,9 +717,17 @@ def _cancel_before_destination_work(
 
 def request_cancel(db: Session, *, user: User, run_id: str) -> PipelineRun:
     run = owned_run(db, user=user, run_id=run_id)
-    if run.status in TERMINAL_STATUSES:
+    # Serialize with the claim before deciding whether the worker must cancel.
+    updated = execute_dml(
+        db,
+        update(PipelineRun)
+        .where(PipelineRun.id == run_id, PipelineRun.status.in_(ACTIVE_STATUSES))
+        .values(cancel_requested_at=utcnow())
+        .execution_options(synchronize_session=False),
+    )
+    db.refresh(run)
+    if not updated.rowcount:
         return run
-    run.cancel_requested_at = utcnow()
     if run.status == PipelineRunStatus.QUEUED.value:
         _cancel_before_destination_work(
             db,
@@ -890,11 +903,30 @@ def claim_run(
         .order_by(PipelineRun.queued_at, PipelineRun.id)
         .limit(1)
     )
-    if db.get_bind().dialect.name == "postgresql":
+    postgres = db.get_bind().dialect.name == "postgresql"
+    if postgres:
         statement = statement.with_for_update(skip_locked=True)
-    run = db.scalar(statement)
+    run = db.scalar(statement.execution_options(populate_existing=True))
     if run is None:
         return None
+    if not postgres:
+        # SQLite has no SELECT FOR UPDATE. Lock the write transaction only
+        # if the selected run is still eligible, then use its current state.
+        locked = execute_dml(
+            db,
+            update(PipelineRun)
+            .where(
+                PipelineRun.id == run.id,
+                *conditions,
+                PipelineRun.user_id.in_(select(User.id).where(User.status == "active")),
+            )
+            .values(updated_at=now)
+            .execution_options(synchronize_session=False),
+        )
+        if not locked.rowcount:
+            db.rollback()
+            return None
+        db.refresh(run)
     cancellation_stage = run.stage
     if run.status in WORKER_OWNED_STATUSES and run.lease_expires_at is not None:
         if cancellation_stage in {"transfer", "verify"}:
@@ -1234,6 +1266,7 @@ def complete_run(
     destination_manifest: dict | None = None,
     verification: dict | None = None,
     guardrail: dict | None = None,
+    completion_impact: DataImpact | None = None,
 ) -> None:
     _refresh_and_require_lease(db, run, lease_token)
     run.source_manifest_json = json.dumps(
@@ -1245,11 +1278,17 @@ def complete_run(
     run.verification_json = json.dumps(redact_mapping(verification or {}), separators=(",", ":"))
     if guardrail is not None:
         run.guardrail_json = json.dumps(redact_mapping(guardrail), separators=(",", ":"))
+    committed_rows = (destination_manifest or {}).get("rows")
+    if type(committed_rows) is int:
+        run.loaded_rows = committed_rows
     run.source_rows_measured = True
     run.loaded_rows_measured = True
     run.last_safe_stage = run.stage
     verification_level = str((verification or {}).get("verification_level", "")).casefold()
-    completion_impact = DataImpact.VERIFIED if verification_level == "exact" else DataImpact.CHANGED
+    if completion_impact is None:
+        completion_impact = (
+            DataImpact.VERIFIED if verification_level == "exact" else DataImpact.CHANGED
+        )
     run.data_impact = completion_impact.value
     run.reconciliation_required = False
     run.reconciliation_reviewed_at = None
@@ -1721,16 +1760,45 @@ def janitor(db: Session, settings) -> dict[str, int]:
     spool_deleted = 0
     spool_root = Path(settings.pipeline_spool_root) if settings.pipeline_spool_root else None
     if spool_root and spool_root.is_dir():
+        spool_cutoff = event_cutoff.replace(tzinfo=UTC).timestamp()
         for path in spool_root.iterdir():
-            if not path.is_file() and not (path.is_dir() and path.name.endswith(".chunks")):
+            match = _FOUNDRY_SPOOL_NAME.fullmatch(path.name)
+            if match is None:
                 continue
-            age_days = (now.timestamp() - path.stat().st_mtime) / 86400
-            if age_days >= settings.pipeline_event_retention_days:
-                if path.is_dir():
-                    shutil.rmtree(path, ignore_errors=True)
+            try:
+                entry = path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                log.warning(
+                    "Could not inspect spool artifact %s (%s)", path.name, type(exc).__name__
+                )
+                continue
+            is_chunk_directory = match["suffix"] == ".chunks"
+            expected_type = stat.S_ISDIR if is_chunk_directory else stat.S_ISREG
+            if not expected_type(entry.st_mode) or entry.st_mtime >= spool_cutoff:
+                continue
+            active = db.scalar(
+                select(PipelineRun.id).where(
+                    PipelineRun.id == match["run_id"],
+                    PipelineRun.status.in_(ACTIVE_STATUSES),
+                )
+            )
+            if active is not None:
+                continue
+            try:
+                if is_chunk_directory:
+                    shutil.rmtree(path)
                 else:
-                    path.unlink(missing_ok=True)
-                spool_deleted += 1
+                    path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                log.warning(
+                    "Could not remove spool artifact %s (%s)", path.name, type(exc).__name__
+                )
+                continue
+            spool_deleted += 1
     return {
         "events": events_deleted,
         "runs": runs_deleted,

@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import UTC, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
+from uuid import uuid4
 
 import polars as pl
 import pytest
@@ -695,6 +698,71 @@ def test_worker_cancellation_check_reads_changes_from_another_session(access_app
         assert _cancel_flag(worker_db, run_id)
 
 
+@pytest.mark.parametrize("access_app", ["sqlite", "postgres"], indirect=True)
+def test_cancel_rechecks_status_after_worker_claims_queued_run(access_app, monkeypatch) -> None:
+    from app.services import pipeline_runs
+
+    with SessionLocal() as db:
+        owner = db.scalar(select(User).where(User.email == "admin@example.gov"))
+        assert owner is not None
+        queued = PipelineRun(user_id=owner.id, definition_snapshot_json="{}")
+        db.add(queued)
+        db.commit()
+        assert queued.status == "queued"
+        real_owned_run = pipeline_runs.owned_run
+
+        def claim_after_read(*args, **kwargs):
+            run = real_owned_run(*args, **kwargs)
+            with SessionLocal() as worker_db:
+                claim = claim_run(worker_db, worker_id="worker", lease_seconds=60, run_id=run.id)
+                assert claim is not None
+            return run
+
+        monkeypatch.setattr(pipeline_runs, "owned_run", claim_after_read)
+        run = request_cancel(db, user=owner, run_id=queued.id)
+        assert run.status == "validating"
+        assert run.lease_token and run.cancel_requested_at
+        assert run.worker_id == "worker"
+        events = db.scalars(
+            select(PipelineRunEvent)
+            .where(PipelineRunEvent.run_id == run.id)
+            .order_by(PipelineRunEvent.sequence)
+        ).all()
+        assert [event.message for event in events] == [
+            "Worker claimed the run.",
+            "Cancellation requested.",
+        ]
+
+
+def test_worker_cannot_claim_a_run_cancelled_after_selection(access_app, monkeypatch) -> None:
+    from app.services import pipeline_runs
+
+    with SessionLocal() as db:
+        owner = db.scalar(select(User).where(User.email == "admin@example.gov"))
+        assert owner is not None
+        queued = PipelineRun(user_id=owner.id, definition_snapshot_json="{}")
+        db.add(queued)
+        db.commit()
+        run_id = queued.id
+        real_execute_dml = pipeline_runs.execute_dml
+
+        def cancel_before_claim_write(session, statement):
+            monkeypatch.setattr(pipeline_runs, "execute_dml", real_execute_dml)
+            with SessionLocal() as request_db:
+                request_owner = request_db.get(User, owner.id)
+                assert request_owner is not None
+                assert request_cancel(request_db, user=request_owner, run_id=run_id).status == (
+                    "cancelled"
+                )
+            return real_execute_dml(session, statement)
+
+        monkeypatch.setattr(pipeline_runs, "execute_dml", cancel_before_claim_write)
+        assert claim_run(db, worker_id="worker", lease_seconds=60, run_id=run_id) is None
+        db.refresh(queued)
+        assert queued.status == "cancelled"
+        assert queued.lease_token is None
+
+
 def test_lease_renewal_is_atomic_and_stale_identity_map_is_rejected(access_app) -> None:
     settings = get_settings()
     with SessionLocal() as worker_db:
@@ -770,15 +838,26 @@ def test_janitor_purges_expired_events_and_terminal_runs(access_app, tmp_path) -
     settings.pipeline_run_retention_days = 1
     settings.pipeline_spool_root = str(tmp_path)
     stale = utcnow() - timedelta(days=40)
-    stale_chunks = tmp_path / "stale-run.chunks"
+    expired_id = str(uuid4())
+    stale_chunks = tmp_path / f"{expired_id}.chunks"
     stale_chunks.mkdir()
     (stale_chunks / "00000001.parquet").write_bytes(b"stale")
     old_timestamp = stale.timestamp()
     os.utime(stale_chunks, (old_timestamp, old_timestamp))
+    stale_parquet = tmp_path / f"{expired_id}.snappy.parquet"
+    unrelated_file = tmp_path / "notes.txt"
+    unrelated_parquet = tmp_path / "archived_export.snappy.parquet"
+    unrelated_chunks = tmp_path / "other.chunks"
+    unrelated_chunks.mkdir()
+    for path in (stale_parquet, unrelated_file, unrelated_parquet):
+        path.touch()
+    for path in (stale_parquet, unrelated_file, unrelated_parquet, unrelated_chunks):
+        os.utime(path, (old_timestamp, old_timestamp))
     with SessionLocal() as db:
         user = db.scalar(select(User).where(User.email == "admin@example.gov"))
         assert user is not None
         run = PipelineRun(
+            id=expired_id,
             user_id=user.id,
             definition_snapshot_json="{}",
             status=PipelineRunStatus.SUCCEEDED.value,
@@ -796,7 +875,12 @@ def test_janitor_purges_expired_events_and_terminal_runs(access_app, tmp_path) -
         )
         db.add(run)
         db.add(protected)
+        active = PipelineRun(user_id=user.id, definition_snapshot_json="{}", status="loading")
+        db.add(active)
         db.flush()
+        active_spool = tmp_path / f"{active.id}.snappy.parquet"
+        active_spool.touch()
+        os.utime(active_spool, (old_timestamp, old_timestamp))
         db.add(
             PipelineRunEvent(
                 run_id=run.id,
@@ -820,8 +904,13 @@ def test_janitor_purges_expired_events_and_terminal_runs(access_app, tmp_path) -
         counts = janitor(db, settings)
         assert counts["events"] >= 1
         assert counts["runs"] >= 1
-        assert counts["spool_files"] == 1
+        assert counts["spool_files"] == 2
         assert not stale_chunks.exists()
+        assert not stale_parquet.exists()
+        assert unrelated_file.exists()
+        assert unrelated_parquet.exists()
+        assert unrelated_chunks.exists()
+        assert active_spool.exists()
         assert db.get(PipelineRun, run_id) is None
         assert db.get(PipelineRun, protected_id) is not None
         assert (
@@ -831,6 +920,57 @@ def test_janitor_purges_expired_events_and_terminal_runs(access_app, tmp_path) -
     settings.pipeline_event_retention_days = original_events
     settings.pipeline_run_retention_days = original_runs
     settings.pipeline_spool_root = original_spool
+
+
+def test_janitor_continues_past_undeletable_spool_artifacts(
+    access_app, tmp_path, monkeypatch, caplog
+) -> None:
+    denied_directory = tmp_path / f"{uuid4()}.chunks"
+    denied_file = tmp_path / f"{uuid4()}.snappy.parquet"
+    expired_directory = tmp_path / f"{uuid4()}.chunks"
+    expired_file = tmp_path / f"{uuid4()}.snappy.parquet"
+    for directory in (denied_directory, expired_directory):
+        directory.mkdir()
+    for file in (denied_file, expired_file):
+        file.touch()
+
+    entries = [denied_directory, denied_file, expired_directory, expired_file]
+    expired_at = (utcnow() - timedelta(days=40)).replace(tzinfo=UTC).timestamp()
+    for entry in entries:
+        os.utime(entry, (expired_at, expired_at))
+
+    real_iterdir = Path.iterdir
+    real_rmtree = shutil.rmtree
+    real_unlink = Path.unlink
+
+    def spool_entries(path):
+        return iter(entries) if path == tmp_path else real_iterdir(path)
+
+    def deny_one_directory(path, *args, **kwargs):
+        if path == denied_directory:
+            raise PermissionError("directory deletion denied")
+        return real_rmtree(path, *args, **kwargs)
+
+    def deny_one_file(path, *args, **kwargs):
+        if path == denied_file:
+            raise PermissionError("file deletion denied")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "iterdir", spool_entries)
+    monkeypatch.setattr(shutil, "rmtree", deny_one_directory)
+    monkeypatch.setattr(Path, "unlink", deny_one_file)
+    settings = get_settings().model_copy(
+        update={"pipeline_spool_root": str(tmp_path), "pipeline_event_retention_days": 1}
+    )
+    with SessionLocal() as db:
+        assert janitor(db, settings)["spool_files"] == 2
+
+    assert denied_directory.is_dir()
+    assert denied_file.is_file()
+    assert not expired_directory.exists()
+    assert not expired_file.exists()
+    for denied in (denied_directory, denied_file):
+        assert f"Could not remove spool artifact {denied.name} (PermissionError)" in caplog.text
 
 
 @pytest.mark.parametrize(

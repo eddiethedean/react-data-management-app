@@ -1402,6 +1402,13 @@ def execute_transfer(
                 ),
             },
             verification=verification,
+            completion_impact=(
+                DataImpact.UNCHANGED
+                if isinstance(snapshot.write_policy, PostgresUpsertPolicy)
+                and manifest.rows == 0
+                and not removed_columns
+                else None
+            ),
             guardrail={
                 **guardrail,
                 "outcome": "applied" if applied_actions else "clear",
