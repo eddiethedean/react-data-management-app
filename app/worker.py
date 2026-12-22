@@ -176,6 +176,12 @@ def process_one(
             if run.pipeline_definition_id
             else None
         )
+        if not run.is_diagnostic:
+            pipeline_runs.bind_legacy_postgres_creation(
+                snapshot, generated_definition, queued_at=run.queued_at
+            )
+            if snapshot.pipeline_id is None:
+                snapshot.pipeline_id = run.pipeline_definition_id
         if generated_definition is not None and (
             generated_definition.diagnostic_check_key == CHECK
             or (generated_definition.diagnostic_check_key or "").startswith(PREFIX)

@@ -38,6 +38,7 @@ from app.connectors.locators import (
     Locator,
     PostgresTableLocator,
     parse_locator,
+    parse_snapshot,
 )
 from app.connectors.redaction import redact_text
 from app.connectors.registry import provider_specifications, route_allowed, writer_enabled
@@ -158,7 +159,9 @@ from app.services.pipeline_preflight import (
     read_only_pipeline_preflight,
 )
 from app.services.pipeline_runs import (
+    ACTIVE_STATUSES,
     RunConflictError,
+    bind_legacy_postgres_creation,
     enqueue_run_result,
     events_after,
     find_browser_submission,
@@ -808,7 +811,10 @@ def _find_run_replay(
 
 
 def _run_start_response(db: Session, run: PipelineRun, *, replayed: bool) -> dict[str, Any]:
-    return {"run": _run_dto(run, events_after(db, run=run), db=db), "replayed": replayed}
+    return {
+        "run": _run_dto(run, events_after(db, run=run, latest=True), db=db),
+        "replayed": replayed,
+    }
 
 
 def _run_endpoint(
@@ -2017,9 +2023,30 @@ async def save_pipeline_api(body: PipelineSaveInput, request: Request, auth: Aut
 
 @router.delete("/pipelines/{pipeline_id}", dependencies=[Depends(require_api_csrf)])
 def delete_pipeline_api(pipeline_id: str, auth: Auth, db: DbSession):
-    pipeline = db.get(PipelineDefinition, pipeline_id)
+    pipeline = db.scalar(
+        select(PipelineDefinition).where(PipelineDefinition.id == pipeline_id).with_for_update()
+    )
     if pipeline is None or pipeline.user_id != auth.user.id or pipeline.diagnostic_suite_id:
         raise HTTPException(status_code=404, detail="Pipeline not found.")
+    active_runs = db.scalars(
+        select(PipelineRun).where(
+            PipelineRun.pipeline_definition_id == pipeline.id,
+            PipelineRun.status.in_(ACTIVE_STATUSES),
+        )
+    )
+    for run in active_runs:
+        facts = _safe_json_object(run.definition_snapshot_json)
+        if facts is not None and not facts.get("pipeline_id"):
+            facts["pipeline_id"] = pipeline.id
+            try:
+                snapshot = parse_snapshot(facts)
+                bind_legacy_postgres_creation(snapshot, pipeline, queued_at=run.queued_at)
+            except ValueError:
+                # Older invalid snapshots should not prevent pipeline deletion.
+                pass
+            else:
+                facts["write_policy"] = snapshot.write_policy.model_dump(mode="json")
+            run.definition_snapshot_json = json.dumps(facts, separators=(",", ":"))
     db.delete(pipeline)
     db.commit()
     return {"deleted": True}
@@ -2191,6 +2218,7 @@ def get_run(
     db: DbSession,
     after_sequence: int = Query(default=0, ge=0),
     limit: int = Query(default=200, ge=1, le=500),
+    latest: bool = False,
 ):
     try:
         run = owned_run(db, user=auth.user, run_id=run_id)
@@ -2198,7 +2226,9 @@ def get_run(
         raise HTTPException(status_code=404, detail="Run not found.") from exc
     return {
         "run": _run_dto(
-            run, events_after(db, run=run, after_sequence=after_sequence, limit=limit), db=db
+            run,
+            events_after(db, run=run, after_sequence=after_sequence, limit=limit, latest=latest),
+            db=db,
         )
     }
 
@@ -2233,7 +2263,7 @@ def cancel_run(run_id: str, auth: Auth, db: DbSession):
         run = request_cancel(db, user=auth.user, run_id=run_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="Run not found.") from exc
-    return {"run": _run_dto(run, events_after(db, run=run), db=db)}
+    return {"run": _run_dto(run, events_after(db, run=run, latest=True), db=db)}
 
 
 @router.post(
@@ -2248,7 +2278,7 @@ def reconcile_run(run_id: str, auth: Auth, db: DbSession):
         raise HTTPException(status_code=404, detail="Run not found.") from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"run": _run_dto(run, events_after(db, run=run), db=db)}
+    return {"run": _run_dto(run, events_after(db, run=run, latest=True), db=db)}
 
 
 @router.post(

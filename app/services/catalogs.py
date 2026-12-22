@@ -545,6 +545,12 @@ class UserCatalog:
                 if exc.code == TransferErrorCode.SOURCE_NOT_FOUND and not isinstance(
                     write_policy, PostgresUpsertPolicy
                 ):
+                    if getattr(write_policy, "allow_create", None) is False:
+                        raise ConnectorError(
+                            TransferErrorCode.DESTINATION_NOT_FOUND,
+                            "The selected PostgreSQL destination table no longer exists.",
+                            retryable=False,
+                        ) from exc
                     return None
                 raise
         return None

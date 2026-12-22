@@ -340,6 +340,13 @@ class _DemoBackend:
                     )
             target = current.copy() if current is not None else None
             policy = pending.write_policy
+            if target is None and isinstance(policy, (PostgresAppendPolicy, PostgresReplacePolicy)):
+                if policy.allow_create is False:
+                    raise ConnectorError(
+                        TransferErrorCode.DESTINATION_NOT_FOUND,
+                        "The selected PostgreSQL destination table no longer exists.",
+                        retryable=False,
+                    )
             recreates_schema = (
                 isinstance(policy, PostgresReplacePolicy) and policy.schema_policy == "recreate"
             )

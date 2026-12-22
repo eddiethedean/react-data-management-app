@@ -127,6 +127,71 @@ def _load(
     return connector.finalize(session)
 
 
+@pytest.mark.parametrize("mode", ["append", "replace"])
+def test_postgres_existing_target_is_not_recreated_if_dropped_after_preflight(
+    postgres_credentials, mode
+) -> None:
+    connector = PostgresConnector(connector_settings())
+    locator = postgres_table("public", "removed_destination")
+    schema = ObjectSchema(locator=locator, columns=(ColumnSchema(name="id", data_type="Int64"),))
+    policy = (
+        PostgresAppendPolicy(allow_create=False)
+        if mode == "append"
+        else PostgresReplacePolicy(allow_create=False)
+    )
+    _execute(postgres_credentials, "CREATE TABLE public.removed_destination (id BIGINT)")
+    assert connector.preflight_destination(postgres_credentials, locator, schema, policy)
+    _execute(postgres_credentials, "DROP TABLE public.removed_destination")
+    with pytest.raises(ConnectorError) as readiness_error:
+        connector.preflight_destination(postgres_credentials, locator, schema, policy)
+    assert readiness_error.value.code == TransferErrorCode.DESTINATION_NOT_FOUND
+    with pytest.raises(ConnectorError) as load_error:
+        connector.prepare_destination(
+            postgres_credentials, locator, schema, policy, run_id="dropped-target"
+        )
+    assert load_error.value.code == TransferErrorCode.DESTINATION_NOT_FOUND
+    assert _fetchall(postgres_credentials, "SELECT to_regclass('public.removed_destination')") == [
+        (None,)
+    ]
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_postgres_double_precision_to_real_checks_value_preservation(
+    postgres_credentials, unsafe
+) -> None:
+    _execute(postgres_credentials, "CREATE TABLE public.float_source (value DOUBLE PRECISION)")
+    _execute(postgres_credentials, "CREATE TABLE public.float_destination (value REAL)")
+    _execute(
+        postgres_credentials,
+        "INSERT INTO public.float_source VALUES (16777217.0)"
+        if unsafe
+        else "INSERT INTO public.float_source VALUES (16777216.0), ('Infinity'), ('NaN'), (NULL)",
+    )
+    if unsafe:
+        with pytest.raises(ConnectorError) as excinfo:
+            _transfer(
+                postgres_credentials,
+                "float_source",
+                "float_destination",
+                PostgresAppendPolicy(),
+                "float-rounding",
+            )
+        assert excinfo.value.code == TransferErrorCode.SCHEMA_DRIFT
+        assert _fetchall(postgres_credentials, "SELECT value FROM public.float_destination") == []
+    else:
+        _transfer(
+            postgres_credentials,
+            "float_source",
+            "float_destination",
+            PostgresAppendPolicy(),
+            "float-exact",
+        )
+        results = _fetchall(
+            postgres_credentials, "SELECT value::text FROM public.float_destination ORDER BY value"
+        )
+        assert results == [("1.6777216e+07",), ("Infinity",), ("NaN",), (None,)]
+
+
 def test_postgres_health_and_catalog(postgres_credentials) -> None:
     connector = PostgresConnector(connector_settings())
     health = connector.test_connection(postgres_credentials)

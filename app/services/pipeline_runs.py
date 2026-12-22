@@ -9,7 +9,7 @@ import shutil
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import Request
@@ -18,7 +18,12 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.connectors.errors import TransferErrorCode
-from app.connectors.locators import DefinitionSnapshot
+from app.connectors.locators import (
+    DefinitionSnapshot,
+    PostgresAppendPolicy,
+    PostgresReplacePolicy,
+    parse_locator,
+)
 from app.connectors.redaction import redact_mapping, redact_text
 from app.connectors.registry import route_allowed, writer_enabled
 from app.db_compat import execute_dml, insert_for, scalar_returning
@@ -419,6 +424,8 @@ def enqueue_run_result(
         raise ValueError("That saved pipeline uses an unsupported transfer route.")
     if not is_writer_enabled(snapshot.destination_provider):
         raise ValueError("That saved pipeline's destination writer is not enabled.")
+    if diagnostic_child is None:
+        snapshot = snapshot.model_copy(update={"pipeline_id": locked_pipeline.id})
     snapshot_json = snapshot.model_dump_json()
     if browser_submission and idempotency_token:
         facts = json.loads(snapshot_json)
@@ -826,7 +833,12 @@ def latest_run_map(db: Session, *, user: User, pipeline_ids: list[str]) -> dict[
 
 
 def events_after(
-    db: Session, *, run: PipelineRun, after_sequence: int = 0, limit: int | None = 200
+    db: Session,
+    *,
+    run: PipelineRun,
+    after_sequence: int = 0,
+    limit: int | None = 200,
+    latest: bool = False,
 ) -> list[PipelineRunEvent]:
     statement = (
         select(PipelineRunEvent)
@@ -834,11 +846,14 @@ def events_after(
             PipelineRunEvent.run_id == run.id,
             PipelineRunEvent.sequence > after_sequence,
         )
-        .order_by(PipelineRunEvent.sequence.asc())
+        .order_by(PipelineRunEvent.sequence.desc() if latest else PipelineRunEvent.sequence.asc())
     )
     if limit is not None:
         statement = statement.limit(max(1, limit))
-    return list(db.scalars(statement).all())
+    events = list(db.scalars(statement).all())
+    if latest:
+        events.reverse()
+    return events
 
 
 def append_event(
@@ -1367,10 +1382,10 @@ def fail_run(
         _refresh_and_require_lease(db, run, lease_token)
     code_value = str(code)
     failure_stage = run.stage
-    effective_needs_reconciliation = (
-        False
-        if data_impact == DataImpact.ROLLED_BACK
-        else needs_reconciliation or _failure_requires_reconciliation(run, code_value)
+    if code_value == TransferErrorCode.PUBLISH_UNCERTAIN.value:
+        data_impact = DataImpact.UNCERTAIN
+    effective_needs_reconciliation = data_impact != DataImpact.ROLLED_BACK and (
+        needs_reconciliation or _failure_requires_reconciliation(run, code_value)
     )
     resolved_impact = data_impact or _failure_data_impact(
         run, code_value, needs_reconciliation=effective_needs_reconciliation
@@ -1656,7 +1671,7 @@ def _reconciliation_reviewed(run: PipelineRun) -> bool:
 
 
 def snapshot_from_definition(pipeline: PipelineDefinition) -> DefinitionSnapshot:
-    return DefinitionSnapshot.model_validate_json(
+    snapshot = DefinitionSnapshot.model_validate_json(
         json.dumps(
             {
                 "version": pipeline.definition_version,
@@ -1673,6 +1688,37 @@ def snapshot_from_definition(pipeline: PipelineDefinition) -> DefinitionSnapshot
             }
         )
     )
+    policy = snapshot.write_policy
+    if pipeline.diagnostic_suite_id is None and isinstance(
+        policy, (PostgresAppendPolicy, PostgresReplacePolicy)
+    ):
+        snapshot.write_policy = policy.model_copy(
+            update={"allow_create": pipeline.destination_create}
+        )
+    return snapshot
+
+
+def bind_legacy_postgres_creation(
+    snapshot: DefinitionSnapshot, pipeline: PipelineDefinition | None, *, queued_at: datetime
+) -> None:
+    """Recover creation intent for a queued snapshot written before it was recorded."""
+    policy = snapshot.write_policy
+    if not isinstance(policy, (PostgresAppendPolicy, PostgresReplacePolicy)):
+        return
+    if policy.allow_create is not None:
+        return
+    if isinstance(policy, PostgresReplacePolicy):
+        allow_create = policy.schema_policy == "recreate"
+    else:
+        allow_create = bool(
+            pipeline is not None
+            and pipeline.destination_create
+            and pipeline.updated_at <= queued_at
+            and pipeline.destination_provider == "postgres"
+            and pipeline.write_mode == "append"
+            and parse_locator(json.loads(pipeline.destination_locator_json)) == snapshot.destination
+        )
+    snapshot.write_policy = policy.model_copy(update={"allow_create": allow_create})
 
 
 def _require_lease(run: PipelineRun, lease_token: str) -> None:

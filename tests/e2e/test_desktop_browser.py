@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 import time
@@ -305,7 +306,45 @@ def test_react_edit_round_trips_generated_foundry_filename(demo_server) -> None:
         assert pipeline["destination_locator"] == created.json()["pipeline"]["destination_locator"]
 
 
-def test_react_desktop_transfer_stages_and_reopened_history(demo_server) -> None:
+def test_react_clears_new_table_key_when_editing_the_destination(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.get_by_role("button", name="New pipeline").click()
+        page.get_by_label("Pipeline name").fill("Change keyed destination")
+        source, destination = page.locator(".route-card").all()
+        source.get_by_label("Provider").select_option("csv")
+        source.locator("input[type=file]").set_input_files(
+            {"name": "source.csv", "mimeType": "text/csv", "buffer": b"id,value\n1,west\n"}
+        )
+        source.get_by_role("button", name="Review source schema").click()
+        destination.get_by_label("Provider").select_option("postgres")
+        destination.get_by_role("button", name="Load Schema").click()
+        destination.get_by_label("Schema").select_option("public")
+        destination.get_by_label("Table").select_option("__new__")
+        destination.get_by_label("New table name").fill("keyed_target")
+        page.get_by_label("Auto-increment key name").fill("generated_id")
+        page.get_by_role("button", name="Save pipeline").click()
+
+        pipeline = page.get_by_role("row").filter(has_text="Change keyed destination")
+        pipeline.get_by_role("button", name="Edit").click()
+        expect(page.get_by_label("Auto-increment key name")).to_have_value("generated_id")
+        destination.get_by_role("combobox", name="Table").select_option("readiness_events")
+        expect(page.get_by_label("Auto-increment key name")).to_have_count(0)
+        source.get_by_role("button", name="Review source schema").click()
+        with page.expect_response(
+            lambda response: (
+                response.url.endswith("/api/ui/v1/pipelines") and response.request.method == "POST"
+            )
+        ) as saved:
+            page.get_by_role("button", name="Save pipeline").click()
+        assert saved.value.ok, saved.value.text()
+        result = saved.value.json()["pipeline"]
+        assert result["destination_object"] == "readiness_events"
+        assert result["write_policy"]["auto_increment_primary_key"] == ""
+
+
+def test_react_desktop_transfer_stages_and_reopened_history(demo_server, tmp_path) -> None:
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(
             viewport={"width": 1440, "height": 1000}, timezone_id="America/New_York"
@@ -353,6 +392,26 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server) -> None
 
         run_url = page.url
         assert "run_id=" in run_url
+        run_id = parse_qs(urlparse(run_url).query)["run_id"][0]
+        # Put the real completion event beyond the API's first 200 events.
+        with sqlite3.connect(tmp_path / "system.db") as db:
+            db.execute(
+                "UPDATE pipeline_run_events SET sequence = sequence + 205 WHERE run_id = ?",
+                (run_id,),
+            )
+            db.executemany(
+                """INSERT INTO pipeline_run_events
+                   (id, run_id, sequence, occurred_at, level, stage, message, detail_json)
+                   VALUES (?, ?, ?, ?, 'info', 'queued', 'Earlier event', '')""",
+                (
+                    (f"earlier-{sequence}", run_id, sequence, "2026-01-01 00:00:00")
+                    for sequence in range(1, 206)
+                ),
+            )
+            db.execute(
+                "UPDATE pipeline_runs SET next_event_sequence = next_event_sequence + 205 WHERE id = ?",
+                (run_id,),
+            )
         history = page.get_by_role("heading", name="Recent transfers")
         expect(history).to_be_visible()
         held: list[Route] = []
@@ -375,7 +434,6 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server) -> None
         monitor.get_by_text("Run schema and row counts", exact=True).click()
         expect(monitor.get_by_role("table", name="Source schema")).to_contain_text("region")
 
-        run_id = run_url.split("run_id=", 1)[1]
         wire_timestamp = page.request.get(f"{demo_server}/api/ui/v1/runs/{run_id}").json()["run"][
             "queued_at"
         ]
@@ -385,7 +443,7 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server) -> None
         expect(monitor.locator(".metric").filter(has_text="Queued")).to_contain_text(localized)
 
         # Keep the selected run ID after a failed fetch and retry it from history.
-        details_url = f"{demo_server}/api/ui/v1/runs/{run_id}?after_sequence=0&limit=200"
+        details_url = f"{demo_server}/api/ui/v1/runs/{run_id}?latest=true&limit=8"
         monitor.get_by_role("button", name="Close", exact=True).click()
         page.route(
             details_url,

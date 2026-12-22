@@ -820,6 +820,14 @@ class PostgresConnector(DiagnosticScratchCleaner):
                         retryable=False,
                     )
                 if table_oid is None:
+                    if isinstance(write_policy, (PostgresAppendPolicy, PostgresReplacePolicy)) and (
+                        write_policy.allow_create is False
+                    ):
+                        raise ConnectorError(
+                            TransferErrorCode.DESTINATION_NOT_FOUND,
+                            "The selected PostgreSQL destination table no longer exists.",
+                            retryable=False,
+                        )
                     if relation_kind is not None:
                         raise ConnectorError(
                             TransferErrorCode.DESTINATION_CONFLICT,
@@ -1208,7 +1216,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
         staging_sequence = ""
         override_identity = False
         supplied_sequence_columns: list[str] = []
-        integer_float_targets: dict[str, str] = {}
+        float_targets: dict[str, str] = {}
         money_columns: dict[str, str] = {}
         definitions = [
             sql.SQL("{} {}").format(
@@ -1274,6 +1282,16 @@ class PostgresConnector(DiagnosticScratchCleaner):
                     destination_exists = _lock_existing_destination(
                         cursor, locator, exclusive=bool(schema.removed_columns)
                     )
+                    if (
+                        not destination_exists
+                        and isinstance(write_policy, (PostgresAppendPolicy, PostgresReplacePolicy))
+                        and write_policy.allow_create is False
+                    ):
+                        raise ConnectorError(
+                            TransferErrorCode.DESTINATION_NOT_FOUND,
+                            "The selected PostgreSQL destination table no longer exists.",
+                            retryable=False,
+                        )
                     cursor.execute(
                         """
                         SELECT column_name, is_generated, is_identity, identity_generation,
@@ -1328,7 +1346,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
                         _owned_sequence_settings(cursor, locator, column_name)
                     if destination_exists:
                         _validate_destination_column_casts(cursor, locator, transferable_schema)
-                if not diagnostic_create_only:
+                if not diagnostic_create_only and not destination_exists:
                     cursor.execute(
                         sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
                             sql.Identifier(locator.schema_name)
@@ -1343,25 +1361,24 @@ class PostgresConnector(DiagnosticScratchCleaner):
                         )
                     )
                 else:
-                    if not diagnostic_create_only:
+                    if not diagnostic_create_only and not destination_exists:
                         cursor.execute(
                             sql.SQL("CREATE TABLE IF NOT EXISTS {} ({})").format(
                                 sql.Identifier(locator.schema_name, locator.table), col_defs
                             )
                         )
-                        if not destination_exists:
-                            # Another session may have created the table since the first check.
-                            _lock_existing_destination(
-                                cursor, locator, exclusive=bool(schema.removed_columns)
-                            )
-                            _validate_existing_decimal_columns(cursor, locator, schema)
-                            _validate_destination_column_casts(cursor, locator, schema)
+                        # Another session may have created the table since the first check.
+                        _lock_existing_destination(
+                            cursor, locator, exclusive=bool(schema.removed_columns)
+                        )
+                        _validate_existing_decimal_columns(cursor, locator, schema)
+                        _validate_destination_column_casts(cursor, locator, schema)
                     destination_types = {
                         name: data_type
                         for name, data_type in _column_data_types(cursor, locator).items()
                         if name in columns
                     }
-                    integer_float_targets = {
+                    float_targets = {
                         column_name: float_type
                         for column_name, data_type in destination_types.items()
                         if (float_type := _postgres_float_type(data_type)) is not None
@@ -1487,7 +1504,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
                 "staging_sequence": staging_sequence,
                 "override_identity": "true" if override_identity else "",
                 "supplied_sequence_columns": json.dumps(supplied_sequence_columns),
-                "integer_float_targets": json.dumps(integer_float_targets),
+                "float_targets": json.dumps(float_targets),
                 "money_columns": json.dumps(money_columns),
             },
         )
@@ -1502,9 +1519,9 @@ class PostgresConnector(DiagnosticScratchCleaner):
         assert isinstance(locator, PostgresTableLocator)
         buffer = io.StringIO()
         frame: pl.DataFrame = batch.frame.select(list(load_session.columns))
-        _validate_integer_float_batch(
+        _validate_float_batch(
             frame,
-            json.loads(load_session.metadata.get("integer_float_targets", "{}")),
+            json.loads(load_session.metadata.get("float_targets", "{}")),
         )
         for row in frame.iter_rows():
             fields = []
@@ -1974,8 +1991,8 @@ def _postgres_float_type(data_type: str) -> str | None:
     return None
 
 
-def _integer_is_exactly_representable(value: int, target_type: str) -> bool:
-    """Check whether a PostgreSQL float conversion preserves an integer value."""
+def _is_exactly_representable_as_float(value: int | float, target_type: str) -> bool:
+    """Check whether a PostgreSQL floating-point conversion preserves a numeric value."""
 
     try:
         if target_type == "real":
@@ -1984,30 +2001,37 @@ def _integer_is_exactly_representable(value: int, target_type: str) -> bool:
             converted = float(value)
     except (OverflowError, ValueError, struct.error):
         return False
-    return math.isfinite(converted) and int(converted) == value
+    return converted == value or (
+        isinstance(value, float) and math.isnan(value) and math.isnan(converted)
+    )
 
 
-def _validate_integer_float_batch(frame: pl.DataFrame, target_types: Mapping[str, str]) -> None:
-    """Reject integer values that an existing float destination would round."""
+def _validate_float_batch(frame: pl.DataFrame, target_types: Mapping[str, str]) -> None:
+    """Reject integer or Float64 values that a floating-point destination would round."""
 
     for name, target_type in target_types.items():
-        if name not in frame.columns or frame.schema[name] not in _INTEGER_POLARS_TYPES:
+        dtype = frame.schema.get(name)
+        if dtype not in _INTEGER_POLARS_TYPES and not (
+            dtype == pl.Float64 and target_type == "real"
+        ):
             continue
         if target_type not in {"real", "double precision"}:
             continue
         if any(
-            value is not None and not _integer_is_exactly_representable(value, target_type)
+            value is not None and not _is_exactly_representable_as_float(value, target_type)
             for value in frame.get_column(name)
         ):
             float_name = "REAL" if target_type == "real" else "DOUBLE PRECISION"
+            value_kind = "integer" if dtype in _INTEGER_POLARS_TYPES else "value"
             raise ConnectorError(
                 TransferErrorCode.SCHEMA_DRIFT,
-                f"Destination column '{name}' cannot store every source integer exactly as {float_name}.",
+                f"Destination column '{name}' cannot store every source {value_kind} exactly as "
+                f"{float_name}.",
                 retryable=False,
                 field_errors={
                     f"Destination column {name}": (
-                        "At least one source integer would be rounded. Choose an exact integer or "
-                        "numeric destination, or set an explicit column type override if the "
+                        "At least one source value would be rounded. Choose a destination type "
+                        "with sufficient precision, or set an explicit column type override if the "
                         "conversion is intentional."
                     )
                 },
