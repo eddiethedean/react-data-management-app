@@ -63,19 +63,28 @@ from app.domain.token_expiry import TokenExpiry
 
 log = logging.getLogger(__name__)
 
-# One staging statement carries this much row text. Each statement is a separate request and
+# One staging statement carries this many bytes of UTF-8 row text. Each statement is a separate request and
 # Delta commit, so rows are grouped; a single larger row is still sent on its own.
-_STAGING_PAYLOAD_CHARACTERS = 2 * 1024 * 1024
+_STAGING_PAYLOAD_BYTES = 2 * 1024 * 1024
 _STAGING_STATEMENT_ROWS = 50_000
-# SQLSTATE classes for bad data, violated constraints, and rejected or unauthorized
-# statements. Databricks reports these before a Delta commit.
-_REJECTED_SQLSTATE_CLASSES = frozenset({"22", "23", "42"})
-# Delta can report these row checks by error class without printing the SQLSTATE.
-_DELTA_ROW_REJECTIONS = {
+# Errors that Databricks raises only before a Delta commit, with their SQLSTATE. Anything else
+# stays uncertain. "Already exists" is left out on purpose: a retried request can report it
+# after its first attempt created the table.
+_REJECTED_ERROR_CLASSES = {
+    "CAST_INVALID_INPUT": "22018",
+    "CAST_OVERFLOW": "22003",
+    "CAST_OVERFLOW_IN_TABLE_INSERT": "22003",
+    "DELTA_EXCEED_CHAR_VARCHAR_LIMIT": "22001",
+    "DELTA_FAILED_TO_MERGE_FIELDS": "22005",
+    "DELTA_MISSING_NOT_NULL_COLUMN_VALUE": "23502",
     "DELTA_NOT_NULL_CONSTRAINT_VIOLATED": "23502",
     "DELTA_VIOLATE_CONSTRAINT_WITH_VALUES": "23001",
-    "DELTA_EXCEED_CHAR_VARCHAR_LIMIT": "22001",
+    "INSUFFICIENT_PERMISSIONS": "42501",
+    "NUMERIC_VALUE_OUT_OF_RANGE": "22003",
+    "TABLE_OR_VIEW_NOT_FOUND": "42P01",
+    "UNRESOLVED_COLUMN": "42703",
 }
+_ERROR_CLASS = re.compile(r"\[([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?:\.[A-Z0-9_]+)?\]")
 _MAX_CATALOG_ENTRIES = 10_000
 _TOKEN_METADATA_TIMEOUT_SECONDS = 2.0
 _MAX_TOKEN_METADATA_BYTES = 1024 * 1024
@@ -1654,19 +1663,19 @@ def _staging_payloads(rows: Iterable[tuple[Any, ...]]) -> Iterator[str]:
     """Group rows into JSON arrays that stay within one statement's size."""
 
     pending: list[str] = []
-    size = 0
+    size = 2  # The enclosing brackets.
     for row in rows:
         encoded = json.dumps(
             [_staging_text(value) for value in row], ensure_ascii=False, separators=(",", ":")
         )
+        added = len(encoded.encode()) + 1  # The row and its comma.
         if pending and (
-            size + len(encoded) > _STAGING_PAYLOAD_CHARACTERS
-            or len(pending) >= _STAGING_STATEMENT_ROWS
+            size + added > _STAGING_PAYLOAD_BYTES or len(pending) >= _STAGING_STATEMENT_ROWS
         ):
             yield f"[{','.join(pending)}]"
-            pending, size = [], 0
+            pending, size = [], 2
         pending.append(encoded)
-        size += len(encoded) + 1
+        size += added
     if pending:
         yield f"[{','.join(pending)}]"
 
@@ -1688,18 +1697,20 @@ def _staging_text(value: Any) -> str | None:
 def _publication_rejection(exc: ServerOperationError) -> ConnectorError | None:
     """Return a definite failure when Databricks refused the write before committing it.
 
-    Every reported SQLSTATE must be a definite one: an error raised after the commit can
-    quote another error inside its message.
+    The driver passes on only the message text. Its opening error class is the error itself;
+    any later class or SQLSTATE can belong to a quoted cause. An error raised after the commit
+    can quote a permission error, so an SQLSTATE alone never proves a rejection.
     """
 
-    message = str(exc.message or "")
-    states = re.findall(r"SQLSTATE:\s*([0-9A-Z]{5})\b", message)
-    if not states:
-        error_classes = re.findall(r"\[([A-Z][A-Z0-9_]+)(?:\.[A-Z0-9_]+)?\]", message)
-        states = [_DELTA_ROW_REJECTIONS.get(name, "unknown") for name in error_classes]
-    if not states or any(state[:2] not in _REJECTED_SQLSTATE_CLASSES for state in states):
+    message = str(exc.message or "").lstrip()
+    opening = _ERROR_CLASS.match(message)
+    state = _REJECTED_ERROR_CLASSES.get(opening[1]) if opening else None
+    if state is None or any(
+        name not in _REJECTED_ERROR_CLASSES for name in _ERROR_CLASS.findall(message)
+    ):
         return None
-    state = states[0]
+    if any(found != state for found in re.findall(r"SQLSTATE:\s*([0-9A-Z]{5})\b", message)):
+        return None
     if state == "42501":
         code = TransferErrorCode.PERMISSION_DENIED
         summary = "Databricks denied the write to the destination table. Nothing was published."

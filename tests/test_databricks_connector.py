@@ -1511,7 +1511,7 @@ def test_staging_batches_bind_values_by_column_name_and_split_large_payloads(
 
 
 def test_staging_payloads_stay_within_the_statement_size(monkeypatch) -> None:
-    monkeypatch.setattr("app.connectors.databricks._STAGING_PAYLOAD_CHARACTERS", 60)
+    monkeypatch.setattr("app.connectors.databricks._STAGING_PAYLOAD_BYTES", 60)
     rows = [("a" * 20,), ("b" * 20,), ("c" * 200,), ("d",), (None,)]
 
     payloads = [json.loads(payload) for payload in _staging_payloads(iter(rows))]
@@ -1519,6 +1519,16 @@ def test_staging_payloads_stay_within_the_statement_size(monkeypatch) -> None:
     # A single row above the limit is sent on its own instead of being dropped.
     assert [len(payload) for payload in payloads] == [2, 1, 2]
     assert [tuple(row) for payload in payloads for row in payload] == rows
+
+
+def test_staging_payload_limit_counts_utf8_bytes(monkeypatch) -> None:
+    monkeypatch.setattr("app.connectors.databricks._STAGING_PAYLOAD_BYTES", 100)
+    rows = [("界" * 10,)] * 9 + [("é" * 7,)] * 9
+
+    payloads = list(_staging_payloads(iter(rows)))
+
+    assert max(len(payload.encode()) for payload in payloads) <= 100
+    assert [tuple(row) for payload in payloads for row in json.loads(payload)] == rows
 
 
 def _reject_publication(monkeypatch, message: str) -> None:
@@ -1564,6 +1574,11 @@ def test_rejected_publication_is_a_definite_failure(monkeypatch, message: str, c
     [
         "The operation failed without a state",
         "[INTERNAL_ERROR] SQLSTATE: XX000",
+        "Statement failed. SQLSTATE: 42501",
+        "[DELTA_POST_COMMIT_HOOK_FAILED] Committing succeeded but a hook failed: SQLSTATE: 42501",
+        "Post-commit hook failed: [INSUFFICIENT_PERMISSIONS] private SQLSTATE: 42501",
+        "[INSUFFICIENT_PERMISSIONS] raised by [DELTA_POST_COMMIT_HOOK_FAILED] SQLSTATE: 42501",
+        "[TABLE_OR_VIEW_ALREADY_EXISTS] private SQLSTATE: 42P07",
         "[DELTA_POST_COMMIT_HOOK_FAILED] [DELTA_NOT_NULL_CONSTRAINT_VIOLATED]",
         "[DELTA_POST_COMMIT_HOOK_FAILED] caused by [X] SQLSTATE: 42501. SQLSTATE: 2DKD0",
     ],

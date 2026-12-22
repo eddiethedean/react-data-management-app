@@ -351,7 +351,9 @@ def _ssn_match(value: object) -> Literal["", "full", "padded"]:
         ):
             return ""
         digits = str(int(number))
-        padded = len(digits) < 9
+        # Text can still hold its leading zeros, and then nothing had to be restored.
+        written = re.split(r"[.eE]", text.lstrip("+"), maxsplit=1)[0]
+        padded = len(digits) < 9 and not (isinstance(value, str) and len(written) == 9)
         text = digits.zfill(9)
     if _SSN_PATTERN.search(text) is None:
         return ""

@@ -198,6 +198,12 @@ def test_scan_frame_ignores_short_numeric_ids() -> None:
     assert scan_ssn_frame(frame) == {}
 
 
+@pytest.mark.parametrize("value", ["012345678", "012345678.0", "+012345678", " 001234567 "])
+def test_scan_frame_finds_intact_ssn_text_with_leading_zeros(value: str) -> None:
+    assert scan_ssn_frame(pl.DataFrame({"reference": [value, "n/a"]})) == {"reference": 1}
+    assert scan_ssn_frame(pl.DataFrame({"reference": ["000001234", "12345678"]})) == {}
+
+
 def test_only_content_findings_can_be_kept_as_not_sensitive() -> None:
     assert GuardrailAction(detector="ssn", column="id", action="keep").action == "keep"
     for detector in ("foundry_metadata", "databricks_metadata"):

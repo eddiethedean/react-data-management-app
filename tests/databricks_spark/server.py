@@ -123,7 +123,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.reply(getattr(self, "post_" + self.path.strip("/"))(body))
         except Exception as exc:
-            self.reply({"error": f"{type(exc).__name__}: {exc}"}, status=400)
+            # Py4J wraps a Java error in its own text; Databricks sends the error's message.
+            java_error = getattr(exc, "java_exception", None)
+            message = java_error.getMessage() if java_error is not None else str(exc)
+            self.reply({"error": message or type(exc).__name__}, status=400)
 
     def post_open(self, _body: dict[str, Any]) -> dict[str, Any]:
         session_id = uuid.uuid4().hex

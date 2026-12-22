@@ -182,11 +182,17 @@ def release_publication_target(
     """Release a table lock that recovery could not clear, after a person checked the table.
 
     An owner passes themselves as ``actor``. The operator command passes none and may release
-    any run's lock. The commit outcome stays unproven, so the record ends as ``released``.
+    any run's lock. Its confirmation also counts as the destination review, because an unreviewed
+    run would keep blocking the table for every user after its owner has left. The commit outcome stays unproven, so the record ends as ``released``.
     """
 
     from app.services.audit import record_event
-    from app.services.pipeline_runs import append_event, owned_run
+    from app.services.pipeline_runs import (
+        append_event,
+        mark_reconciliation_reviewed,
+        owned_run,
+        reconciliation_review_pending,
+    )
 
     run = (
         owned_run(db, user=actor, run_id=run_id)
@@ -207,6 +213,9 @@ def release_publication_target(
         raise ValueError("Data Mover is still working on this Databricks table. Try again later.")
     if actor is not None and run.reconciliation_required and not run.reconciliation_reviewed_at:
         raise ValueError("Record your destination review before releasing the table lock.")
+    review_recorded = actor is None and reconciliation_review_pending(run)
+    if review_recorded:
+        mark_reconciliation_reviewed(db, run)
     previous_state = record.state
     record.state = "released"
     record.active_target_key = None
@@ -224,6 +233,7 @@ def release_publication_target(
         detail={
             "run_id": run_id,
             "previous_state": previous_state,
+            "review_recorded": review_recorded,
             "source": "owner" if actor is not None else "operator_command",
         },
     )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Callable
 from datetime import timedelta
@@ -38,7 +39,11 @@ from app.services.databricks_publication import (
     record_publication_event,
     release_publication_target,
 )
-from app.services.pipeline_runs import claim_run, defer_run_for_databricks_compute
+from app.services.pipeline_runs import (
+    claim_run,
+    defer_run_for_databricks_compute,
+    require_destination_reconciled,
+)
 from app.services.run_evidence import publication_evidence
 from app.services.secrets import (
     SecretStorageError,
@@ -747,6 +752,46 @@ def test_operator_command_releases_a_target_but_not_an_active_run(access_app, ma
         assert release_publication_target(db, run_id=run_id, actor=None).state == "released"
         with pytest.raises(LookupError):
             release_publication_target(db, run_id="missing", actor=None)
+
+
+def test_operator_release_lets_another_user_load_the_table(access_app, make_user) -> None:
+    owner = make_user("dbx.release.left@example.gov")
+    other = make_user("dbx.release.next@example.gov")
+    with SessionLocal() as db:
+        run_id = _create_recovery_candidate(
+            db, owner=owner, generation="revision-1", state="uncertain"
+        )
+        run = db.get(PipelineRun, run_id)
+        publication = db.get(DatabricksPublication, run_id)
+        assert run is not None and publication is not None
+        destination = json.loads(publication.target_locator_json)
+        run.status = PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value
+        run.reconciliation_required = True
+        run.definition_snapshot_json = json.dumps(
+            {"destination_provider": "databricks", "destination": destination}
+        )
+        db.commit()
+
+        def submit_as_other_user() -> None:
+            require_destination_reconciled(
+                db,
+                user_id=other.id,
+                provider="databricks",
+                destination=destination,
+                connection_identity=None,
+            )
+
+        with pytest.raises(ValueError):
+            submit_as_other_user()
+        release_publication_target(db, run_id=run_id, actor=None)
+        submit_as_other_user()
+        event = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == "databricks.publication_target_released"
+            )
+        )
+        assert event is not None
+        assert json.loads(event.detail)["review_recorded"] is True
 
 
 def test_publication_marker_releases_target_only_after_confirmed_commit(

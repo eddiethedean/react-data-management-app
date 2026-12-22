@@ -194,6 +194,8 @@ with the operator; do not delete database publication rows to bypass a fence. Us
 
 A write that Databricks definitely refused, such as a null in a `NOT NULL` column or a missing
 permission, is an ordinary failure: Data Mover drops the staging table and releases the target.
+Only a short list of errors known to occur before a commit counts as a refusal. Any other error,
+including one raised after the commit that quotes a permission error, stays uncertain.
 
 If recovery cannot settle a record (`uncertain` or `cleanup_required`), a person can release the
 target fence. First check the destination table and confirm in Databricks that no Data Mover query
@@ -202,6 +204,8 @@ is still running, because releasing too early can let a later run write the same
 - The run's owner records the destination review, then selects **Release table lock** in the run.
 - An operator can release any run's lock from the app host, for example when its owner has left:
   `python -m app release-databricks-target --run-id RUN_ID --destination-checked`.
+  This also records the destination review if the run still needs one, so other users can load
+  the table again.
 
 Both write a `databricks.publication_target_released` audit event. The record becomes `released`,
 which does not claim that the destination is unchanged. The staging table can remain; its name is
