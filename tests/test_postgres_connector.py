@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import date
 from decimal import Decimal
 from typing import LiteralString
@@ -13,6 +14,7 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from app.connectors import postgres as postgres_module
 from app.connectors.base import AbortResult, ColumnSchema, LoadSession, ObjectSchema, TransferBatch
 from app.connectors.csv_source import CsvSourceConnector
 from app.connectors.errors import ConnectorError, TransferErrorCode
@@ -24,6 +26,7 @@ from app.connectors.locators import (
     postgres_table,
 )
 from app.connectors.postgres import PostgresConnector, connect, drop_abandoned_staging
+from app.services.column_casting import source_transfer_schema
 from app.services.csv_uploads import inspect_csv
 from tests.postgres_support import connector_settings
 
@@ -274,6 +277,519 @@ def test_postgres_extract_preserves_calendar_intervals_as_text(postgres_credenti
     assert schema.columns[0].data_type == "interval"
     assert batches[0].frame.schema["value"] == pl.String
     assert batches[0].frame["value"].to_list() == ["P1M", "P2D"]
+
+
+def test_postgres_types_without_a_polars_dtype_round_trip_as_text(postgres_credentials) -> None:
+    columns = """
+        id INTEGER PRIMARY KEY, uid UUID, doc JSON, docb JSONB, tags TEXT[], nums INTEGER[],
+        host INET, net CIDR, span INT4RANGE, spot POINT, bits BIT(3), mood public.mood,
+        price MONEY, fixed CHARACTER(4)
+    """
+    _execute(postgres_credentials, "CREATE TYPE public.mood AS ENUM ('calm', 'busy')")
+    conn = connect(postgres_credentials, connector_settings())
+    try:
+        for table in ("native_source", "native_destination"):
+            conn.execute(
+                sql.SQL("CREATE TABLE public.{} ({})").format(
+                    sql.Identifier(table),
+                    sql.SQL(columns),  # pyright: ignore[reportArgumentType]
+                )
+            )
+        conn.execute(
+            """
+            INSERT INTO public.native_source VALUES
+            (1, '6f1c1f0e-7f0a-4c55-9d8c-0a1b2c3d4e5f', '{"a": 1}', '{"b": [1, 2]}',
+             '{x,"y,z"}', '{1,2}', '10.0.0.1', '10.0.0.0/8', '[1,3)', '(1,2)', '101', 'busy',
+             1234.5, 'ab'),
+            (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    connector = PostgresConnector(connector_settings())
+    source = postgres_table("public", "native_source")
+    schema = connector.inspect_object(postgres_credentials, source)
+    frame = pl.concat(
+        [
+            batch.frame
+            for batch in connector.extract(
+                postgres_credentials, source, batch_rows=10, batch_bytes=100_000
+            )
+        ]
+    )
+    assert set(frame.dtypes[1:]) == {pl.String}
+    assert frame["tags"].to_list() == ['{x,"y,z"}', None]
+    assert frame["price"].to_list() == ["1234.50", None]
+    assert frame["fixed"].to_list() == ["ab  ", None]
+
+    # Existing typed columns parse the text; new tables store it as TEXT.
+    transfer_schema = source_transfer_schema(schema)
+    assert {column.data_type for column in transfer_schema.columns} == {
+        "integer",
+        "text",
+        "character",
+        "money",
+    }
+    for table in ("native_destination", "created_destination"):
+        destination = postgres_table("public", table)
+        if table == "native_destination":
+            connector.preflight_destination(
+                postgres_credentials, destination, transfer_schema, PostgresAppendPolicy()
+            )
+        manifest = _load(
+            postgres_credentials,
+            destination,
+            PostgresAppendPolicy(),
+            frame,
+            f"native-{table}",
+            schema=transfer_schema,
+        )
+        assert manifest.rows == 2
+    assert _fetchall(
+        postgres_credentials, "SELECT * FROM public.native_source ORDER BY id"
+    ) == _fetchall(postgres_credentials, "SELECT * FROM public.native_destination ORDER BY id")
+    assert _fetchall(
+        postgres_credentials,
+        "SELECT DISTINCT data_type FROM information_schema.columns "
+        "WHERE table_name = 'created_destination' ORDER BY data_type",
+    ) == [("bigint",), ("numeric",), ("text",)]
+
+
+def _transfer(credentials, source: str, destination: str, policy, run_id: str):
+    connector = PostgresConnector(connector_settings())
+    locator = postgres_table("public", source)
+    schema = source_transfer_schema(connector.inspect_object(credentials, locator))
+    frame = pl.concat(
+        [
+            batch.frame
+            for batch in connector.extract(credentials, locator, batch_rows=10, batch_bytes=100_000)
+        ]
+    )
+    target = postgres_table("public", destination)
+    connector.preflight_destination(credentials, target, schema, policy)
+    return _load(credentials, target, policy, frame, run_id, schema=schema)
+
+
+_WRAPPED_TYPES: tuple[LiteralString, ...] = (
+    "CREATE DOMAIN public.tenth AS NUMERIC(10, 1)",
+    "CREATE DOMAIN public.nested_tenth AS public.tenth",
+    "CREATE DOMAIN public.tenths AS NUMERIC(10, 1)[]",
+    "CREATE DOMAIN public.nested_tenths AS public.tenths",
+    "CREATE DOMAIN public.local_times AS TIMESTAMP[]",
+    "CREATE DOMAIN public.local_time AS TIMESTAMP",
+    "CREATE DOMAIN public.nested_local_time AS public.local_time",
+    "CREATE DOMAIN public.zoned_times AS TIMESTAMPTZ[]",
+    "CREATE TYPE public.precise_quote AS (amount NUMERIC(10, 2))",
+    "CREATE TYPE public.rounded_quote AS (amount NUMERIC(10, 1))",
+    "CREATE TYPE public.open_quote AS (amount NUMERIC)",
+    "CREATE DOMAIN public.hundredth AS NUMERIC(10, 2)",
+    "CREATE TYPE public.precise_range AS RANGE (subtype = public.hundredth)",
+    "CREATE TYPE public.rounded_range AS RANGE (subtype = public.tenth)",
+)
+
+
+def _use_monetary_locale(credentials, locale: LiteralString) -> None:
+    try:
+        _execute(credentials, f"ALTER DATABASE test SET lc_monetary = '{locale}'")
+    except psycopg.Error:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip(f"The {locale} locale is not installed")
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        PostgresAppendPolicy(),
+        PostgresUpsertPolicy(conflict_columns=["id"], action="update"),
+        PostgresReplacePolicy(),
+    ],
+    ids=["append", "upsert", "replace"],
+)
+def test_postgres_money_is_exact_with_a_decimal_comma_destination(
+    postgres_credentials, policy
+) -> None:
+    for table in ("money_source", "money_destination"):
+        _execute(
+            postgres_credentials,
+            f"CREATE TABLE public.{table} "
+            "(id INTEGER PRIMARY KEY, price MONEY DEFAULT 1, tiers MONEY[] DEFAULT '{}')",
+        )
+    _execute(
+        postgres_credentials,
+        "INSERT INTO public.money_source VALUES (1, 1234.5, '{1234.5,NULL}'), "
+        "(2, -0.01, '{}'), (3, NULL, NULL)",
+    )
+    _use_monetary_locale(postgres_credentials, "de_DE.UTF-8")
+
+    _transfer(postgres_credentials, "money_source", "money_destination", policy, "money-locale")
+
+    assert _fetchall(
+        postgres_credentials,
+        "SELECT price::numeric, tiers::numeric[] FROM public.money_destination ORDER BY id",
+    ) == [
+        (Decimal("1234.50"), [Decimal("1234.50"), None]),
+        (Decimal("-0.01"), []),
+        (None, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("destination_type", "column", "value", "native_types"),
+    [
+        ("MONEY", ColumnSchema(name="price", data_type="money"), "1234.50", ()),
+        (
+            "MONEY[]",
+            ColumnSchema(name="price", data_type="text"),
+            "{1234.50}",
+            (("price", "money[]"),),
+        ),
+    ],
+)
+def test_postgres_money_rejects_a_destination_locale_that_would_round(
+    postgres_credentials, destination_type: LiteralString, column, value: str, native_types
+) -> None:
+    _execute(
+        postgres_credentials, f"CREATE TABLE public.money_destination (price {destination_type})"
+    )
+    _use_monetary_locale(postgres_credentials, "ja_JP.UTF-8")
+    locator = postgres_table("public", "money_destination")
+
+    with pytest.raises(ConnectorError, match="without rounding") as raised:
+        _load(
+            postgres_credentials,
+            locator,
+            PostgresAppendPolicy(),
+            pl.DataFrame({"price": [value]}),
+            "money-round",
+            schema=ObjectSchema(
+                locator=locator, columns=(column,), native_column_types=native_types
+            ),
+        )
+    assert raised.value.code == TransferErrorCode.SCHEMA_DRIFT
+
+
+@pytest.mark.parametrize(
+    ("source_types", "destination_types"),
+    [
+        (("MONEY", "MONEY[]"), ("public.price", "public.prices")),
+        (("public.price", "public.prices"), ("MONEY", "MONEY[]")),
+        (("public.nested_price", "public.price[]"), ("public.nested_price", "public.price[]")),
+        (("public.nested_price", "public.nested_prices"), ("MONEY", "public.nested_prices")),
+    ],
+)
+def test_postgres_money_domains_are_exact_with_a_decimal_comma_locale(
+    postgres_credentials,
+    source_types: tuple[LiteralString, LiteralString],
+    destination_types: tuple[LiteralString, LiteralString],
+) -> None:
+    definitions: tuple[LiteralString, ...] = (
+        "CREATE DOMAIN public.price AS MONEY",
+        "CREATE DOMAIN public.nested_price AS public.price",
+        "CREATE DOMAIN public.prices AS MONEY[]",
+        "CREATE DOMAIN public.nested_prices AS public.prices",
+        f"CREATE TABLE public.money_source (price {source_types[0]}, tiers {source_types[1]})",
+        "INSERT INTO public.money_source VALUES (1234.5::money, ARRAY[1234.5::money, NULL])",
+        f"CREATE TABLE public.money_destination "
+        f"(price {destination_types[0]}, tiers {destination_types[1]})",
+    )
+    for definition in definitions:
+        _execute(postgres_credentials, definition)
+    _use_monetary_locale(postgres_credentials, "de_DE.UTF-8")
+
+    _transfer(
+        postgres_credentials,
+        "money_source",
+        "money_destination",
+        PostgresAppendPolicy(),
+        "money-domain",
+    )
+
+    assert _fetchall(
+        postgres_credentials,
+        "SELECT price::numeric, tiers::numeric[] FROM public.money_destination",
+    ) == [(Decimal("1234.50"), [Decimal("1234.50"), None])]
+
+
+@pytest.mark.parametrize(
+    ("source_type", "destination_type", "value"),
+    [
+        ("NUMERIC(10, 2)", "public.nested_tenth", "1.55"),
+        ("TIMESTAMPTZ", "public.nested_local_time", "2024-01-01 10:00+05"),
+    ],
+)
+def test_postgres_scalar_values_cannot_change_in_a_domain_over_a_domain(
+    postgres_credentials,
+    source_type: LiteralString,
+    destination_type: LiteralString,
+    value: LiteralString,
+) -> None:
+    for definition in _WRAPPED_TYPES:
+        _execute(postgres_credentials, definition)
+    _execute(postgres_credentials, f"CREATE TABLE public.typed_source (value {source_type})")
+    _execute(postgres_credentials, f"INSERT INTO public.typed_source VALUES ('{value}')")
+    _execute(
+        postgres_credentials, f"CREATE TABLE public.typed_destination (value {destination_type})"
+    )
+
+    with pytest.raises(ConnectorError) as raised:
+        _transfer(
+            postgres_credentials,
+            "typed_source",
+            "typed_destination",
+            PostgresAppendPolicy(),
+            "nested-domain",
+        )
+    assert raised.value.code == TransferErrorCode.SCHEMA_DRIFT
+
+
+@pytest.mark.parametrize("column_type", ["public.quote", "public.quote[]", "public.price_range"])
+def test_postgres_rejects_money_nested_in_other_types(
+    postgres_credentials, column_type: LiteralString
+) -> None:
+    _execute(postgres_credentials, "CREATE TYPE public.quote AS (label TEXT, price MONEY)")
+    _execute(postgres_credentials, "CREATE TYPE public.price_range AS RANGE (subtype = MONEY)")
+    _execute(postgres_credentials, f"CREATE TABLE public.nested_money (quote {column_type})")
+
+    with pytest.raises(ConnectorError, match="cannot be transferred safely: quote") as raised:
+        list(
+            PostgresConnector(connector_settings()).extract(
+                postgres_credentials,
+                postgres_table("public", "nested_money"),
+                batch_rows=10,
+                batch_bytes=1024,
+            )
+        )
+    assert raised.value.code == TransferErrorCode.UNSUPPORTED_TYPE
+
+
+@pytest.mark.parametrize(
+    ("source_type", "destination_type", "value", "allowed"),
+    [
+        ("NUMERIC(10, 2)[]", "NUMERIC(10, 1)[]", "{1.55}", False),
+        ("TIMESTAMPTZ[]", "TIMESTAMP[]", "{2024-01-01 10:00+05}", False),
+        ("TSTZRANGE", "TSRANGE", "[2024-01-01 10:00+05,2024-01-02 10:00+05)", False),
+        ("DOUBLE PRECISION[]", "REAL[]", "{0.123456789}", False),
+        ("JSONB", "NUMERIC(10, 1)", "1.55", False),
+        ("NUMERIC(10, 2)[]", "NUMERIC(10, 2)[]", "{1.55}", True),
+        ("NUMERIC(10, 2)[]", "NUMERIC[]", "{1.55}", True),
+        ("TIMESTAMPTZ(3)[]", "TIMESTAMPTZ[]", "{2024-01-01 10:00+05}", True),
+        ("INTEGER[]", "BIGINT[]", "{1}", True),
+        ("NUMERIC(10, 2)[]", "TEXT", "{1.55}", True),
+        # Domains, and domains over domains, behave as the types beneath them.
+        ("NUMERIC(10, 2)[]", "public.tenths", "{1.55}", False),
+        ("NUMERIC(10, 2)[]", "public.nested_tenths", "{1.55}", False),
+        ("NUMERIC(10, 2)[]", "public.tenth[]", "{1.55}", False),
+        ("TIMESTAMPTZ[]", "public.local_times", "{2024-01-01 10:00+05}", False),
+        ("public.tenths", "public.nested_tenths", "{1.5}", True),
+        ("public.tenths", "NUMERIC(10, 1)[]", "{1.5}", True),
+        ("public.zoned_times", "public.zoned_times", "{2024-01-01 10:00+05}", True),
+        # Composites and custom ranges are compared by their members.
+        ("public.precise_quote", "public.rounded_quote", "(1.55)", False),
+        ("public.rounded_quote", "public.precise_quote", "(1.5)", False),
+        ("public.precise_quote", "public.precise_quote", "(1.55)", True),
+        ("public.precise_quote", "public.open_quote", "(1.55)", True),
+        ("public.precise_range", "public.rounded_range", "[1.55,2.55)", False),
+        ("public.precise_range", "public.precise_range", "[1.55,2.55)", True),
+        ("TSRANGE", "DATERANGE", '["2024-01-01 10:00","2024-01-02 10:00")', False),
+    ],
+)
+def test_postgres_text_carried_values_cannot_change_in_an_existing_column(
+    postgres_credentials,
+    source_type: LiteralString,
+    destination_type: LiteralString,
+    value: str,
+    allowed: bool,
+) -> None:
+    for definition in _WRAPPED_TYPES:
+        _execute(postgres_credentials, definition)
+    _execute(postgres_credentials, f"CREATE TABLE public.typed_source (value {source_type})")
+    _execute(
+        postgres_credentials, f"CREATE TABLE public.typed_destination (value {destination_type})"
+    )
+    conn = connect(postgres_credentials, connector_settings())
+    try:
+        conn.execute(
+            sql.SQL("INSERT INTO public.typed_source VALUES ({})").format(sql.Literal(value))
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    def transfer() -> None:
+        _transfer(
+            postgres_credentials,
+            "typed_source",
+            "typed_destination",
+            PostgresAppendPolicy(),
+            "typed-text",
+        )
+
+    if allowed:
+        transfer()
+        assert _fetchall(
+            postgres_credentials,
+            "SELECT s.value::text = d.value::text "
+            "FROM public.typed_source s, public.typed_destination d",
+        ) == [(True,)]
+        return
+    with pytest.raises(ConnectorError, match="Use the same type or a text column") as raised:
+        transfer()
+    assert raised.value.code == TransferErrorCode.SCHEMA_DRIFT
+    assert "Destination column value" in raised.value.field_errors
+
+
+_RATES_SCHEMA = ObjectSchema(
+    locator=postgres_table("public", "rates_source"),
+    columns=(ColumnSchema(name="rates", data_type="text"),),
+    native_column_types=(("rates", "numeric(10,2)[]"),),
+)
+
+
+def test_postgres_destination_columns_cannot_change_after_validation(
+    postgres_credentials, monkeypatch
+) -> None:
+    _execute(postgres_credentials, "CREATE TABLE public.rates (rates NUMERIC(10, 2)[])")
+
+    def narrow_destination() -> None:
+        conn = connect(postgres_credentials, connector_settings())
+        try:
+            conn.execute("SET lock_timeout = '200ms'")
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                conn.execute("ALTER TABLE public.rates ALTER COLUMN rates TYPE NUMERIC(10, 1)[]")
+        finally:
+            conn.close()
+
+    validate = postgres_module._validate_destination_column_casts
+
+    def validate_then_narrow(cursor, locator, source_schema) -> None:
+        validate(cursor, locator, source_schema)
+        narrow_destination()
+
+    monkeypatch.setattr(postgres_module, "_validate_destination_column_casts", validate_then_narrow)
+    connector = PostgresConnector(connector_settings())
+    session = connector.prepare_destination(
+        postgres_credentials,
+        postgres_table("public", "rates"),
+        _RATES_SCHEMA,
+        PostgresAppendPolicy(),
+        run_id="locked-schema",
+    )
+    frame = pl.DataFrame({"rates": ["{1.55}"]})
+    connector.write_batch(session, TransferBatch(frame, 1, 6, 1))
+    narrow_destination()
+    connector.finalize(session)
+
+    assert _fetchall(postgres_credentials, "SELECT rates::text FROM public.rates") == [("{1.55}",)]
+
+
+def test_postgres_validates_a_destination_created_by_another_session(
+    postgres_credentials, monkeypatch
+) -> None:
+    lock = postgres_module._lock_existing_destination
+    calls = []
+
+    def create_after_first_check(cursor, locator, **options) -> bool:
+        exists = lock(cursor, locator, **options)
+        if not calls:
+            _execute(postgres_credentials, "CREATE TABLE public.rates (rates NUMERIC(10, 1)[])")
+        calls.append(exists)
+        return exists
+
+    monkeypatch.setattr(postgres_module, "_lock_existing_destination", create_after_first_check)
+
+    with pytest.raises(ConnectorError, match="Use the same type or a text column"):
+        _load(
+            postgres_credentials,
+            postgres_table("public", "rates"),
+            PostgresAppendPolicy(),
+            pl.DataFrame({"rates": ["{1.55}"]}),
+            "created-elsewhere",
+            schema=_RATES_SCHEMA,
+        )
+    assert calls == [False, True]
+    assert _fetchall(postgres_credentials, "SELECT * FROM public.rates") == []
+
+
+def test_postgres_nested_dates_and_floats_ignore_server_format_settings(
+    postgres_credentials,
+) -> None:
+    for table in ("format_source", "format_destination"):
+        _execute(
+            postgres_credentials,
+            f"CREATE TABLE public.{table} (stay DATERANGE, days DATE[], spot POINT)",
+        )
+    _execute(
+        postgres_credentials,
+        "INSERT INTO public.format_source VALUES "
+        "('[2024-02-03,2024-03-04)', '{2024-02-03}', '(0.1,0.30000000000000004)')",
+    )
+    _execute(postgres_credentials, "ALTER DATABASE test SET datestyle = 'SQL, DMY'")
+    _execute(postgres_credentials, "ALTER DATABASE test SET extra_float_digits = 0")
+    connector = PostgresConnector(connector_settings())
+    source = postgres_table("public", "format_source")
+    schema = source_transfer_schema(connector.inspect_object(postgres_credentials, source))
+    frame = next(
+        connector.extract(postgres_credentials, source, batch_rows=10, batch_bytes=10_000)
+    ).frame
+
+    _execute(postgres_credentials, "ALTER DATABASE test SET datestyle = 'SQL, MDY'")
+    _load(
+        postgres_credentials,
+        postgres_table("public", "format_destination"),
+        PostgresAppendPolicy(),
+        frame,
+        "format-settings",
+        schema=schema,
+    )
+
+    assert _fetchall(
+        postgres_credentials,
+        "SELECT lower(stay) = DATE '2024-02-03', upper(stay) = DATE '2024-03-04', "
+        "days[1] = DATE '2024-02-03', spot[1] = 0.30000000000000004::float8 "
+        "FROM public.format_destination",
+    ) == [(True, True, True, True)]
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value", "message"),
+    [
+        ("NUMERIC(10, 2)", "NaN", "Source column amount contains NaN"),
+        ("DATE", "infinity", "date or time value"),
+        ("TIMESTAMP", "-infinity", "date or time value"),
+        ("TIME", "24:00", "date or time value"),
+    ],
+)
+def test_postgres_extract_rejects_values_that_polars_cannot_hold(
+    postgres_credentials, column_type: LiteralString, value: str, message: str
+) -> None:
+    conn = connect(postgres_credentials, connector_settings())
+    try:
+        conn.execute(
+            sql.SQL("CREATE TABLE public.special_source (amount {})").format(sql.SQL(column_type))
+        )
+        conn.execute(
+            sql.SQL("INSERT INTO public.special_source VALUES (NULL), ({})").format(
+                sql.Literal(value)
+            )
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(ConnectorError, match=message) as raised:
+        list(
+            PostgresConnector(connector_settings()).extract(
+                postgres_credentials,
+                postgres_table("public", "special_source"),
+                batch_rows=10,
+                batch_bytes=1024,
+            )
+        )
+    assert raised.value.code == TransferErrorCode.UNSUPPORTED_TYPE
+    assert raised.value.retryable is False
 
 
 @pytest.mark.parametrize(

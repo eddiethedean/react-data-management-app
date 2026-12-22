@@ -48,6 +48,28 @@ Read namespaces and tables from `information_schema` / `pg_catalog`. Inspect col
   the original numeric schema retained for destination loading. Precision and scale are never
   reduced to fit a Polars decimal.
 
+- Types without a matching Polars type, such as `UUID`, `JSON`, `JSONB`, arrays, `INET`, ranges and
+  enums, are extracted as PostgreSQL's own text form, with ISO dates and exact floats regardless of
+  server settings. Existing destination columns parse that text; a new destination table stores it
+  as `TEXT`. Databricks destinations receive `STRING`.
+- `MONEY` is extracted as a plain decimal and staged as `NUMERIC`, so neither server's `lc_monetary`
+  can change the amount. A load into an existing `MONEY` column rolls back if any amount would
+  round. `MONEY[]` works the same way. A new destination table uses `NUMERIC` for `MONEY` and `TEXT`
+  for `MONEY[]`. `MONEY` inside a composite type or a custom range stops the run
+  with `unsupported_type`.
+- A type carried as text cannot load into an existing column whose type could silently round,
+  truncate or drop a time zone, such as `TIMESTAMPTZ[]` into `TIMESTAMP[]`. Preflight reports
+  `schema_drift`; use the same type, unbounded `NUMERIC` or a text column.
+- A domain is checked, staged and recorded in run history as the type beneath it, including its
+  precision. Composites and custom ranges are compared by their member types.
+- A run stops with `schema_drift` if a source column's type or precision changes during the scan. An
+  existing destination table is locked from validation until the load commits, so its columns
+  cannot change in between. Other sessions can still read and write it, except while removing
+  sensitive columns.
+- A run stops before destination writes with `unsupported_type` when a value has no lossless
+  equivalent: `NaN` in a `NUMERIC(p,s)` column, an infinite date or timestamp, the time `24:00`, or
+  a year outside 1 to 9999.
+
 ## Destination load
 
 - Create a uniquely named staging table per run (`dm_stage_{short_run_id}`), never a shared `temp_upload_table`.

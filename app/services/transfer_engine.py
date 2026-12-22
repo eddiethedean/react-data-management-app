@@ -32,7 +32,7 @@ from app.connectors.base import (
     SourceReader,
     TransferBatch,
 )
-from app.connectors.errors import ConnectorError, TransferErrorCode
+from app.connectors.errors import TRANSFER_FAILURES, ConnectorError, TransferErrorCode
 from app.connectors.locators import (
     DatabricksTableLocator,
     DefinitionSnapshot,
@@ -64,6 +64,7 @@ from app.services.catalogs import (
 from app.services.column_casting import (
     apply_column_type_overrides_to_schema,
     cast_batch_columns,
+    source_transfer_schema,
 )
 from app.services.guardrail_schema import project_schema_for_guardrails
 from app.services.pipeline_metadata import manifest_metadata
@@ -283,6 +284,7 @@ def _normalized_source_type(data_type: object) -> str:
         "timestamp with time zone": "timestamptz",
         "datetime(time_unit='us', time_zone='utc')": "timestamptz",
         "interval": "string",
+        "money": "string",
         "duration(time_unit='us')": "duration(time_unit='us')",
     }
     if value.startswith(("varchar(", "character varying(", "char(", "character(")):
@@ -547,7 +549,7 @@ def _abort_quietly(destination, session) -> AbortResult:
         # rollback.  None, False, and unknown connector values are all
         # treated as unresolved so callers cannot offer an unsafe retry.
         return AbortResult.UNCERTAIN
-    except Exception as exc:
+    except TRANSFER_FAILURES as exc:
         exception_type = type(exc).__name__
         log.warning(
             "Destination cleanup failed (%s)",
@@ -828,7 +830,7 @@ def execute_transfer(
     _demo_stage_pause(settings, sleeper=sleeper)
 
     started = clock()
-    schema = source_schema
+    schema = source_transfer_schema(source_schema)
     source_schema_columns: tuple[str, ...] = ()
     scanned_rows = 0
     scanned_bytes = 0
@@ -990,6 +992,7 @@ def execute_transfer(
             )
             if (
                 initial_columns != refreshed_columns
+                or source_schema.native_column_types != refreshed_schema.native_column_types
                 or source_schema.primary_key != refreshed_schema.primary_key
                 or source_schema.unique_constraints != refreshed_schema.unique_constraints
             ):
@@ -1127,7 +1130,9 @@ def execute_transfer(
             )
             return
 
-        source_manifest_schema = schema
+        extracted_schema = schema
+        # Run evidence keeps the provider's own types, not their transfer form.
+        source_manifest_schema = source_schema if source_schema.columns else schema
         original_schema = apply_column_type_overrides_to_schema(
             schema, snapshot.write_policy.column_type_overrides
         )
@@ -1158,7 +1163,7 @@ def execute_transfer(
         if diagnostic_matrix_fence is not None:
             from app.services.diagnostic_matrix_verification import verify_input
 
-            verify_input(source_manifest_schema, spool.batches(), diagnostic_matrix_fence)
+            verify_input(extracted_schema, spool.batches(), diagnostic_matrix_fence)
             if diagnostic_authorization_check is not None:
                 diagnostic_authorization_check()
 
@@ -1420,7 +1425,7 @@ def execute_transfer(
             },
         )
         _refresh_published_destination_cache(db, run, snapshot)
-    except Exception as exc:
+    except TRANSFER_FAILURES as exc:
         abort_result = None
         if session is not None:
             abort_result = _abort_quietly(destination, session)

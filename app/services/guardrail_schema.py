@@ -41,6 +41,11 @@ def project_schema_for_guardrails(schema: ObjectSchema, actions: Mapping[str, st
         sensitivity_markers=schema.sensitivity_markers,
         column_sensitivity_markers=schema.column_sensitivity_markers,
         removed_columns=tuple(sorted(set(schema.removed_columns) | removed)),
+        native_column_types=tuple(
+            (name, native_type)
+            for name, native_type in schema.native_column_types
+            if name not in actions
+        ),
         metadata_coverage=schema.metadata_coverage,
         schema_fingerprint=schema.schema_fingerprint,
         sensitivity_fingerprint=schema.sensitivity_fingerprint,

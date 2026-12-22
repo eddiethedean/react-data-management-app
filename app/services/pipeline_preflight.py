@@ -20,7 +20,10 @@ from app.connectors.locators import (
 )
 from app.domain.pipelines.guardrails import GuardrailAction
 from app.models import PipelineUpload
-from app.services.column_casting import apply_column_type_overrides_to_schema
+from app.services.column_casting import (
+    apply_column_type_overrides_to_schema,
+    source_transfer_schema,
+)
 from app.services.guardrail_schema import project_schema_for_guardrails
 
 
@@ -154,6 +157,7 @@ def read_only_pipeline_preflight(
                 "The selected source has no current schema.",
                 retryable=False,
             )
+        source_schema = source_transfer_schema(source_schema)
         source_schema = apply_column_type_overrides_to_schema(
             source_schema, snapshot.write_policy.column_type_overrides
         )

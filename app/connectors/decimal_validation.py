@@ -28,7 +28,7 @@ def decimal_shape(data_type: str) -> tuple[int, int] | None:
 
 
 def _has_unbounded_decimal_shape(data_type: str) -> bool:
-    if data_type.casefold() in {"numeric", "decimal"}:
+    if data_type.casefold() in {"numeric", "decimal", "money"}:
         return True
     match = _DECIMAL.fullmatch(data_type.casefold())
     return match is not None and (
@@ -47,6 +47,9 @@ def validate_decimal_destination_schema(
         for column in source_columns
         if (shape := decimal_shape(column.data_type)) is not None
     }
+    source_money = {
+        column.name for column in source_columns if column.data_type.casefold() == "money"
+    }
     source_unbounded_decimals = {
         column.name for column in source_columns if _has_unbounded_decimal_shape(column.data_type)
     }
@@ -62,6 +65,9 @@ def validate_decimal_destination_schema(
         if destination_type in {"numeric", "decimal"} and destination_shape is None:
             continue
         if destination_type in {"text", "character varying", "character"}:
+            continue
+        if destination_type == "money" and name in source_money:
+            # The PostgreSQL loader confirms each converted value before publication.
             continue
         raise ConnectorError(
             TransferErrorCode.SCHEMA_DRIFT,

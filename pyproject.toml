@@ -92,12 +92,13 @@ migrations = ["README.md", "script.py.mako"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q -m 'not workbench_docker and not desktop_browser'"
+addopts = "-q -m 'not workbench_docker and not databricks_docker and not desktop_browser'"
 markers = [
   "desktop_browser: Playwright Chromium desktop regression suite",
   "integration: cross-layer tests using the application and its services",
   "system: subprocess-level tests of the packaged runtime",
   "workbench_docker: Posit Workbench Docker integration (opt-in via make workbench-test)",
+  "databricks_docker: Databricks connector SQL on Spark and Delta Lake in Docker (opt-in via make databricks-docker-test)",
   "postgres: ephemeral PostgreSQL via testing.postgresql (skipped if server binaries are missing)",
   "mongodb: ephemeral MongoDB via pytest-mongo (skipped if mongod is missing)",
   "minilake: real Databricks SDK management calls against an isolated local MiniLake server",

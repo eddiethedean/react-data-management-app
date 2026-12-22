@@ -135,6 +135,110 @@ def test_preflight_feedback_explains_route_correction_before_enqueue() -> None:
     assert outcome.reference_id == "req-456"
 
 
+@pytest.mark.parametrize(
+    ("arguments", "message", "action_label"),
+    [
+        (
+            {"operation": "pipeline_csv_inspection", "reason": "Duplicate header"},
+            "must be unique",
+            "Review route",
+        ),
+        (
+            {
+                "operation": "pipeline_csv_inspection",
+                "reason": "CSV column names must not contain control characters.",
+            },
+            "control characters",
+            "Review route",
+        ),
+        (
+            {"operation": "pipeline_csv_inspection", "reason": "parse error"},
+            "could not be inspected",
+            "Review route",
+        ),
+        (
+            {"operation": "pipeline_dataset_create", "reason": "Permission denied"},
+            "cannot create a dataset",
+            "Review connection",
+        ),
+        (
+            {"operation": "pipeline_dataset_create", "reason": "Enter a valid Foundry folder RID."},
+            "valid Foundry folder RID",
+            "Review connection",
+        ),
+        (
+            {"operation": "pipeline_dataset_create", "reason": "timeout"},
+            "could not be created",
+            "Review connection",
+        ),
+        (
+            {"reason": "Record reconciliation review before retrying."},
+            "record reconciliation review",
+            "Review destination",
+        ),
+        (
+            {"reason": "Cannot store the CSV decimal without rounding."},
+            "all CSV decimal places",
+            "Review route",
+        ),
+        (
+            {"reason": "Cannot store the source decimal without rounding."},
+            "all source decimal places",
+            "Review route",
+        ),
+        (
+            {"reason": "Cannot safely store the selected decimal cast."},
+            "different cast type",
+            "Review route",
+        ),
+        ({"reason": "The writer is not enabled."}, "not enabled for writes", "Review route"),
+        ({"reason": "Unsupported provider"}, "route is not supported", "Review route"),
+        ({"reason": "A pipeline is required."}, "Select or save a pipeline", "Review route"),
+        (
+            {"reason": "Choose a destination different from the source object."},
+            "different from the source",
+            "Review route",
+        ),
+        ({"reason": "Missing credential"}, "Configure and validate", "Review connection"),
+        ({"reason": "The upload is missing."}, "Upload and inspect it again", "Review source"),
+        ({"reason": "Source not found"}, "source object is not available", "Review source"),
+        (
+            {"reason": "Destination not found"},
+            "destination object is not available",
+            "Review destination",
+        ),
+        ({"reason": "Upsert needs a unique key"}, "write policy is not valid", "Review route"),
+        ({"reason_code": "source_permission_denied"}, "cannot read", "Review connection"),
+        (
+            {"reason_code": "sensitive_data_guardrail_blocked"},
+            "table-level sensitivity marking",
+            "Review source",
+        ),
+        ({"reason_code": "source_limit_exceeded"}, "source limit", "Review source"),
+        ({"reason_code": "run_timeout"}, "exceeded its time limit", "Review source"),
+        (
+            {"reason_code": "destination_permission_denied"},
+            "cannot prepare the selected write target",
+            "Review connection",
+        ),
+        ({"reason_code": "invalid_upsert_key"}, "no longer matches", "Review route"),
+        ({"reason_code": "destination_schema_incompatible"}, "not compatible", "Review route"),
+        ({"reason_code": "destination_precision"}, "precision and scale", "Review destination"),
+        ({"reason_code": "unsupported_conversion"}, "cannot be transferred safely", "Review route"),
+        ({}, "route is not ready to run", "Review route"),
+    ],
+)
+def test_preflight_feedback_gives_guidance_for_each_reason(
+    arguments, message: str, action_label: str
+) -> None:
+    outcome = preflight_failure(**arguments, reference_id="preflight-ref")
+
+    assert outcome.code == FeedbackCode.PIPELINE_PREFLIGHT_INVALID
+    assert message in outcome.message
+    assert outcome.action_label == action_label
+    assert outcome.reference_id == "preflight-ref"
+
+
 def test_dataset_creation_feedback_warns_when_connection_changes_mid_request() -> None:
     outcome = preflight_failure(
         reason=(

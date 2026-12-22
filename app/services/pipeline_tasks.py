@@ -19,6 +19,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
+from app.connectors.errors import TRANSFER_FAILURES
 from app.connectors.registry import ConnectorRegistry
 from app.infrastructure.persistence.database import (
     clone_session_factory,
@@ -676,7 +677,7 @@ def process_pipeline_run_background(
                         )
         finally:
             current_lock.release()
-    except Exception:
+    except TRANSFER_FAILURES:
         # Background task failures happen after the response has been sent;
         # the durable run row and event feed contain the operator-visible state.
         log_background_exception(
@@ -726,7 +727,7 @@ def process_pending_pipeline_run_background(
                                 stop_event=stop_event,
                                 session_factory=factory,
                             )
-            except Exception:
+            except TRANSFER_FAILURES:
                 log_background_exception(
                     log, "Background pipeline recovery cycle failed", runtime.sessions
                 )
@@ -794,7 +795,7 @@ def process_pending_diagnostic_run_background(runtime: ExecutionRuntime) -> bool
             from app.services.live_diagnostics import process_pending_diagnostic_runs
 
             return process_pending_diagnostic_runs(runtime)
-    except Exception:
+    except TRANSFER_FAILURES:
         log_background_exception(
             log, "Background diagnostic recovery cycle failed", runtime.sessions
         )

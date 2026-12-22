@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import platform
+import sys
 import tempfile
 from pathlib import Path
 
@@ -13,6 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / ".cache" / "databricks-tools"
 WIREMOCK_VERSION = "3.13.2"
 TOXIPROXY_VERSION = "2.12.0"
+DELTA_VERSION = "4.0.0"
+DELTA_JARS = {
+    "delta-spark_2.13": "538511702aae0ef6973a6a70af3d4543c9009f8edbed786a00737e2d3cd7f04e",
+    "delta-storage": "9bdb9fb450f1e119eba53feb427f331b0d09072d26485b8273883ad72c9a2e1d",
+}
 TOXIPROXY_HASHES = {
     ("Darwin", "arm64"): "aa299966b52f16a8594f1cd0d1e9049dc2e8fe2c04a90c19860e2719b2b95d15",
     ("Darwin", "amd64"): "9625bba4bd96117eedae49f982aba4c2f462b268dd406c9ff18186f9b1ef8afe",
@@ -42,6 +48,18 @@ def fetch(url: str, destination: Path, checksum: str, *, executable: bool = Fals
             temporary.unlink(missing_ok=True)
 
 
+def fetch_delta() -> None:
+    TOOLS.mkdir(parents=True, exist_ok=True)
+    for artifact, checksum in DELTA_JARS.items():
+        jar = f"{artifact}-{DELTA_VERSION}.jar"
+        fetch(
+            f"https://repo.maven.apache.org/maven2/io/delta/{artifact}/{DELTA_VERSION}/{jar}",
+            TOOLS / jar,
+            checksum,
+        )
+    print(f"Databricks Docker test jars ready: Delta Lake {DELTA_VERSION}")
+
+
 def main() -> None:
     machine = platform.machine().lower()
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
@@ -69,4 +87,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--delta"]:
+        fetch_delta()
+    else:
+        main()

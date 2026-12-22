@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.connectors.errors import ConnectorError, TransferErrorCode
+from app.connectors.errors import TRANSFER_FAILURES, ConnectorError, TransferErrorCode
 from app.connectors.locators import DatabricksTableLocator, parse_snapshot
 from app.connectors.registry import (
     connection_tester_for,
@@ -589,7 +589,7 @@ def process_one(
     except RunConflictError:
         db.rollback()
         log.warning("pipeline worker stopped after losing its lease", extra={"run_id": run_id})
-    except Exception as exc:
+    except TRANSFER_FAILURES as exc:
         exception_type = type(exc).__name__
         log.error(
             "pipeline run %s failed unexpectedly (%s)",

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, LiteralString, cast
 from unittest.mock import Mock
 
 import polars as pl
@@ -37,10 +37,14 @@ from app.connectors.locators import (
     WritePolicy,
     postgres_table,
 )
+from app.connectors.postgres import PostgresConnector
+from app.connectors.postgres import connect as connect_postgres
+from app.domain.feedback import DataImpact
 from app.domain.pipelines.guardrails import GuardrailAction
 from app.models import PipelineRun
 from app.services import transfer_engine
 from app.services.pipeline_preflight import project_guardrail_schema, read_only_pipeline_preflight
+from tests.postgres_support import connector_settings
 
 
 @pytest.mark.parametrize(
@@ -433,6 +437,190 @@ def test_missing_abort_result_is_treated_as_uncertain() -> None:
             return None
 
     assert transfer_engine._abort_quietly(LegacyDestination(), object()) == AbortResult.UNCERTAIN
+
+
+def test_run_history_keeps_native_postgres_source_types(monkeypatch) -> None:
+    class NativeSource(_Source):
+        def inspect_object(self, credentials: Credentials, locator: Locator) -> ObjectSchema:
+            return ObjectSchema(
+                locator=locator,
+                columns=(
+                    ColumnSchema(name="id", data_type="uuid"),
+                    ColumnSchema(name="price", data_type="money"),
+                ),
+            )
+
+        def extract(
+            self, credentials: Credentials, locator: Locator, *, batch_rows: int, batch_bytes: int
+        ) -> Iterator[TransferBatch]:
+            frame = pl.DataFrame({"id": ["6f1c1f0e"], "price": ["1.50"]})
+            yield TransferBatch(frame, 1, int(frame.estimated_size()), 1)
+
+    class CapturingDestination(_Destination):
+        prepared: ObjectSchema | None = None
+
+        def prepare_destination(
+            self,
+            credentials: Credentials,
+            locator: Locator,
+            schema: ObjectSchema,
+            write_policy: WritePolicy,
+            *,
+            run_id: str,
+        ) -> LoadSession:
+            self.prepared = schema
+            return LoadSession(locator=locator, write_policy=write_policy, columns=("id", "price"))
+
+    destination = CapturingDestination()
+    completed: dict[str, Any] = {}
+    monkeypatch.setattr(transfer_engine, "route_allowed", lambda *_args: True)
+    monkeypatch.setattr(transfer_engine, "writer_enabled", lambda provider, **kwargs: True)
+    for name in (
+        "heartbeat",
+        "transition",
+        "add_counters",
+        "append_event",
+        "record_guardrail_review",
+    ):
+        monkeypatch.setattr(transfer_engine.pipeline_runs, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        transfer_engine.pipeline_runs,
+        "complete_run",
+        lambda *args, **kwargs: completed.update(kwargs),
+    )
+    transfer_engine.execute_transfer(
+        Mock(),
+        run=_run("native-types"),
+        lease_token="lease",
+        snapshot=_snapshot_with_policy(PostgresAppendPolicy()).model_copy(
+            update={"source_provider": "postgres", "source": postgres_table("ops", "events")}
+        ),
+        source_credentials={},
+        destination_credentials={},
+        settings=_settings(
+            is_demo_mode=True,
+            app_env="test",
+            pipeline_lease_seconds=120,
+            pipeline_batch_rows=100,
+            pipeline_batch_target_bytes=1_048_576,
+            pipeline_max_run_seconds=60,
+            pipeline_max_source_bytes=1_048_576,
+            pipeline_max_spool_bytes=1_048_576,
+        ),
+        cancel_requested=lambda: False,
+        source_resolver=lambda _provider: NativeSource(),
+        destination_resolver=lambda _provider: destination,
+    )
+
+    def types(columns) -> list[str]:
+        return [column["data_type"] for column in columns]
+
+    assert types(completed["source_manifest"]["schema"]["columns"]) == ["uuid", "money"]
+    assert destination.prepared is not None
+    assert [column.data_type for column in destination.prepared.columns] == ["text", "money"]
+
+
+@pytest.mark.postgres
+def test_source_array_precision_change_during_the_scan_stops_the_run(
+    postgres_credentials, monkeypatch
+) -> None:
+    def execute(statement: LiteralString) -> list[tuple[Any, ...]]:
+        with connect_postgres(postgres_credentials, connector_settings()) as conn:
+            cursor = conn.execute(statement)
+            return cursor.fetchall() if cursor.description else []
+
+    execute("CREATE TABLE public.rates_source (rates NUMERIC(10, 1)[])")
+    execute("CREATE TABLE public.events (rates NUMERIC(10, 1)[])")
+
+    class WidenedSource(PostgresConnector):
+        def extract(self, *args, **kwargs) -> Iterator[TransferBatch]:
+            execute("ALTER TABLE public.rates_source ALTER COLUMN rates TYPE NUMERIC(10, 2)[]")
+            execute("INSERT INTO public.rates_source VALUES ('{1.55}')")
+            return super().extract(*args, **kwargs)
+
+    monkeypatch.setattr(transfer_engine, "route_allowed", lambda *_args: True)
+    monkeypatch.setattr(transfer_engine, "writer_enabled", lambda provider, **kwargs: True)
+    for name in ("heartbeat", "transition", "add_counters", "append_event", "complete_run"):
+        monkeypatch.setattr(transfer_engine.pipeline_runs, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        transfer_engine.pipeline_runs, "record_guardrail_review", lambda *args, **kwargs: None
+    )
+
+    with pytest.raises(ConnectorError, match="schema changed during the scan") as raised:
+        transfer_engine.execute_transfer(
+            Mock(),
+            run=_run("6f1c1f0e-7f0a-4c55-9d8c-0a1b2c3d4e5f"),
+            lease_token="lease",
+            snapshot=_snapshot_with_policy(PostgresAppendPolicy()).model_copy(
+                update={
+                    "source_provider": "postgres",
+                    "source": postgres_table("public", "rates_source"),
+                }
+            ),
+            source_credentials=postgres_credentials,
+            destination_credentials=postgres_credentials,
+            settings=_settings(
+                is_demo_mode=True,
+                app_env="test",
+                pipeline_lease_seconds=120,
+                pipeline_batch_rows=100,
+                pipeline_batch_target_bytes=1_048_576,
+                pipeline_max_run_seconds=60,
+                pipeline_max_source_bytes=1_048_576,
+                pipeline_max_spool_bytes=1_048_576,
+            ),
+            cancel_requested=lambda: False,
+            source_resolver=lambda _provider: WidenedSource(connector_settings()),
+            destination_resolver=lambda _provider: PostgresConnector(connector_settings()),
+        )
+
+    assert raised.value.code == TransferErrorCode.SCHEMA_DRIFT
+    assert execute("SELECT rates FROM public.events") == []
+
+
+def test_polars_panic_rolls_back_the_open_destination(monkeypatch) -> None:
+    class PanickingDestination(_Destination):
+        def write_batch(self, load_session: LoadSession, batch: TransferBatch) -> BatchWriteResult:
+            # Polars panics do not inherit from Exception.
+            raise cast(Any, pl.exceptions.PanicException)("synthetic panic")
+
+    destination = PanickingDestination()
+    monkeypatch.setattr(transfer_engine, "route_allowed", lambda *_args: True)
+    monkeypatch.setattr(transfer_engine, "writer_enabled", lambda provider, **kwargs: True)
+    for name in (
+        "heartbeat",
+        "transition",
+        "add_counters",
+        "append_event",
+        "record_guardrail_review",
+    ):
+        monkeypatch.setattr(transfer_engine.pipeline_runs, name, lambda *args, **kwargs: None)
+
+    with pytest.raises(ConnectorError) as raised:
+        transfer_engine.execute_transfer(
+            Mock(),
+            run=_run("panic-run"),
+            lease_token="lease",
+            snapshot=_snapshot_with_policy(PostgresAppendPolicy()),
+            source_credentials={},
+            destination_credentials={},
+            settings=_settings(
+                is_demo_mode=True,
+                app_env="test",
+                pipeline_lease_seconds=120,
+                pipeline_batch_rows=100,
+                pipeline_batch_target_bytes=1_048_576,
+                pipeline_max_run_seconds=60,
+                pipeline_max_source_bytes=1_048_576,
+                pipeline_max_spool_bytes=1_048_576,
+            ),
+            cancel_requested=lambda: False,
+            source_resolver=lambda _provider: _Source(),
+            destination_resolver=lambda _provider: destination,
+        )
+
+    assert destination.aborted
+    assert raised.value.data_impact == DataImpact.ROLLED_BACK
 
 
 def test_failure_after_destination_commit_requires_reconciliation(monkeypatch) -> None:

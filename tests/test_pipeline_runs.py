@@ -11,10 +11,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock
 from uuid import uuid4
 
+import polars as pl
 import pytest
 from sqlalchemy import select
 
@@ -164,7 +165,15 @@ def test_worker_blocks_later_page_foundry_pii_before_extract_or_destination_writ
         assert destination_write_calls == []
 
 
-def test_worker_unexpected_failures_do_not_log_exception_values(access_app, caplog, monkeypatch):
+def _polars_panic(marker: str) -> BaseException:
+    # Polars panics do not inherit from Exception.
+    return cast(BaseException, cast(Any, pl.exceptions.PanicException)(marker))
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, _polars_panic], ids=["exception", "panic"])
+def test_worker_unexpected_failures_do_not_log_exception_values(
+    access_app, caplog, monkeypatch, failure
+):
     from app import worker
 
     marker = "AUDIT_SYNTHETIC_PRIVATE_CELL"
@@ -183,7 +192,7 @@ def test_worker_unexpected_failures_do_not_log_exception_values(access_app, capl
     monkeypatch.setattr(
         worker,
         "execute_transfer",
-        Mock(side_effect=RuntimeError(marker)),
+        Mock(side_effect=failure(marker)),
     )
     monkeypatch.setattr(worker, "parse_snapshot", Mock(return_value=Mock()))
     with caplog.at_level(logging.ERROR, logger="app.worker"):
@@ -196,11 +205,13 @@ def test_worker_unexpected_failures_do_not_log_exception_values(access_app, capl
             )
 
     assert marker not in caplog.text
-    assert "RuntimeError" in caplog.text
-    assert any(getattr(record, "exception_type", "") == "RuntimeError" for record in caplog.records)
+    exception_type = type(failure(marker)).__name__
+    assert exception_type in caplog.text
+    assert any(getattr(record, "exception_type", "") == exception_type for record in caplog.records)
     with SessionLocal() as db:
         failed = db.get(PipelineRun, run_id)
         assert failed is not None
+        assert failed.status == PipelineRunStatus.FAILED.value
         assert failed.error_summary == "The transfer failed unexpectedly."
 
 

@@ -9,6 +9,17 @@
 
 ### Fixed
 
+- Transfer PostgreSQL source tables with `UUID`, `JSON`, `JSONB`, array, network, range, enum and
+  `MONEY` columns instead of failing the run.
+- Reject a PostgreSQL load that would silently round, truncate or drop the time zone of array, range
+  or JSON values in an existing column.
+- Stop a run with a clear message when a PostgreSQL source holds `NaN` in a fixed-precision column
+  or a date or time that cannot be transferred, and keep the background worker running when Polars
+  panics.
+- Transfer binary columns to Databricks. They were sent as integer arrays, which a `BINARY` column
+  rejects.
+- Record the run ID in Delta history when publishing through a warehouse that is not serverless, so
+  an uncertain publication can be confirmed. The history entry previously held a literal `?`.
 - Keep the sign-in password field flexible while sizing the visibility button to its label.
 - Preserve the signed-out color theme on reload and show a retry when Account fails to load.
 - Show each run's saved source and destination, keep Audit log actions visible at desktop widths,

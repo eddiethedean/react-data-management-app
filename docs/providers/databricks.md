@@ -228,6 +228,24 @@ omit metadata needed to establish Unity Catalog compatibility; that case must re
 Existing SQL adapter tests and the live acceptance probes remain necessary. Passing emulator tests
 does not enable startup or writer rollout gates.
 
+### Spark and Delta Lake in Docker
+
+Databricks does not publish a Docker image of a workspace or SQL warehouse.
+`make databricks-docker-test` runs the connector's SQL on the closest open-source equivalent: the
+pinned `apache/spark` 4.0.1 image with checksum-pinned Delta Lake 4.0.0. It needs Docker and
+PostgreSQL server binaries, and runs in CI as the `databricks-docker` job. `make check` does not
+include it.
+
+The test copies a PostgreSQL table with 18 column types through create, append, and replace, reads
+every value back, and confirms each publication from its Delta history marker. Parameters use the
+types and text produced by the installed Databricks SQL connector.
+
+Only the SQL engine is real. A small HTTP server in the container replaces the connection, so the
+test does **not** cover the Thrift protocol, TLS, PAT authentication, permissions, or serverless
+publication. Open-source Spark has no `information_schema`; the server supplies those relations from
+the Spark catalog, always without tags. Databricks SQL can also differ from open-source Spark. The
+live acceptance probes remain necessary, and a passing run does not enable any rollout gate.
+
 ### HTTP, PAT, network faults, and PostgreSQL concurrency
 
 `make databricks-tools` downloads WireMock 3.13.2 and Toxiproxy 2.12.0 into the ignored
