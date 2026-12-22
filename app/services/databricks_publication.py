@@ -162,6 +162,14 @@ def record_publication_event(
     return record
 
 
+_RECOVERABLE_STATES = (
+    "preparing",
+    "staging",
+    "committed",
+    "cleanup_pending",
+    "publishing",
+    "uncertain",
+)
 RELEASABLE_STATES = frozenset({"uncertain", "cleanup_pending", "cleanup_required"})
 _TERMINAL_RUN_STATUSES = (
     PipelineRunStatus.BLOCKED.value,
@@ -273,31 +281,28 @@ def process_pending_publication_recovery(
     from app.services.secrets import SecretStorageError, decrypt_user_credentials_for_run
 
     now = utcnow()
-    with session_factory() as db:
-        candidate = db.execute(
-            select(DatabricksPublication.run_id)
-            .join(PipelineRun, PipelineRun.id == DatabricksPublication.run_id)
-            .where(
-                DatabricksPublication.state.in_(
-                    (
-                        "preparing",
-                        "staging",
-                        "committed",
-                        "cleanup_pending",
-                        "publishing",
-                        "uncertain",
-                    )
-                ),
-                or_(
-                    DatabricksPublication.recovery_expires_at.is_(None),
-                    DatabricksPublication.recovery_expires_at <= now,
-                ),
+    recoverable = (
+        DatabricksPublication.state.in_(_RECOVERABLE_STATES),
+        or_(
+            DatabricksPublication.recovery_expires_at.is_(None),
+            DatabricksPublication.recovery_expires_at <= now,
+        ),
+        DatabricksPublication.run_id.in_(
+            select(PipelineRun.id).where(
                 or_(
                     PipelineRun.status.in_(_TERMINAL_RUN_STATUSES),
                     PipelineRun.lease_expires_at.is_(None),
                     PipelineRun.lease_expires_at <= now,
-                ),
+                )
             )
+        ),
+    )
+    with session_factory() as db:
+        candidate = db.execute(
+            select(DatabricksPublication.run_id)
+            # On PostgreSQL the join also locks the run row, so a worker cannot renew it here.
+            .join(PipelineRun, PipelineRun.id == DatabricksPublication.run_id)
+            .where(*recoverable)
             .order_by(DatabricksPublication.updated_at)
             .with_for_update(skip_locked=True)
             .limit(1)
@@ -307,17 +312,13 @@ def process_pending_publication_recovery(
         token = secrets.token_hex(32)
         claimed = db.execute(
             update(DatabricksPublication)
-            .where(
-                DatabricksPublication.run_id == candidate,
-                or_(
-                    DatabricksPublication.recovery_expires_at.is_(None),
-                    DatabricksPublication.recovery_expires_at <= now,
-                ),
-            )
+            # SQLite does not lock the row it selected, so an operator can release it first.
+            .where(DatabricksPublication.run_id == candidate, *recoverable)
             .values(
                 recovery_token=token,
                 recovery_expires_at=now + timedelta(seconds=60),
             )
+            .execution_options(synchronize_session=False)
         )
         if int(getattr(claimed, "rowcount", 0) or 0) != 1:
             db.rollback()

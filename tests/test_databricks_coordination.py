@@ -4,6 +4,7 @@ import json
 import sys
 from collections.abc import Callable
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -24,7 +25,7 @@ from app.models import (
     UserSecret,
     utcnow,
 )
-from app.services import secrets
+from app.services import databricks_publication, secrets
 from app.services.databricks_compute import (
     cancel_compute_observation,
     claim_due_attempt,
@@ -1533,6 +1534,38 @@ def test_stale_cleanup_result_cannot_overwrite_another_recovery_owner(
         assert saved.active_target_key == saved.target_key
         assert saved.recovery_token == "replacement-recovery-owner"
         assert saved.last_error_code == "newer-review-required"
+
+
+def test_recovery_cannot_claim_a_target_released_after_it_was_selected(
+    access_app, make_user, monkeypatch
+) -> None:
+    settings = _enabled_databricks_settings()
+    owner = make_user("dbx.release-claim@example.gov")
+    with SessionLocal() as db:
+        credentials = _saved_databricks_credentials(db, settings, owner)
+        run_id = _create_recovery_candidate(
+            db,
+            owner=owner,
+            generation=credentials["connection_generation"],
+            state="cleanup_pending",
+        )
+
+    def release_then_issue_token(_size: int) -> str:
+        # Recovery creates its token between selecting the row and claiming it.
+        with SessionLocal() as db:
+            release_publication_target(db, run_id=run_id, actor=None)
+        return "f" * 64
+
+    monkeypatch.setattr(
+        databricks_publication, "secrets", SimpleNamespace(token_hex=release_then_issue_token)
+    )
+    probe = _RecoveryProbe()
+    assert not _recover_publication(settings, probe)
+    assert (probe.reconciled, probe.cleaned) == ([], [])
+    with SessionLocal() as db:
+        saved = db.get(DatabricksPublication, run_id)
+        assert saved is not None
+        assert (saved.state, saved.recovery_token) == ("released", None)
 
 
 @pytest.mark.parametrize("access_app", ["sqlite", "postgres"], indirect=True)
