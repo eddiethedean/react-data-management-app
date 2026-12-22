@@ -55,10 +55,13 @@ Read namespaces and tables from `information_schema` / `pg_catalog`. Inspect col
 - `MONEY` is extracted as a plain decimal and staged as `NUMERIC`, so neither server's `lc_monetary`
   can change the amount. A load into an existing `MONEY` column rolls back if any amount would
   round. `MONEY[]` works the same way. A new destination table uses `NUMERIC` for `MONEY` and `TEXT`
-  for `MONEY[]`. `MONEY` inside a composite type stops the run with `unsupported_type`.
+  for `MONEY[]`. `MONEY` inside a composite type or a custom range stops the run
+  with `unsupported_type`.
 - A type carried as text cannot load into an existing column whose type could silently round,
   truncate or drop a time zone, such as `TIMESTAMPTZ[]` into `TIMESTAMP[]`. Preflight reports
   `schema_drift`; use the same type, unbounded `NUMERIC` or a text column.
+- A domain is checked, staged and recorded in run history as the type beneath it, including its
+  precision. Composites and custom ranges are compared by their member types.
 - A run stops before destination writes with `unsupported_type` when a value has no lossless
   equivalent: `NaN` in a `NUMERIC(p,s)` column, an infinite date or timestamp, the time `24:00`, or
   a year outside 1 to 9999.

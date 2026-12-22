@@ -371,6 +371,24 @@ def _transfer(credentials, source: str, destination: str, policy, run_id: str):
     return _load(credentials, target, policy, frame, run_id, schema=schema)
 
 
+_WRAPPED_TYPES: tuple[LiteralString, ...] = (
+    "CREATE DOMAIN public.tenth AS NUMERIC(10, 1)",
+    "CREATE DOMAIN public.nested_tenth AS public.tenth",
+    "CREATE DOMAIN public.tenths AS NUMERIC(10, 1)[]",
+    "CREATE DOMAIN public.nested_tenths AS public.tenths",
+    "CREATE DOMAIN public.local_times AS TIMESTAMP[]",
+    "CREATE DOMAIN public.local_time AS TIMESTAMP",
+    "CREATE DOMAIN public.nested_local_time AS public.local_time",
+    "CREATE DOMAIN public.zoned_times AS TIMESTAMPTZ[]",
+    "CREATE TYPE public.precise_quote AS (amount NUMERIC(10, 2))",
+    "CREATE TYPE public.rounded_quote AS (amount NUMERIC(10, 1))",
+    "CREATE TYPE public.open_quote AS (amount NUMERIC)",
+    "CREATE DOMAIN public.hundredth AS NUMERIC(10, 2)",
+    "CREATE TYPE public.precise_range AS RANGE (subtype = public.hundredth)",
+    "CREATE TYPE public.rounded_range AS RANGE (subtype = public.tenth)",
+)
+
+
 def _use_monetary_locale(credentials, locale: LiteralString) -> None:
     try:
         _execute(credentials, f"ALTER DATABASE test SET lc_monetary = '{locale}'")
@@ -452,11 +470,86 @@ def test_postgres_money_rejects_a_destination_locale_that_would_round(
     assert raised.value.code == TransferErrorCode.SCHEMA_DRIFT
 
 
-@pytest.mark.parametrize("column_type", ["public.quote", "public.quote[]"])
+@pytest.mark.parametrize(
+    ("source_types", "destination_types"),
+    [
+        (("MONEY", "MONEY[]"), ("public.price", "public.prices")),
+        (("public.price", "public.prices"), ("MONEY", "MONEY[]")),
+        (("public.nested_price", "public.price[]"), ("public.nested_price", "public.price[]")),
+        (("public.nested_price", "public.nested_prices"), ("MONEY", "public.nested_prices")),
+    ],
+)
+def test_postgres_money_domains_are_exact_with_a_decimal_comma_locale(
+    postgres_credentials,
+    source_types: tuple[LiteralString, LiteralString],
+    destination_types: tuple[LiteralString, LiteralString],
+) -> None:
+    definitions: tuple[LiteralString, ...] = (
+        "CREATE DOMAIN public.price AS MONEY",
+        "CREATE DOMAIN public.nested_price AS public.price",
+        "CREATE DOMAIN public.prices AS MONEY[]",
+        "CREATE DOMAIN public.nested_prices AS public.prices",
+        f"CREATE TABLE public.money_source (price {source_types[0]}, tiers {source_types[1]})",
+        "INSERT INTO public.money_source VALUES (1234.5::money, ARRAY[1234.5::money, NULL])",
+        f"CREATE TABLE public.money_destination "
+        f"(price {destination_types[0]}, tiers {destination_types[1]})",
+    )
+    for definition in definitions:
+        _execute(postgres_credentials, definition)
+    _use_monetary_locale(postgres_credentials, "de_DE.UTF-8")
+
+    _transfer(
+        postgres_credentials,
+        "money_source",
+        "money_destination",
+        PostgresAppendPolicy(),
+        "money-domain",
+    )
+
+    assert _fetchall(
+        postgres_credentials,
+        "SELECT price::numeric, tiers::numeric[] FROM public.money_destination",
+    ) == [(Decimal("1234.50"), [Decimal("1234.50"), None])]
+
+
+@pytest.mark.parametrize(
+    ("source_type", "destination_type", "value"),
+    [
+        ("NUMERIC(10, 2)", "public.nested_tenth", "1.55"),
+        ("TIMESTAMPTZ", "public.nested_local_time", "2024-01-01 10:00+05"),
+    ],
+)
+def test_postgres_scalar_values_cannot_change_in_a_domain_over_a_domain(
+    postgres_credentials,
+    source_type: LiteralString,
+    destination_type: LiteralString,
+    value: LiteralString,
+) -> None:
+    for definition in _WRAPPED_TYPES:
+        _execute(postgres_credentials, definition)
+    _execute(postgres_credentials, f"CREATE TABLE public.typed_source (value {source_type})")
+    _execute(postgres_credentials, f"INSERT INTO public.typed_source VALUES ('{value}')")
+    _execute(
+        postgres_credentials, f"CREATE TABLE public.typed_destination (value {destination_type})"
+    )
+
+    with pytest.raises(ConnectorError) as raised:
+        _transfer(
+            postgres_credentials,
+            "typed_source",
+            "typed_destination",
+            PostgresAppendPolicy(),
+            "nested-domain",
+        )
+    assert raised.value.code == TransferErrorCode.SCHEMA_DRIFT
+
+
+@pytest.mark.parametrize("column_type", ["public.quote", "public.quote[]", "public.price_range"])
 def test_postgres_rejects_money_nested_in_other_types(
     postgres_credentials, column_type: LiteralString
 ) -> None:
     _execute(postgres_credentials, "CREATE TYPE public.quote AS (label TEXT, price MONEY)")
+    _execute(postgres_credentials, "CREATE TYPE public.price_range AS RANGE (subtype = MONEY)")
     _execute(postgres_credentials, f"CREATE TABLE public.nested_money (quote {column_type})")
 
     with pytest.raises(ConnectorError, match="cannot be transferred safely: quote") as raised:
@@ -484,6 +577,22 @@ def test_postgres_rejects_money_nested_in_other_types(
         ("TIMESTAMPTZ(3)[]", "TIMESTAMPTZ[]", "{2024-01-01 10:00+05}", True),
         ("INTEGER[]", "BIGINT[]", "{1}", True),
         ("NUMERIC(10, 2)[]", "TEXT", "{1.55}", True),
+        # Domains, and domains over domains, behave as the types beneath them.
+        ("NUMERIC(10, 2)[]", "public.tenths", "{1.55}", False),
+        ("NUMERIC(10, 2)[]", "public.nested_tenths", "{1.55}", False),
+        ("NUMERIC(10, 2)[]", "public.tenth[]", "{1.55}", False),
+        ("TIMESTAMPTZ[]", "public.local_times", "{2024-01-01 10:00+05}", False),
+        ("public.tenths", "public.nested_tenths", "{1.5}", True),
+        ("public.tenths", "NUMERIC(10, 1)[]", "{1.5}", True),
+        ("public.zoned_times", "public.zoned_times", "{2024-01-01 10:00+05}", True),
+        # Composites and custom ranges are compared by their members.
+        ("public.precise_quote", "public.rounded_quote", "(1.55)", False),
+        ("public.rounded_quote", "public.precise_quote", "(1.5)", False),
+        ("public.precise_quote", "public.precise_quote", "(1.55)", True),
+        ("public.precise_quote", "public.open_quote", "(1.55)", True),
+        ("public.precise_range", "public.rounded_range", "[1.55,2.55)", False),
+        ("public.precise_range", "public.precise_range", "[1.55,2.55)", True),
+        ("TSRANGE", "DATERANGE", '["2024-01-01 10:00","2024-01-02 10:00")', False),
     ],
 )
 def test_postgres_text_carried_values_cannot_change_in_an_existing_column(
@@ -493,6 +602,8 @@ def test_postgres_text_carried_values_cannot_change_in_an_existing_column(
     value: str,
     allowed: bool,
 ) -> None:
+    for definition in _WRAPPED_TYPES:
+        _execute(postgres_credentials, definition)
     _execute(postgres_credentials, f"CREATE TABLE public.typed_source (value {source_type})")
     _execute(
         postgres_credentials, f"CREATE TABLE public.typed_destination (value {destination_type})"

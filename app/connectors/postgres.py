@@ -637,17 +637,19 @@ class PostgresConnector(DiagnosticScratchCleaner):
                     """,
                     (locator.schema_name, locator.table),
                 )
+                source_rows = cursor.fetchall()
+                exact_types = _exact_column_types(cursor, locator) if source_rows else {}
                 columns = tuple(
                     ColumnSchema(
                         name=row[0],
                         data_type=(
                             f"Decimal(precision={row[3]}, scale={row[4]})"
                             if row[1] in {"numeric", "decimal"} and row[3] is not None
-                            else row[1]
+                            else _resolve_nested_domain(row[1], exact_types[row[0]])
                         ),
                         nullable=row[2] == "YES",
                     )
-                    for row in cursor.fetchall()
+                    for row in source_rows
                 )
                 if not columns:
                     raise ConnectorError(
@@ -659,14 +661,10 @@ class PostgresConnector(DiagnosticScratchCleaner):
                     if column.data_type != "text"
                     and postgres_transfer_type(column.data_type) == "text"
                 }
-                native_column_types = (
-                    tuple(
-                        (name, native_type)
-                        for name, native_type in _exact_column_types(cursor, locator).items()
-                        if name in text_columns
-                    )
-                    if text_columns
-                    else ()
+                native_column_types = tuple(
+                    (name, exact_type)
+                    for name, exact_type in exact_types.items()
+                    if name in text_columns
                 )
                 cursor.execute(
                     """
@@ -899,6 +897,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
                     (locator.schema_name, locator.table),
                 )
                 destination_rows = cursor.fetchall()
+                destination_types = _column_data_types(cursor, locator)
                 source_names = {column.name for column in source_schema.columns}
                 for row in destination_rows:
                     if row[0] in source_names and row[9]:
@@ -939,11 +938,7 @@ class PostgresConnector(DiagnosticScratchCleaner):
             destination_columns = tuple(
                 ColumnSchema(
                     name=str(row[0]),
-                    data_type=(
-                        f"Decimal(precision={row[3]}, scale={row[4]})"
-                        if row[1] in {"numeric", "decimal"} and row[3] is not None
-                        else str(row[1])
-                    ),
+                    data_type=destination_types[str(row[0])],
                     nullable=row[2] == "YES",
                 )
                 for row in destination_rows
@@ -1364,15 +1359,10 @@ class PostgresConnector(DiagnosticScratchCleaner):
                                 sql.Identifier(locator.schema_name, locator.table), col_defs
                             )
                         )
-                    cursor.execute(
-                        "SELECT column_name, data_type FROM information_schema.columns "
-                        "WHERE table_schema = %s AND table_name = %s "
-                        "AND column_name = ANY(%s)",
-                        (locator.schema_name, locator.table, columns),
-                    )
                     destination_types = {
-                        str(column_name): str(data_type)
-                        for column_name, data_type in cursor.fetchall()
+                        name: data_type
+                        for name, data_type in _column_data_types(cursor, locator).items()
+                        if name in columns
                     }
                     integer_float_targets = {
                         column_name: float_type
@@ -2038,37 +2028,25 @@ def _validate_existing_decimal_columns(
         for column in schema.columns
     ):
         return
-    cursor.execute(
-        """
-        SELECT column_name, data_type, numeric_precision, numeric_scale
-        FROM information_schema.columns
-        WHERE table_schema = %s AND table_name = %s
-        """,
-        (locator.schema_name, locator.table),
-    )
-    rows = cursor.fetchall()
-    if not rows:
-        return
     destination_columns = tuple(
-        ColumnSchema(
-            name=name,
-            data_type=(
-                f"Decimal(precision={precision}, scale={scale if scale is not None else 0})"
-                if data_type.casefold() in {"numeric", "decimal"} and precision is not None
-                else data_type
-            ),
-        )
-        for name, data_type, precision, scale in rows
+        ColumnSchema(name=name, data_type=data_type)
+        for name, data_type in _column_data_types(cursor, locator).items()
     )
+    if not destination_columns:
+        return
     validate_decimal_destination_schema(schema.columns, destination_columns)
 
 
 def _exact_column_types(cursor, locator: PostgresTableLocator) -> dict[str, str]:
-    """Return full column types, including array elements and type modifiers."""
+    """Return full column types with domains replaced by the types beneath them.
+
+    Array elements and type modifiers are kept. Composites and custom ranges also list their
+    member types, as in ``quote<text, numeric(10,2)>``.
+    """
 
     cursor.execute(
         """
-        SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+        SELECT a.attname, a.atttypid, a.atttypmod
         FROM pg_attribute a
         JOIN pg_class c ON c.oid = a.attrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -2077,13 +2055,114 @@ def _exact_column_types(cursor, locator: PostgresTableLocator) -> dict[str, str]
         """,
         (locator.schema_name, locator.table),
     )
-    return {str(name): str(data_type) for name, data_type in cursor.fetchall()}
+    known: dict[tuple[int, int], str] = {}
+    return {
+        str(name): _resolve_type(cursor, type_oid, modifier, known)
+        for name, type_oid, modifier in cursor.fetchall()
+    }
 
 
+def _resolve_type(cursor, type_oid: int, modifier: int, known: dict[tuple[int, int], str]) -> str:
+    """Describe one type for ``_exact_column_types``."""
+
+    if (type_oid, modifier) in known:
+        return known[type_oid, modifier]
+    cursor.execute(
+        """
+        SELECT format_type(t.oid, %s), t.typtype::text, t.typbasetype, t.typtypmod, t.typrelid,
+               CASE WHEN t.typlen = -1 THEN t.typelem ELSE 0 END,
+               t.typnamespace = 'pg_catalog'::regnamespace
+        FROM pg_type t WHERE t.oid = %s
+        """,
+        (modifier, type_oid),
+    )
+    name, kind, base_oid, base_modifier, relation_oid, element_oid, built_in = cursor.fetchone()
+    members: list[tuple[int, int]] = []
+    if kind == "d":
+        name = _resolve_type(cursor, base_oid, base_modifier, known)
+    elif element_oid:
+        name = _resolve_type(cursor, element_oid, modifier, known) + "[]"
+    elif kind == "c":
+        cursor.execute(
+            "SELECT atttypid, atttypmod FROM pg_attribute "
+            "WHERE attrelid = %s AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+            (relation_oid,),
+        )
+        members = cursor.fetchall()
+    elif kind in {"r", "m"} and not built_in:
+        cursor.execute(
+            sql.SQL("SELECT rngsubtype, -1 FROM pg_range WHERE {} = %s").format(
+                sql.Identifier("rngtypid" if kind == "r" else "rngmultitypid")
+            ),
+            (type_oid,),
+        )
+        members = cursor.fetchall()
+    if members:
+        resolved = (_resolve_type(cursor, oid, member, known) for oid, member in members)
+        name = f"{name}<{', '.join(resolved)}>"
+    known[type_oid, modifier] = str(name)
+    return str(name)
+
+
+def _resolve_nested_domain(data_type: str, exact_type: str) -> str:
+    """Correct the catalog type of a domain over another domain.
+
+    ``information_schema`` looks through one domain only and calls anything deeper USER-DEFINED.
+    """
+
+    if data_type != "USER-DEFINED":
+        return data_type
+    if exact_type.endswith("[]"):
+        return "ARRAY"
+    decimal = re.fullmatch(r"numeric\((\d+),(-?\d+)\)", exact_type)
+    if decimal:
+        return f"Decimal(precision={decimal[1]}, scale={decimal[2]})"
+    base_type = _TYPE_MODIFIER.sub("", exact_type)
+    return base_type if postgres_transfer_type(base_type) == base_type else data_type
+
+
+def _column_data_types(cursor, locator: PostgresTableLocator) -> dict[str, str]:
+    """Return destination column types in the form used for schema comparison."""
+
+    cursor.execute(
+        """
+        SELECT column_name, data_type, numeric_precision, numeric_scale
+        FROM information_schema.columns
+        WHERE table_schema = %s AND table_name = %s
+        """,
+        (locator.schema_name, locator.table),
+    )
+    data_types = {
+        str(name): (
+            f"Decimal(precision={precision}, scale={scale if scale is not None else 0})"
+            if data_type in {"numeric", "decimal"} and precision is not None
+            else str(data_type)
+        )
+        for name, data_type, precision, scale in cursor.fetchall()
+    }
+    if "USER-DEFINED" not in data_types.values():
+        return data_types
+    exact_types = _exact_column_types(cursor, locator)
+    return {
+        name: _resolve_nested_domain(data_type, exact_types[name])
+        for name, data_type in data_types.items()
+    }
+
+
+_TYPE_MODIFIER = re.compile(r"\(\d+(?:,-?\d+)?\)")
+_MEMBER_OWNER = re.compile(r"[^<>,]+<")
 # Input functions of these types round, truncate or drop a time zone without an error.
 _ROUNDING_TYPE = re.compile(
-    r"numeric|real|double precision|money|date|time|interval|(?:num|ts|tstz)(?:multi)?range"
+    r"(?<![\w.\"])(?:numeric|real|double precision|money|date|time|timestamp|interval"
+    r"|(?:num|ts|tstz|date)(?:multi)?range)(?![\w\"])"
 )
+_MONEY_TYPE = re.compile(r"(?<![\w.\"])money(?![\w\"])")
+
+
+def _without_type_names(exact_type: str) -> str:
+    """Drop composite and custom range names, leaving their member types to compare."""
+
+    return _MEMBER_OWNER.sub("<", exact_type)
 
 
 def _validate_native_text_columns(
@@ -2096,10 +2175,18 @@ def _validate_native_text_columns(
     destination_types = _exact_column_types(cursor, locator)
     for name, native_type in source_schema.native_column_types:
         destination_type = destination_types.get(name)
-        if destination_type is None or not _ROUNDING_TYPE.match(destination_type):
+        if destination_type is None:
             continue
-        without_modifier = re.sub(r"\(\d+(?:,-?\d+)?\)", "", native_type)
-        if destination_type in {native_type, without_modifier, "numeric", "numeric[]"}:
+        destination_members = _without_type_names(destination_type)
+        if not _ROUNDING_TYPE.search(destination_members):
+            continue
+        source_members = _without_type_names(native_type)
+        if destination_members in {
+            source_members,
+            _TYPE_MODIFIER.sub("", source_members),
+            "numeric",
+            "numeric[]",
+        }:
             continue
         message = (
             f"The destination type {destination_type} can change values of the source type "
@@ -2114,42 +2201,17 @@ def _validate_native_text_columns(
 
 
 def _reject_nested_money(cursor, locator: PostgresTableLocator) -> None:
-    """Reject money inside composites and domains over arrays.
+    """Reject money inside composites, custom ranges and arrays of array domains.
 
-    Their text depends on lc_monetary. A plain MONEY[] is extracted as numbers instead.
+    Their text depends on lc_monetary. MONEY and MONEY[] are extracted as numbers instead.
     """
 
-    cursor.execute(
-        """
-        WITH RECURSIVE nested(column_name, type_oid, depth) AS (
-            SELECT a.attname, a.atttypid, 0
-            FROM pg_attribute a
-            JOIN pg_class c ON c.oid = a.attrelid
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = %s AND c.relname = %s AND a.attnum > 0 AND NOT a.attisdropped
-              AND a.atttypid <> 'pg_catalog.money[]'::regtype
-            UNION
-            SELECT nested.column_name, part.type_oid,
-                   CASE WHEN t.typtype = 'd' THEN nested.depth ELSE 1 END
-            FROM nested
-            JOIN pg_type t ON t.oid = nested.type_oid
-            CROSS JOIN LATERAL (
-                SELECT t.typelem AS type_oid WHERE t.typcategory = 'A'
-                UNION ALL
-                SELECT t.typbasetype WHERE t.typtype = 'd'
-                UNION ALL
-                SELECT a.atttypid FROM pg_attribute a
-                WHERE t.typtype = 'c' AND a.attrelid = t.typrelid
-                  AND a.attnum > 0 AND NOT a.attisdropped
-            ) AS part
-        )
-        SELECT DISTINCT column_name FROM nested
-        WHERE depth > 0 AND type_oid = 'pg_catalog.money'::regtype
-        ORDER BY column_name
-        """,
-        (locator.schema_name, locator.table),
-    )
-    names = [str(row[0]) for row in cursor.fetchall()]
+    names = [
+        name
+        for name, exact_type in _exact_column_types(cursor, locator).items()
+        if exact_type not in {"money", "money[]"}
+        and _MONEY_TYPE.search(_without_type_names(exact_type))
+    ]
     if names:
         raise ConnectorError(
             TransferErrorCode.UNSUPPORTED_TYPE,
@@ -2294,20 +2356,16 @@ def _validate_destination_column_casts(
     )
     if not cast_columns:
         return
+    destination_types = _column_data_types(cursor, locator)
     timetz_columns = tuple(
         column.name for column in cast_columns if _pg_type(column.data_type) == "TIMETZ"
     )
     if timetz_columns:
-        cursor.execute(
-            """
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_schema = %s AND table_name = %s
-              AND column_name = ANY(%s) AND data_type = 'time without time zone'
-            """,
-            (locator.schema_name, locator.table, list(timetz_columns)),
-        )
-        lossy_time_columns = [str(row[0]) for row in cursor.fetchall()]
+        lossy_time_columns = [
+            name
+            for name in timetz_columns
+            if destination_types.get(name) == "time without time zone"
+        ]
         if lossy_time_columns:
             raise ConnectorError(
                 TransferErrorCode.SCHEMA_DRIFT,
@@ -2322,19 +2380,10 @@ def _validate_destination_column_casts(
         if _pg_type(column.data_type) in {"TIMESTAMP", "TIMESTAMPTZ"}
     )
     if timestamp_columns:
-        cursor.execute(
-            """
-            SELECT column_name, data_type
-            FROM information_schema.columns
-            WHERE table_schema = %s AND table_name = %s
-              AND column_name = ANY(%s)
-            """,
-            (locator.schema_name, locator.table, [column.name for column in timestamp_columns]),
-        )
         destination_timestamp_types = {
-            str(name): str(data_type).casefold()
-            for name, data_type in cursor.fetchall()
-            if str(data_type).casefold()
+            column.name: destination_types[column.name]
+            for column in timestamp_columns
+            if destination_types.get(column.name)
             in {"timestamp with time zone", "timestamp without time zone"}
         }
         source_timestamp_types = {
