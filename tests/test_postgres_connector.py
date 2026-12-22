@@ -14,6 +14,7 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from app.connectors import postgres as postgres_module
 from app.connectors.base import AbortResult, ColumnSchema, LoadSession, ObjectSchema, TransferBatch
 from app.connectors.csv_source import CsvSourceConnector
 from app.connectors.errors import ConnectorError, TransferErrorCode
@@ -638,6 +639,78 @@ def test_postgres_text_carried_values_cannot_change_in_an_existing_column(
         transfer()
     assert raised.value.code == TransferErrorCode.SCHEMA_DRIFT
     assert "Destination column value" in raised.value.field_errors
+
+
+_RATES_SCHEMA = ObjectSchema(
+    locator=postgres_table("public", "rates_source"),
+    columns=(ColumnSchema(name="rates", data_type="text"),),
+    native_column_types=(("rates", "numeric(10,2)[]"),),
+)
+
+
+def test_postgres_destination_columns_cannot_change_after_validation(
+    postgres_credentials, monkeypatch
+) -> None:
+    _execute(postgres_credentials, "CREATE TABLE public.rates (rates NUMERIC(10, 2)[])")
+
+    def narrow_destination() -> None:
+        conn = connect(postgres_credentials, connector_settings())
+        try:
+            conn.execute("SET lock_timeout = '200ms'")
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                conn.execute("ALTER TABLE public.rates ALTER COLUMN rates TYPE NUMERIC(10, 1)[]")
+        finally:
+            conn.close()
+
+    validate = postgres_module._validate_destination_column_casts
+
+    def validate_then_narrow(cursor, locator, source_schema) -> None:
+        validate(cursor, locator, source_schema)
+        narrow_destination()
+
+    monkeypatch.setattr(postgres_module, "_validate_destination_column_casts", validate_then_narrow)
+    connector = PostgresConnector(connector_settings())
+    session = connector.prepare_destination(
+        postgres_credentials,
+        postgres_table("public", "rates"),
+        _RATES_SCHEMA,
+        PostgresAppendPolicy(),
+        run_id="locked-schema",
+    )
+    frame = pl.DataFrame({"rates": ["{1.55}"]})
+    connector.write_batch(session, TransferBatch(frame, 1, 6, 1))
+    narrow_destination()
+    connector.finalize(session)
+
+    assert _fetchall(postgres_credentials, "SELECT rates::text FROM public.rates") == [("{1.55}",)]
+
+
+def test_postgres_validates_a_destination_created_by_another_session(
+    postgres_credentials, monkeypatch
+) -> None:
+    lock = postgres_module._lock_existing_destination
+    calls = []
+
+    def create_after_first_check(cursor, locator, **options) -> bool:
+        exists = lock(cursor, locator, **options)
+        if not calls:
+            _execute(postgres_credentials, "CREATE TABLE public.rates (rates NUMERIC(10, 1)[])")
+        calls.append(exists)
+        return exists
+
+    monkeypatch.setattr(postgres_module, "_lock_existing_destination", create_after_first_check)
+
+    with pytest.raises(ConnectorError, match="Use the same type or a text column"):
+        _load(
+            postgres_credentials,
+            postgres_table("public", "rates"),
+            PostgresAppendPolicy(),
+            pl.DataFrame({"rates": ["{1.55}"]}),
+            "created-elsewhere",
+            schema=_RATES_SCHEMA,
+        )
+    assert calls == [False, True]
+    assert _fetchall(postgres_credentials, "SELECT * FROM public.rates") == []
 
 
 def test_postgres_nested_dates_and_floats_ignore_server_format_settings(

@@ -1269,7 +1269,11 @@ class PostgresConnector(DiagnosticScratchCleaner):
                             sql.Identifier(locator.schema_name, locator.table), col_defs
                         )
                     )
+                destination_exists = False
                 if not recreates_schema and not diagnostic_create_only:
+                    destination_exists = _lock_existing_destination(
+                        cursor, locator, exclusive=bool(schema.removed_columns)
+                    )
                     cursor.execute(
                         """
                         SELECT column_name, is_generated, is_identity, identity_generation,
@@ -1322,22 +1326,8 @@ class PostgresConnector(DiagnosticScratchCleaner):
                         _validate_upsert_policy(cursor, locator, schema, write_policy)
                     for column_name in supplied_sequence_columns:
                         _owned_sequence_settings(cursor, locator, column_name)
-                    if not recreates_schema:
-                        cursor.execute(
-                            "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
-                            "WHERE table_schema = %s AND table_name = %s)",
-                            (locator.schema_name, locator.table),
-                        )
-                        destination_row = cursor.fetchone()
-                        if destination_row is None:
-                            raise ConnectorError(
-                                TransferErrorCode.PROVIDER_UNAVAILABLE,
-                                "Could not verify whether the destination table exists.",
-                                retryable=True,
-                            )
-                        destination_exists = bool(destination_row[0])
-                        if destination_exists:
-                            _validate_destination_column_casts(cursor, locator, transferable_schema)
+                    if destination_exists:
+                        _validate_destination_column_casts(cursor, locator, transferable_schema)
                 if not diagnostic_create_only:
                     cursor.execute(
                         sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
@@ -1359,6 +1349,13 @@ class PostgresConnector(DiagnosticScratchCleaner):
                                 sql.Identifier(locator.schema_name, locator.table), col_defs
                             )
                         )
+                        if not destination_exists:
+                            # Another session may have created the table since the first check.
+                            _lock_existing_destination(
+                                cursor, locator, exclusive=bool(schema.removed_columns)
+                            )
+                            _validate_existing_decimal_columns(cursor, locator, schema)
+                            _validate_destination_column_casts(cursor, locator, schema)
                     destination_types = {
                         name: data_type
                         for name, data_type in _column_data_types(cursor, locator).items()
@@ -2035,6 +2032,33 @@ def _validate_existing_decimal_columns(
     if not destination_columns:
         return
     validate_decimal_destination_schema(schema.columns, destination_columns)
+
+
+def _lock_existing_destination(
+    cursor, locator: PostgresTableLocator, *, exclusive: bool = False
+) -> bool:
+    """Block changes to an existing destination's columns until the load transaction ends.
+
+    Without the lock, a column could be narrowed after validation and before the staging table
+    copies its type. Returns whether the table exists.
+    """
+
+    cursor.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p', 'v', 'f'))",
+        (locator.schema_name, locator.table),
+    )
+    if not cursor.fetchone()[0]:
+        return False
+    table = sql.Identifier(locator.schema_name, locator.table)
+    if exclusive:
+        # Dropping columns needs this lock later. Taking it now avoids a deadlock between two loads.
+        cursor.execute(sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(table))
+    else:
+        # A query takes the ACCESS SHARE lock that column changes conflict with. Unlike LOCK TABLE,
+        # it also accepts foreign tables. Other sessions can still read and write.
+        cursor.execute(sql.SQL("SELECT FROM {} LIMIT 0").format(table))
+    return True
 
 
 def _exact_column_types(cursor, locator: PostgresTableLocator) -> dict[str, str]:

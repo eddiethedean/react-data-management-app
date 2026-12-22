@@ -62,6 +62,10 @@ Read namespaces and tables from `information_schema` / `pg_catalog`. Inspect col
   `schema_drift`; use the same type, unbounded `NUMERIC` or a text column.
 - A domain is checked, staged and recorded in run history as the type beneath it, including its
   precision. Composites and custom ranges are compared by their member types.
+- A run stops with `schema_drift` if a source column's type or precision changes during the scan. An
+  existing destination table is locked from validation until the load commits, so its columns
+  cannot change in between. Other sessions can still read and write it, except while removing
+  sensitive columns.
 - A run stops before destination writes with `unsupported_type` when a value has no lossless
   equivalent: `NaN` in a `NUMERIC(p,s)` column, an infinite date or timestamp, the time `24:00`, or
   a year outside 1 to 9999.

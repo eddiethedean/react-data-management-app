@@ -992,6 +992,7 @@ def execute_transfer(
             )
             if (
                 initial_columns != refreshed_columns
+                or source_schema.native_column_types != refreshed_schema.native_column_types
                 or source_schema.primary_key != refreshed_schema.primary_key
                 or source_schema.unique_constraints != refreshed_schema.unique_constraints
             ):
