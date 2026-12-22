@@ -707,6 +707,9 @@ class DatabricksConnector:
                 for column in schema.columns
                 if _sql_type(column.data_type) == "TIMESTAMP_NTZ"
             ),
+            binary_columns=frozenset(
+                column.name for column in schema.columns if _sql_type(column.data_type) == "BINARY"
+            ),
             rows=0,
             bytes=0,
             target_existed=target_existed,
@@ -738,12 +741,18 @@ class DatabricksConnector:
                 retryable=False,
             )
         columns = ", ".join(_quote(name) for name in state.columns)
-        placeholders = ", ".join("?" for _ in state.columns)
+        # The SQL connector has no binary parameter: it sends bytes as an integer array,
+        # which a BINARY column rejects. Send hexadecimal text and decode it in SQL.
+        placeholders = ", ".join(
+            "unhex(?)" if name in state.binary_columns else "?" for name in state.columns
+        )
         statement = f"INSERT INTO {state.staging_name} ({columns}) VALUES ({placeholders})"
         rows = [
             tuple(
                 TimestampNTZParameter(value)
                 if name in state.timestamp_ntz_columns and isinstance(value, datetime)
+                else value.hex()
+                if name in state.binary_columns and isinstance(value, bytes)
                 else value
                 for name, value in zip(state.columns, row, strict=True)
             )
@@ -819,8 +828,10 @@ class DatabricksConnector:
                 ),
             ) as cursor:
                 if not serverless:
+                    # SET takes its value as raw text, so a parameter marker would be stored
+                    # as "?". prepare_destination limits the run ID to hex digits and hyphens.
                     cursor.execute(
-                        "SET spark.databricks.delta.commitInfo.userMetadata = ?", [operation_id]
+                        f"SET spark.databricks.delta.commitInfo.userMetadata = {operation_id}"
                     )
                 if state.matrix_fence is not None:
                     state.matrix_fence.authorize()
@@ -1502,6 +1513,7 @@ class _LoadState:
     staging_name: str
     columns: tuple[str, ...]
     timestamp_ntz_columns: frozenset[str]
+    binary_columns: frozenset[str]
     rows: int
     bytes: int
     target_existed: bool = False

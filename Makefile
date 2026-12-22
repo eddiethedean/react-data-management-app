@@ -1,7 +1,7 @@
 # Prefer the repository virtualenv when one exists.
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python)
 
-.PHONY: check format format-check lint typecheck test test-file docs-check skylos demo demo-check browser-check databricks-tools databricks-check migrate install serve frontend-build frontend-dev create-admin schema-status workbench-up workbench-down workbench-test workbench-logs connect-smoke
+.PHONY: check format format-check lint typecheck test test-file docs-check skylos demo demo-check browser-check databricks-tools databricks-check databricks-docker-test migrate install serve frontend-build frontend-dev create-admin schema-status workbench-up workbench-down workbench-test workbench-logs connect-smoke
 
 install:
 	uv sync --locked --extra dev
@@ -77,6 +77,11 @@ databricks-tools:
 
 databricks-check: databricks-tools
 	DATABRICKS_TEST_TOOLS_REQUIRED=1 $(PYTHON) -m pytest -n auto tests/test_databricks_*.py
+
+# Runs PostgreSQL to Databricks transfers on Spark and Delta Lake. Requires Docker.
+databricks-docker-test:
+	$(PYTHON) scripts/install-databricks-test-tools.py --delta
+	DATABRICKS_TEST_TOOLS_REQUIRED=1 $(PYTHON) -m pytest tests/test_databricks_docker.py -m databricks_docker
 
 # Posit Workbench Docker integration (requires PWB_LICENSE in .env).
 # Prefer `make workbench-down` over docker kill so license-key slots can deactivate.

@@ -731,7 +731,22 @@ def test_postgres_source_types_publish_to_databricks(postgres_credentials, polic
     written_row = written_rows[0]
     occurred = written_row[6]
     assert isinstance(occurred, TimestampNTZParameter)
-    assert (*written_row[:6], occurred.value, *written_row[7:]) == values
+    assert (*written_row[:6], occurred.value, *written_row[7:]) == (
+        *values[:7],
+        b"payload".hex(),
+        *values[8:],
+    )
+    staging_insert = next(
+        statement
+        for statement, _ in harness.statements
+        if statement.startswith("INSERT INTO `private`.`staging`")
+    )
+    assert staging_insert.endswith(f"VALUES ({', '.join(['?'] * 7 + ['unhex(?)'] + ['?'] * 7)})")
+    # SET stores its value as raw text, so the run ID must be in the statement itself.
+    assert (
+        "SET spark.databricks.delta.commitInfo.userMetadata = 11111111-1111-4111-8111-111111111111",
+        None,
+    ) in harness.statements
     assert manifest.rows == 1
 
 
