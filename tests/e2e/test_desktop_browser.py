@@ -158,6 +158,109 @@ def test_react_desktop_discards_review_for_previous_source(demo_server) -> None:
         expect(provider).to_have_value("databricks")
 
 
+def test_react_edit_keeps_saved_actions_when_scan_is_clear(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.get_by_role("button", name="New pipeline").click()
+        page.get_by_label("Pipeline name").fill("Saved decisions")
+        source, destination = page.locator(".route-card").all()
+        source.get_by_label("Provider").select_option("postgres")
+        source.get_by_role("button", name="Load Schema").click()
+        source.get_by_label("Schema").select_option("public")
+        source.get_by_label("Table").select_option("asset_inventory")
+        base_api = f"{demo_server}/api/ui/v1"
+        page.route(
+            f"{base_api}/catalog/postgres/scan",
+            lambda route: route.fulfill(
+                json={
+                    "items": [
+                        {"detector": "ssn", "column": "unit_name", "count": "1"},
+                        {"detector": "ssn", "column": "score", "count": "1"},
+                    ]
+                }
+            ),
+            times=1,
+        )
+        source.get_by_role("button", name="Review source schema").click()
+        unit = page.locator(".finding-row").filter(has_text="unit_name")
+        score = page.locator(".finding-row").filter(has_text="score")
+        unit.get_by_label("Action").select_option("hash")
+        score.get_by_label("Action").select_option("remove")
+        destination.get_by_label("Provider").select_option("postgres")
+        destination.get_by_role("button", name="Load Schema").click()
+        destination.get_by_label("Schema").select_option("public")
+        destination.get_by_label("Table").select_option("__new__")
+        destination.get_by_label("New table name").fill("saved_decisions")
+        page.get_by_role("button", name="Save pipeline").click()
+
+        page.get_by_role("row").filter(has_text="Saved decisions").get_by_role(
+            "button", name="Edit"
+        ).click()
+        source.get_by_role("button", name="Review source schema").click()
+        expect(unit).to_contain_text("Saved decision")
+        expect(unit.get_by_label("Action")).to_have_value("hash")
+        expect(score.get_by_label("Action")).to_have_value("remove")
+        page.get_by_label("Pipeline name").fill("Saved decisions edited")
+        with page.expect_response(
+            lambda response: (
+                response.url == f"{base_api}/pipelines" and response.request.method == "POST"
+            )
+        ) as saved:
+            page.get_by_role("button", name="Save pipeline").click()
+        response = saved.value
+        assert response.ok, response.text()
+        actions = response.json()["pipeline"]["guardrail_actions"]
+        assert {action["column"]: action["action"] for action in actions} == {
+            "unit_name": "hash",
+            "score": "remove",
+        }
+
+
+def test_react_edit_round_trips_generated_foundry_filename(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        base_api = f"{demo_server}/api/ui/v1"
+        headers = {"X-CSRF-Token": page.request.get(f"{base_api}/session").json()["csrf_token"]}
+        namespaces = page.request.get(f"{base_api}/catalog/mss/namespaces").json()["items"]
+        created = page.request.post(
+            f"{base_api}/pipelines",
+            headers=headers,
+            data={
+                "name": "Foundry export",
+                "source_provider": "postgres",
+                "source_namespace": "public",
+                "source_object": "asset_inventory",
+                "destination_provider": "mss",
+                "destination_namespace": namespaces[0]["name"],
+                "destination_object": "__new__",
+                "destination_table_new": "edited_export",
+                "write_mode": "replace",
+            },
+        )
+        assert created.ok, created.text()
+        page.reload()
+        page.get_by_role("row").filter(has_text="Foundry export").get_by_role(
+            "button", name="Edit"
+        ).click()
+        page.get_by_role("button", name="Review source schema").click()
+        expect(page.get_by_label("New Parquet file name")).to_have_value("edited_export")
+        page.get_by_label("Pipeline name").fill("Renamed Foundry export")
+        with page.expect_response(
+            lambda response: (
+                response.url == f"{base_api}/pipelines" and response.request.method == "POST"
+            )
+        ) as saved:
+            page.get_by_role("button", name="Save pipeline").click()
+        response = saved.value
+        assert response.ok, response.text()
+        pipeline = response.json()["pipeline"]
+        assert pipeline["destination_create"] is True
+        assert pipeline["destination_object"] == "edited_export.snappy.parquet"
+        assert pipeline["destination_locator"] == created.json()["pipeline"]["destination_locator"]
+
+
 def test_react_desktop_transfer_stages_and_reopened_history(demo_server) -> None:
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(
@@ -221,6 +324,12 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server) -> None
         expect(history).to_be_visible()
         expect(page.locator(".history-panel")).to_contain_text("Desktop CSV transfer")
         assert page.url == run_url
+
+        page.locator(".history-panel").get_by_role("button", name="Open", exact=True).click()
+        expect(monitor.get_by_text("public.desktop_react_transfer", exact=True)).to_be_visible()
+        expect(monitor.locator(".event-list")).to_contain_text("Transfer succeeded.")
+        monitor.get_by_text("Run schema and row counts", exact=True).click()
+        expect(monitor.get_by_role("table", name="Source schema")).to_contain_text("region")
 
         run_id = run_url.split("run_id=", 1)[1]
         wire_timestamp = page.request.get(f"{demo_server}/api/ui/v1/runs/{run_id}").json()["run"][
