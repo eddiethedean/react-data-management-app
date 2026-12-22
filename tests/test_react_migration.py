@@ -84,6 +84,49 @@ def test_authoring_rejects_existing_postgres_table_as_new(
     assert client.get(f"{API}/pipelines").json()["items"] == []
 
 
+def test_upsert_ignore_reports_committed_rows_in_run_and_history(
+    client: TestClient, api_headers, demo_connections
+) -> None:
+    saved = client.post(
+        f"{API}/pipelines",
+        headers=api_headers,
+        json={
+            "name": "Ignore existing events",
+            "source_provider": "postgres",
+            "source_namespace": "public",
+            "source_object": "asset_inventory",
+            "destination_provider": "postgres",
+            "destination_namespace": "public",
+            "destination_object": "readiness_events",
+            "write_mode": "upsert",
+            "conflict_columns": "event_id",
+            "upsert_action": "ignore",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    pipeline_id = saved.json()["pipeline"]["id"]
+    started = client.post(
+        f"{API}/pipelines/{pipeline_id}/runs",
+        headers=api_headers,
+        json={"idempotency_key": str(uuid4())},
+    )
+    assert started.status_code == 200, started.text
+    run_id = started.json()["run"]["id"]
+    with SessionLocal() as db:
+        assert process_one(db, get_settings(), run_id=run_id)
+
+    run = client.get(f"{API}/runs/{run_id}").json()["run"]
+    history = client.get(f"{API}/pipelines/{pipeline_id}/runs").json()["items"]
+    assert len(history) == 1 and history[0]["id"] == run_id
+    for summary in (run, history[0]):
+        assert summary["status"] == "succeeded"
+        assert summary["source_rows"] == "3"
+        assert summary["loaded_rows_measured"] is True
+        assert summary["loaded_rows"] == "0"
+        assert summary["verification"]["loaded_rows"] == 0
+        assert summary["data_impact"] == DataImpact.UNCHANGED.value
+
+
 def test_csv_start_and_retry_use_the_validated_upload_schema(
     client: TestClient, api_headers, demo_connections
 ):

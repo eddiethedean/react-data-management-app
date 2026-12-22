@@ -297,6 +297,7 @@ function PipelinePage() {
   const selectionVersion = useRef({ source: 0, destination: 0 });
   const [review, setReview] = useState<any | null>(null);
   const [decisions, setDecisions] = useState<Record<string, string>>({});
+  const [savedActions, setSavedActions] = useState<GuardrailSelection[]>([]);
   const [destinationReview, setDestinationReview] = useState<any | null>(null);
   const [showDatasetCreate, setShowDatasetCreate] = useState(false);
   const [datasetParentRid, setDatasetParentRid] = useState('');
@@ -309,6 +310,7 @@ function PipelinePage() {
     error?: unknown;
   } | null>(null);
   const [historyRefresh, setHistoryRefresh] = useState(0);
+  const [runDetailsAttempt, setRunDetailsAttempt] = useState(0);
   const [searchParams, setSearchParams] = useSearchParams();
   const runSequence = useRef(0);
   const runSubmissionKeys = useRef<Record<string, string>>({});
@@ -334,7 +336,9 @@ function PipelinePage() {
   const publicationPending = Boolean(run?.publication?.recovery_pending);
   const reviewFindings = review?.findings || [];
   const actionableFindings = reviewFindings.filter((finding: any) => !finding.table_level);
-  const reviewComplete = Boolean(review?.complete && !review?.blocked && actionableFindings.every((finding: any) => decisions[findingKey(finding)]));
+  const reviewComplete = Boolean(review?.complete && !review?.blocked && actionableFindings.every((finding: any) =>
+    guardrailDecision(finding, decisions),
+  ));
 
   async function load() {
     setLoading(true); setError(null);
@@ -360,7 +364,7 @@ function PipelinePage() {
       })
       .catch(e => { if (alive) setError(e); });
     return () => { alive = false; };
-  }, [queryRunId]);
+  }, [queryRunId, runDetailsAttempt]);
 
   useEffect(() => {
     if (!queryRunId && queryPipelineId) selectPipeline(queryPipelineId);
@@ -416,6 +420,15 @@ function PipelinePage() {
     if (id) params.set('run_id', id); else params.delete('run_id');
     setSearchParams(params, { replace: true });
   }
+  function openRun(id: string) {
+    if (run?.id === id && queryRunId === id) return;
+    setError(null);
+    if (queryRunId === id) {
+      setRunDetailsAttempt(attempt => attempt + 1);
+    } else {
+      setRunInUrl(id);
+    }
+  }
   function showRun(value: any) {
     runSequence.current = maxSequence(value.events || []);
     setRun(value);
@@ -428,6 +441,7 @@ function PipelinePage() {
       setSourceTask(null);
       setReview(null);
       setDecisions({});
+      setSavedActions([]);
     }
     setDestinationReview(null);
     return version;
@@ -576,8 +590,16 @@ function PipelinePage() {
         const previous = unique.get(key);
         unique.set(key, previous ? { ...previous, count: previous.count == null ? finding.count : finding.count == null ? previous.count : (BigInt(previous.count) + BigInt(finding.count)).toString(), markers: [...(previous.markers || []), ...(finding.markers || [])] } : finding);
       }
+      const sourceChanged = draft.guardrail_source_key && draft.guardrail_source_key !== sourceKey;
+      if (sourceChanged) setDecisions({});
+      const columns = new Set(schema.columns.map((column: { name: string }) => column.name));
+      for (const action of savedActions) {
+        const key = findingKey(action);
+        if ((!columns.size || columns.has(action.column)) && !unique.has(key)) {
+          unique.set(key, { ...action, source: 'Saved decision', count: null, previouslySaved: true });
+        }
+      }
       if (uploaded && !upload) setUpload(uploaded);
-      if (draft.guardrail_source_key && draft.guardrail_source_key !== sourceKey) setDecisions({});
       setDraft((prev: any) => ({ ...prev, source_locator: locator, guardrail_source_key: sourceKey }));
       setReview({ schema, findings: [...unique.values()], complete: blockers.length === 0, blocked: blockers.length > 0, blockers, sourceKey });
     } catch (e) { if (version === selectionVersion.current.source) setError(e); }
@@ -614,7 +636,12 @@ function PipelinePage() {
   async function save(event: React.FormEvent) {
     event.preventDefault(); setBusy(true); setError(null);
     try {
-      const actions = actionableFindings.filter((finding: any) => decisions[findingKey(finding)]).map((finding: any) => ({ detector: finding.detector, column: finding.column, action: decisions[findingKey(finding)] }));
+      const actions = actionableFindings.flatMap((finding: any) => {
+        const action = guardrailDecision(finding, decisions);
+        return action === 'hash' || action === 'remove'
+          ? [{ detector: finding.detector, column: finding.column, action }]
+          : [];
+      });
       const body = {
         ...draft, source_upload_id: upload?.id || draft.source_upload_id || '',
         guardrail_source_key: review?.sourceKey || draft.guardrail_source_key || '',
@@ -670,18 +697,25 @@ function PipelinePage() {
     const newTarget = Boolean(item.destination_create);
     const locator = item.source_locator || {};
     const destinationLocator = item.destination_locator || {};
+    const foundryTarget = ['mss', 'mcscop'].includes(item.destination_provider);
+    const newTargetName = foundryTarget
+      ? item.destination_object.replace(/\.snappy\.parquet$/, '')
+      : item.destination_object;
+    const actions: GuardrailSelection[] = item.guardrail_actions || [];
     const nextDraft = {
       id: item.id, name: item.name, source_provider: item.source_provider, source_namespace: item.source_namespace,
       source_object: item.source_object, source_locator: locator, source_upload_id: item.source_upload_id || '',
       source_branch: locator.branch || '', destination_provider: item.destination_provider,
       destination_namespace: item.destination_namespace, destination_object: newTarget ? '__new__' : item.destination_object,
-      destination_table_new: newTarget ? item.destination_object : '', destination_locator: destinationLocator,
+      destination_table_new: newTarget ? newTargetName : '', destination_locator: destinationLocator,
       destination_branch: destinationLocator.branch || '', write_mode: item.write_mode,
       conflict_columns: (policy.conflict_columns || []).join(','), primary_key_columns: (policy.primary_key_columns || []).join(','),
       auto_increment_primary_key: policy.auto_increment_primary_key || '', upsert_action: policy.action || 'ignore',
-      column_type_overrides: policy.column_type_overrides || {}, guardrail_source_key: (item.guardrail_actions || []).find((action: any) => action.source_key)?.source_key || '',
+      column_type_overrides: policy.column_type_overrides || {}, guardrail_source_key: actions.find(action => action.source_key)?.source_key || '',
     };
-    setDraft(nextDraft); setDecisions(Object.fromEntries((item.guardrail_actions || []).map((action: any) => [findingKey(action), action.action]))); selectPipeline(item.id); setFormOpen(true); setDestinationReview(null);
+    setDraft(nextDraft); setSavedActions(actions);
+    setDecisions(Object.fromEntries(actions.map(action => [findingKey(action), action.action])));
+    selectPipeline(item.id); setFormOpen(true); setDestinationReview(null);
     try {
       if (item.source_provider === 'csv' && item.source_upload_id) {
         const uploaded = await api<any>(`/uploads/csv/${encodeURIComponent(item.source_upload_id)}`);
@@ -808,7 +842,7 @@ function PipelinePage() {
         {review && <section className="source-review"><div className="panel-heading"><div><div className="eyebrow">SOURCE REVIEW</div><h3>Schema and sensitive-data findings</h3></div><span className="count-badge">{review.schema.columns?.length || 0} columns</span></div>
           {review.blockers?.map((message: string) => <Notice key={message} tone="danger">{message}</Notice>)}
           <p className="muted">The scan reports counts and column names only. Choose an action for every finding before saving.</p>
-          {reviewFindings.length > 0 ? <div className="finding-list">{reviewFindings.map((finding: any, index: number) => <div className="finding-row" key={`${findingKey(finding)}-${index}`}><div><b>{finding.column}</b><small>{finding.source || finding.detector}{finding.markers?.length ? ` · ${finding.markers.join(', ')}` : ''}</small></div><span>{finding.count == null ? 'Marked' : `${finding.count} matches`}</span>{finding.table_level ? <StatusPill status="blocked" /> : <Field label="Action"><SelectInput value={decisions[findingKey(finding)] || ''} onChange={event => setDecisions({ ...decisions, [findingKey(finding)]: event.target.value })}><option value="">Choose action</option><option value="hash">Hash values</option><option value="remove">Remove column</option></SelectInput></Field>}</div>)}</div> : <Notice tone="success">Review complete. No sensitive-data findings were detected.</Notice>}
+          {reviewFindings.length > 0 ? <div className="finding-list">{reviewFindings.map((finding: any, index: number) => <div className="finding-row" key={`${findingKey(finding)}-${index}`}><div><b>{finding.column}</b><small>{finding.source || finding.detector}{finding.markers?.length ? ` · ${finding.markers.join(', ')}` : ''}</small></div><span>{finding.previouslySaved ? 'Previously reviewed' : finding.count == null ? 'Marked' : `${finding.count} matches`}</span>{finding.table_level ? <StatusPill status="blocked" /> : <Field label="Action"><SelectInput value={guardrailDecision(finding, decisions)} onChange={event => setDecisions({ ...decisions, [findingKey(finding)]: event.target.value })}><option value="">Choose action</option><option value="hash">Hash values</option><option value="remove">Remove column</option>{finding.previouslySaved && <option value="no_longer_needed">No longer needed</option>}</SelectInput></Field>}</div>)}</div> : <Notice tone="success">Review complete. No sensitive-data findings were detected.</Notice>}
           {review.schema.columns?.length > 0 && <div className="table-wrap schema-preview"><table><thead><tr><th>Source column</th><th>Detected type</th><th>Destination type</th><th>Nullable</th></tr></thead><tbody>{review.schema.columns.map((column: any) => <tr key={column.name}><td>{column.name}</td><td>{column.data_type || 'Unknown'}</td><td><SelectInput aria-label={`Destination type for ${column.name}`} value={draft.column_type_overrides?.[column.name] || 'auto'} onChange={event => { const overrides = { ...(draft.column_type_overrides || {}) }; if (event.target.value === 'auto') delete overrides[column.name]; else overrides[column.name] = event.target.value; setDraft({ ...draft, column_type_overrides: overrides }); }}><option value="auto">Use detected type</option><option value="text">Text</option><option value="boolean">Boolean</option><option value="smallint">Small integer</option><option value="integer">Integer</option><option value="bigint">Big integer</option><option value="real">Float (32-bit)</option><option value="double">Float (64-bit)</option><option value="decimal">Decimal</option><option value="date">Date</option><option value="timestamp">Timestamp</option><option value="time">Time</option><option value="interval">Interval / duration</option><option value="binary">Binary</option></SelectInput></td><td>{column.nullable ? 'Yes' : 'No'}</td></tr>)}</tbody></table></div>}
         </section>}
         <div className="form-actions"><Button type="button" kind="ghost" onClick={closeDesigner}>Cancel</Button><Button disabled={busy || !!sourceTask || !reviewComplete || !draft.source_object || !draft.destination_provider || !draft.destination_namespace || !draft.destination_object || (draft.destination_object === '__new__' && !draft.destination_table_new) || (draft.destination_provider === 'postgres' && draft.write_mode === 'upsert' && (!destinationReview || !draft.conflict_columns))}>{busy ? 'Saving…' : 'Save pipeline'}</Button></div>
@@ -816,10 +850,19 @@ function PipelinePage() {
     </section>}
 
     {loading ? <LoadingState /> : items.length === 0 ? <Empty title="No pipelines yet" detail="Create a route between a configured source and destination to begin." /> : <section className="panel"><div className="panel-heading"><div><div className="eyebrow">SAVED ROUTES</div><h2>Your pipelines <span className="count-badge">{items.length}</span></h2></div><Button kind="secondary" onClick={() => void load()}>Refresh</Button></div><div className="table-wrap"><table><thead><tr><th>Pipeline</th><th>Source</th><th>Destination</th><th>Write mode</th><th>Updated</th><th /></tr></thead><tbody>{items.map(item => <tr key={item.id} className={selected?.id === item.id ? 'row-selected' : ''}><td><button className="table-primary" onClick={() => selectPipeline(item.id, true)}>{item.name}</button><small className="subcell">{item.id.slice(0, 8)}</small></td><td><ProviderBadge provider={item.source_provider} /></td><td><ProviderBadge provider={item.destination_provider} /></td><td><span className="mode-tag">{item.write_mode}</span></td><td>{new Date(item.updated_at).toLocaleDateString()}</td><td className="row-actions"><Button kind="secondary" disabled={busy} onClick={() => void start(item)}>Run</Button><Button kind="ghost" disabled={busy} onClick={() => void edit(item)}>Edit</Button><button className="icon-button danger-icon" onClick={() => void remove(item)} aria-label={`Delete ${item.name}`}>×</button></td></tr>)}</tbody></table></div></section>}
-    {selected && <section className="panel history-panel"><div className="panel-heading"><div><div className="eyebrow">RUN HISTORY · {selected.name}</div><h2>Recent transfers</h2></div><Button kind="secondary" onClick={() => setHistoryRefresh(current => current + 1)}>Refresh history</Button></div>{currentHistory?.error ? <ErrorText error={currentHistory.error} /> : !history ? <LoadingState /> : history.items.length === 0 ? <Empty title="No transfers yet" detail="Runs started from this pipeline will appear here." /> : <><div className="table-wrap"><table><thead><tr><th>Status</th><th>Stage</th><th>Attempt</th><th>Started</th><th>Rows loaded</th><th>Impact</th><th /></tr></thead><tbody>{history.items.map((entry: any) => <tr key={entry.id}><td><StatusPill status={entry.status} /></td><td>{entry.stage || '—'}</td><td>{entry.attempt}</td><td>{entry.started_at ? new Date(entry.started_at).toLocaleString() : new Date(entry.queued_at).toLocaleString()}</td><td>{entry.loaded_rows_measured ? entry.loaded_rows : '—'}</td><td>{entry.data_impact || '—'}</td><td><Button kind="secondary" onClick={() => showRun(entry)}>Open</Button></td></tr>)}</tbody></table></div><div className="pagination-row"><Button kind="ghost" disabled={history.page <= 1} onClick={() => setHistoryPage(history.page - 1)}>Previous</Button><span>Page {history.page} of {history.pages} · {history.total} runs</span><Button kind="ghost" disabled={history.page >= history.pages} onClick={() => setHistoryPage(history.page + 1)}>Next</Button></div></>}</section>}
+    {selected && <section className="panel history-panel"><div className="panel-heading"><div><div className="eyebrow">RUN HISTORY · {selected.name}</div><h2>Recent transfers</h2></div><Button kind="secondary" onClick={() => setHistoryRefresh(current => current + 1)}>Refresh history</Button></div>{currentHistory?.error ? <ErrorText error={currentHistory.error} /> : !history ? <LoadingState /> : history.items.length === 0 ? <Empty title="No transfers yet" detail="Runs started from this pipeline will appear here." /> : <><div className="table-wrap"><table><thead><tr><th>Status</th><th>Stage</th><th>Attempt</th><th>Started</th><th>Rows loaded</th><th>Impact</th><th /></tr></thead><tbody>{history.items.map((entry: any) => <tr key={entry.id}><td><StatusPill status={entry.status} /></td><td>{entry.stage || '—'}</td><td>{entry.attempt}</td><td>{entry.started_at ? new Date(entry.started_at).toLocaleString() : new Date(entry.queued_at).toLocaleString()}</td><td>{entry.loaded_rows_measured ? entry.loaded_rows : '—'}</td><td>{entry.data_impact || '—'}</td><td><Button kind="secondary" onClick={() => openRun(entry.id)}>Open</Button></td></tr>)}</tbody></table></div><div className="pagination-row"><Button kind="ghost" disabled={history.page <= 1} onClick={() => setHistoryPage(history.page - 1)}>Previous</Button><span>Page {history.page} of {history.pages} · {history.total} runs</span><Button kind="ghost" disabled={history.page >= history.pages} onClick={() => setHistoryPage(history.page + 1)}>Next</Button></div></>}</section>}
   </>;
 }
-function findingKey(finding: any) { return `${finding.detector || ''}::${finding.column || ''}`; }
+type GuardrailSelection = { detector: string; column: string; action: string; source_key?: string };
+function findingKey(finding: { detector?: string; column?: string }) { return `${finding.detector || ''}::${finding.column || ''}`; }
+function guardrailDecision(
+  finding: { detector: string; column: string; previouslySaved?: boolean },
+  decisions: Record<string, string>,
+) {
+  const decision = decisions[findingKey(finding)];
+  if (decision === 'hash' || decision === 'remove') return decision;
+  return decision === 'no_longer_needed' && finding.previouslySaved ? decision : '';
+}
 function maxSequence(events: any[]) { return events.reduce((sequence, event) => Math.max(sequence, Number(event.sequence) || 0), 0); }
 function mergeRunEvents(existing: any[], incoming: any[]) { return [...new Map([...existing, ...incoming].map(event => [event.sequence, event])).values()].sort((left: any, right: any) => left.sequence - right.sequence); }
 
