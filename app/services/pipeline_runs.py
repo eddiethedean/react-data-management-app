@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import shutil
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, timedelta
@@ -1762,16 +1763,20 @@ def janitor(db: Session, settings) -> dict[str, int]:
         spool_cutoff = event_cutoff.replace(tzinfo=UTC).timestamp()
         for path in spool_root.iterdir():
             match = _FOUNDRY_SPOOL_NAME.fullmatch(path.name)
-            if match is None or path.is_symlink():
-                continue
-            is_chunk_directory = match["suffix"] == ".chunks"
-            if not (path.is_dir() if is_chunk_directory else path.is_file()):
+            if match is None:
                 continue
             try:
-                modified_at = path.stat().st_mtime
+                entry = path.lstat()
             except FileNotFoundError:
                 continue
-            if modified_at >= spool_cutoff:
+            except OSError as exc:
+                log.warning(
+                    "Could not inspect spool artifact %s (%s)", path.name, type(exc).__name__
+                )
+                continue
+            is_chunk_directory = match["suffix"] == ".chunks"
+            expected_type = stat.S_ISDIR if is_chunk_directory else stat.S_ISREG
+            if not expected_type(entry.st_mode) or entry.st_mtime >= spool_cutoff:
                 continue
             active = db.scalar(
                 select(PipelineRun.id).where(
@@ -1787,6 +1792,11 @@ def janitor(db: Session, settings) -> dict[str, int]:
                 else:
                     path.unlink()
             except FileNotFoundError:
+                continue
+            except OSError as exc:
+                log.warning(
+                    "Could not remove spool artifact %s (%s)", path.name, type(exc).__name__
+                )
                 continue
             spool_deleted += 1
     return {

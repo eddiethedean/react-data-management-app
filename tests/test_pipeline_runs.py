@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import UTC, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
@@ -907,6 +909,57 @@ def test_janitor_purges_expired_events_and_terminal_runs(access_app, tmp_path) -
     settings.pipeline_event_retention_days = original_events
     settings.pipeline_run_retention_days = original_runs
     settings.pipeline_spool_root = original_spool
+
+
+def test_janitor_continues_past_undeletable_spool_artifacts(
+    access_app, tmp_path, monkeypatch, caplog
+) -> None:
+    denied_directory = tmp_path / f"{uuid4()}.chunks"
+    denied_file = tmp_path / f"{uuid4()}.snappy.parquet"
+    expired_directory = tmp_path / f"{uuid4()}.chunks"
+    expired_file = tmp_path / f"{uuid4()}.snappy.parquet"
+    for directory in (denied_directory, expired_directory):
+        directory.mkdir()
+    for file in (denied_file, expired_file):
+        file.touch()
+
+    entries = [denied_directory, denied_file, expired_directory, expired_file]
+    expired_at = (utcnow() - timedelta(days=40)).replace(tzinfo=UTC).timestamp()
+    for entry in entries:
+        os.utime(entry, (expired_at, expired_at))
+
+    real_iterdir = Path.iterdir
+    real_rmtree = shutil.rmtree
+    real_unlink = Path.unlink
+
+    def spool_entries(path):
+        return iter(entries) if path == tmp_path else real_iterdir(path)
+
+    def deny_one_directory(path, *args, **kwargs):
+        if path == denied_directory:
+            raise PermissionError("directory deletion denied")
+        return real_rmtree(path, *args, **kwargs)
+
+    def deny_one_file(path, *args, **kwargs):
+        if path == denied_file:
+            raise PermissionError("file deletion denied")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "iterdir", spool_entries)
+    monkeypatch.setattr(shutil, "rmtree", deny_one_directory)
+    monkeypatch.setattr(Path, "unlink", deny_one_file)
+    settings = get_settings().model_copy(
+        update={"pipeline_spool_root": str(tmp_path), "pipeline_event_retention_days": 1}
+    )
+    with SessionLocal() as db:
+        assert janitor(db, settings)["spool_files"] == 2
+
+    assert denied_directory.is_dir()
+    assert denied_file.is_file()
+    assert not expired_directory.exists()
+    assert not expired_file.exists()
+    for denied in (denied_directory, denied_file):
+        assert f"Could not remove spool artifact {denied.name} (PermissionError)" in caplog.text
 
 
 @pytest.mark.parametrize(
