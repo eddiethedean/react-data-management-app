@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
+import pwd
 import sys
 
 from sqlalchemy import select
@@ -18,6 +20,11 @@ from app.services.auth import ensure_default_roles, revoke_all_sessions
 from app.services.auth_common import lock_administrator_role
 from app.services.demo import seed_demo_connections
 from app.services.mailer import deliver_pending, retry_failed
+from app.services.operator_reconciliation import (
+    OPERATOR_RECONCILIATION_PROVIDERS,
+    list_operator_reconciliations,
+    record_operator_reconciliation,
+)
 
 
 def create_admin(email: str, password: str | None = None) -> int:
@@ -140,6 +147,21 @@ def main() -> None:
         required=True,
         help="Confirm that you checked the table and that no Data Mover query is still running",
     )
+    list_reconciliation_parser = subparsers.add_parser(
+        "list-reconciliation-runs", help="List PostgreSQL and Foundry runs awaiting review"
+    )
+    list_reconciliation_parser.add_argument("--provider", choices=OPERATOR_RECONCILIATION_PROVIDERS)
+    list_reconciliation_parser.add_argument("--run-id")
+    reconcile_parser = subparsers.add_parser(
+        "record-reconciliation", help="Record an operator's review of a PostgreSQL or Foundry run"
+    )
+    reconcile_parser.add_argument("--run-id", required=True)
+    reconcile_parser.add_argument(
+        "--destination-checked",
+        action="store_true",
+        required=True,
+        help="Confirm that you inspected the destination and reviewed the uncertain outcome",
+    )
     subparsers.add_parser("send-email", help="Deliver queued email")
     retry_parser = subparsers.add_parser(
         "retry-email", help="Requeue dead-lettered email for another delivery cycle"
@@ -209,6 +231,36 @@ def main() -> None:
             except (LookupError, ValueError) as exc:
                 raise SystemExit(str(exc)) from exc
             print(f"Table lock released. Staging table, if it remains: {record.staging_name}")
+    if args.command == "list-reconciliation-runs":
+        assert_schema_current()
+        with SessionLocal() as db:
+            print(
+                json.dumps(
+                    list_operator_reconciliations(db, provider=args.provider, run_id=args.run_id),
+                    indent=2,
+                )
+            )
+    if args.command == "record-reconciliation":
+        assert_schema_current()
+        operator_uid = os.geteuid()
+        try:
+            operator_account = pwd.getpwuid(operator_uid).pw_name
+        except KeyError:
+            operator_account = None
+        with SessionLocal() as db:
+            try:
+                recorded = record_operator_reconciliation(
+                    db,
+                    run_id=args.run_id,
+                    operator_uid=operator_uid,
+                    operator_account=operator_account,
+                )
+            except (LookupError, ValueError) as exc:
+                raise SystemExit(str(exc)) from exc
+        if recorded:
+            print(f"Reconciliation review recorded for run {args.run_id}.")
+        else:
+            print(f"No reconciliation review is pending for run {args.run_id}.")
     if args.command == "send-email":
         assert_schema_current()
         settings = get_settings()

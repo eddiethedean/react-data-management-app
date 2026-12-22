@@ -83,6 +83,8 @@ Run `python -m app --help` for commands. The Python package and installed CLI ar
 | --- | --- |
 | Apply migrations | `python -m app migrate` |
 | Check the database schema | `python -m app schema-status` |
+| List PostgreSQL and Foundry transfers awaiting review | `python -m app list-reconciliation-runs` |
+| Record an inspected destination | `python -m app record-reconciliation --run-id RUN_ID --destination-checked` |
 | Create an administrator | `python -m app create-admin --email admin@example.gov` |
 | Build and start the local app | `make serve` |
 | Start the seeded demo | `make demo` |

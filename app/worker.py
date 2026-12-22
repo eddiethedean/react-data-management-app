@@ -408,7 +408,7 @@ def process_one(
             except ValueError as exc:
                 raise ConnectorError(
                     TransferErrorCode.DESTINATION_CONFLICT,
-                    "The destination has an unresolved transfer outcome.",
+                    str(exc),
                     retryable=False,
                     data_impact=DataImpact.UNCHANGED,
                 ) from exc

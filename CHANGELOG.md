@@ -31,6 +31,8 @@
 - Require a destination review when PostgreSQL or Foundry does not confirm a publication, even if
   local cleanup succeeds. The database upgrade also restores the review requirement for affected
   runs previously reported as rolled back.
+- Let deployment operators find blocked PostgreSQL and Foundry runs and record an audited review
+  when the run owner is unavailable, including runs from deleted pipelines.
 - Reject a PostgreSQL load that would round `DOUBLE PRECISION` values in an existing `REAL` column.
   Most decimal fractions are affected. Set the column's destination type to Float (32-bit) to allow
   the rounding. Demo mode applies the same rounding checks.

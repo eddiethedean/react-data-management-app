@@ -181,6 +181,33 @@ This records an operator event for auditability. For an ordinary saved pipeline 
 A new ordinary run should be started only after the operator has confirmed the destination state
 and chosen a safe write policy.
 
+### When the run owner is unavailable
+
+Deployment operators with shell access and the application's configured database connection can
+list outstanding PostgreSQL and Foundry reviews, including runs whose saved pipelines were deleted.
+
+```bash
+python -m app list-reconciliation-runs
+python -m app list-reconciliation-runs --provider postgres
+python -m app list-reconciliation-runs --run-id "$RUN_ID"
+```
+
+The list includes the run ID, owner ID, saved destination, and destination connection identity when
+available. Match the destination and connection before inspecting the provider. When an error
+includes a run ID, the owner can also open `/pipeline?run_id=<run-id>` in Data Mover.
+
+After inspecting the destination and confirming that another transfer is safe, record the review.
+
+```bash
+python -m app record-reconciliation --run-id "$RUN_ID" --destination-checked
+```
+
+The command adds a `pipeline.run.reconciliation_reviewed` audit entry with the run owner, run ID,
+provider, and effective OS account and UID. Use an individually attributable operator account or
+the deployment's shell audit trail when using a shared service account. A review applies to one
+run. Repeat the inspection for every outstanding run blocking the destination. The original
+failure status and uncertainty remain in history.
+
 For a diagnostic child, reconciliation does **not** authorize replay. Return to the diagnostic
 suite's **Tracked resources and reconciliation holds** section, verify the exact scratch resource's disposition and complete the
 required cleanup confirmation. Follow the [smoke recovery workflow](diagnostics.md#resolve-cleanup-and-reconciliation);

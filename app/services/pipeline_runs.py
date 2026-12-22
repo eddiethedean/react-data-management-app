@@ -394,7 +394,8 @@ def enqueue_run_result(
     ]
     if unresolved:
         raise ValueError(
-            "The previous transfer has uncertain destination state. Record reconciliation review before retrying."
+            "The previous transfer has uncertain destination state. Record reconciliation review "
+            f"for run {unresolved[0].id} before retrying."
         )
     latest_pipeline_run = db.scalar(
         select(PipelineRun)
@@ -553,12 +554,22 @@ def require_destination_reconciled(
                 ),
             )
         )
-    uncertain_runs = db.scalars(select(PipelineRun).where(*uncertain_run_filters)).all()
+    uncertain_runs = db.scalars(
+        select(PipelineRun)
+        .where(*uncertain_run_filters)
+        .order_by(
+            (PipelineRun.user_id == user_id).desc(),
+            PipelineRun.finished_at.desc(),
+            PipelineRun.id,
+        )
+    )
     for uncertain_run in uncertain_runs:
         if _reconciliation_reviewed(uncertain_run):
             continue
         try:
             snapshot_json = json.loads(uncertain_run.definition_snapshot_json or "{}")
+            if not isinstance(snapshot_json, dict):
+                continue
             uncertain_provider = str(snapshot_json.get("destination_provider") or "")
             uncertain_identity = diagnostic_target_identity_for(
                 uncertain_provider, snapshot_json.get("destination")
@@ -578,9 +589,14 @@ def require_destination_reconciled(
             and uncertain_identity == target_identity
             and connection_matches
         ):
-            raise ValueError(
-                "The destination has an unresolved transfer outcome. Record reconciliation review before retrying."
-            )
+            message = "The destination has an unresolved transfer outcome."
+            if uncertain_run.user_id == user_id:
+                message += (
+                    f" Record reconciliation review for run {uncertain_run.id} before retrying."
+                )
+            else:
+                message += " Ask a deployment operator to locate and review the blocking run."
+            raise ValueError(message)
 
 
 def _run_provider_summary(run: PipelineRun) -> str:
@@ -765,8 +781,11 @@ def reconciliation_review_pending(run: PipelineRun) -> bool:
     return _run_requires_reconciliation_review(run) and not _reconciliation_reviewed(run)
 
 
-def mark_reconciliation_reviewed(db: Session, run: PipelineRun) -> None:
-    """Record the review in the caller's transaction, so later runs can use the destination."""
+def mark_reconciliation_reviewed(db: Session, run: PipelineRun) -> bool:
+    """Record the first review in the caller's transaction."""
+
+    if _reconciliation_reviewed(run):
+        return False
 
     try:
         verification = json.loads(run.verification_json or "{}")
@@ -776,9 +795,25 @@ def mark_reconciliation_reviewed(db: Session, run: PipelineRun) -> None:
         verification = {}
     reviewed_at = utcnow()
     verification["reconciliation_reviewed_at"] = reviewed_at.isoformat()
-    run.reconciliation_reviewed_at = reviewed_at
-    run.verification_json = json.dumps(redact_mapping(verification), separators=(",", ":"))
+    updated = execute_dml(
+        db,
+        update(PipelineRun)
+        .where(
+            PipelineRun.id == run.id,
+            PipelineRun.status == run.status,
+            PipelineRun.reconciliation_reviewed_at.is_(None),
+        )
+        .values(
+            reconciliation_reviewed_at=reviewed_at,
+            verification_json=json.dumps(redact_mapping(verification), separators=(",", ":")),
+        )
+        .execution_options(synchronize_session=False),
+    )
+    if not updated.rowcount:
+        return False
+    db.expire(run, ["reconciliation_reviewed_at", "verification_json"])
     append_event(db, run, "Operator recorded reconciliation review.", stage="reconcile")
+    return True
 
 
 def owned_run(db: Session, *, user: User, run_id: str) -> PipelineRun:
