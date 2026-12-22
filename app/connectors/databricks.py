@@ -12,10 +12,11 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from enum import Enum
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,10 +28,7 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.config import Config
 from databricks.sdk.errors import NotFound
 from databricks.sdk.service.sql import QueryFilter, TimeRange
-from databricks.sql.exc import MaxRetryDurationError, RequestError
-from databricks.sql.parameters import (
-    TimestampNTZParameter,  # pyright: ignore[reportPrivateImportUsage]
-)
+from databricks.sql.exc import MaxRetryDurationError, RequestError, ServerOperationError
 from urllib3.exceptions import TimeoutError as UrllibTimeoutError
 
 from app.config import Settings
@@ -65,7 +63,28 @@ from app.domain.token_expiry import TokenExpiry
 
 log = logging.getLogger(__name__)
 
-_BATCH_INSERT_ROWS = 500
+# One staging statement carries this many bytes of UTF-8 row text. Each statement is a separate request and
+# Delta commit, so rows are grouped; a single larger row is still sent on its own.
+_STAGING_PAYLOAD_BYTES = 2 * 1024 * 1024
+_STAGING_STATEMENT_ROWS = 50_000
+# Errors that Databricks raises only before a Delta commit, with their SQLSTATE. Anything else
+# stays uncertain. "Already exists" is left out on purpose: a retried request can report it
+# after its first attempt created the table.
+_REJECTED_ERROR_CLASSES = {
+    "CAST_INVALID_INPUT": "22018",
+    "CAST_OVERFLOW": "22003",
+    "CAST_OVERFLOW_IN_TABLE_INSERT": "22003",
+    "DELTA_EXCEED_CHAR_VARCHAR_LIMIT": "22001",
+    "DELTA_FAILED_TO_MERGE_FIELDS": "22005",
+    "DELTA_MISSING_NOT_NULL_COLUMN_VALUE": "23502",
+    "DELTA_NOT_NULL_CONSTRAINT_VIOLATED": "23502",
+    "DELTA_VIOLATE_CONSTRAINT_WITH_VALUES": "23001",
+    "INSUFFICIENT_PERMISSIONS": "42501",
+    "NUMERIC_VALUE_OUT_OF_RANGE": "22003",
+    "TABLE_OR_VIEW_NOT_FOUND": "42P01",
+    "UNRESOLVED_COLUMN": "42703",
+}
+_ERROR_CLASS = re.compile(r"\[([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?:\.[A-Z0-9_]+)?\]")
 _MAX_CATALOG_ENTRIES = 10_000
 _TOKEN_METADATA_TIMEOUT_SECONDS = 2.0
 _MAX_TOKEN_METADATA_BYTES = 1024 * 1024
@@ -702,14 +721,7 @@ class DatabricksConnector:
             policy=write_policy,
             staging_name=staging,
             columns=tuple(column.name for column in schema.columns),
-            timestamp_ntz_columns=frozenset(
-                column.name
-                for column in schema.columns
-                if _sql_type(column.data_type) == "TIMESTAMP_NTZ"
-            ),
-            binary_columns=frozenset(
-                column.name for column in schema.columns if _sql_type(column.data_type) == "BINARY"
-            ),
+            column_types=tuple(_sql_type(column.data_type) for column in schema.columns),
             rows=0,
             bytes=0,
             target_existed=target_existed,
@@ -740,28 +752,12 @@ class DatabricksConnector:
                 "The Databricks staging batch columns no longer match the reviewed output schema.",
                 retryable=False,
             )
-        columns = ", ".join(_quote(name) for name in state.columns)
-        # The SQL connector has no binary parameter: it sends bytes as an integer array,
-        # which a BINARY column rejects. Send hexadecimal text and decode it in SQL.
-        placeholders = ", ".join(
-            "unhex(?)" if name in state.binary_columns else "?" for name in state.columns
-        )
-        statement = f"INSERT INTO {state.staging_name} ({columns}) VALUES ({placeholders})"
-        rows = [
-            tuple(
-                TimestampNTZParameter(value)
-                if name in state.timestamp_ntz_columns and isinstance(value, datetime)
-                else value.hex()
-                if name in state.binary_columns and isinstance(value, bytes)
-                else value
-                for name, value in zip(state.columns, row, strict=True)
-            )
-            for row in batch.frame.select(list(state.columns)).iter_rows()
-        ]
+        statement = _staging_insert(state.staging_name, state.columns, state.column_types)
+        rows = batch.frame.select(list(state.columns)).iter_rows()
         try:
             with self._sql_cursor(state.credentials) as cursor:
-                for offset in range(0, len(rows), _BATCH_INSERT_ROWS):
-                    cursor.executemany(statement, rows[offset : offset + _BATCH_INSERT_ROWS])
+                for payload in _staging_payloads(rows):
+                    cursor.execute(statement, [payload])
         except Exception as exc:
             raise _provider_error(exc, "staging batch write", destination=True) from None
         state.rows += batch.row_count
@@ -847,7 +843,24 @@ class DatabricksConnector:
                     statement = (
                         f"/* datamover-run:{operation_id};target:{target_marker} */ {statement}"
                     )
-                cursor.execute(statement)
+                try:
+                    cursor.execute(statement)
+                except ServerOperationError as exc:
+                    rejection = _publication_rejection(exc)
+                    if rejection is None:
+                        raise
+                    # Nothing was committed. Clear the submission first, so abort can drop
+                    # the staging table and release the target.
+                    _record_publication_event(
+                        state.credentials,
+                        "publish_rejected",
+                        target=state.locator,
+                        run_id=operation_id,
+                        error=rejection,
+                    )
+                    submit_started = False
+                    state.publish_submitted = False
+                    raise rejection from None
         except Exception as exc:
             if submit_started:
                 uncertain = ConnectorError(
@@ -874,6 +887,8 @@ class DatabricksConnector:
                     "Databricks publication was submitted but its outcome could not be confirmed. Review the destination before retrying.",
                     retryable=False,
                 ) from None
+            if isinstance(exc, ConnectorError) and exc.sqlstate:
+                raise
             raise _provider_error(exc, "pre-publication validation", destination=True) from None
         _record_publication_event(
             state.credentials,
@@ -1512,8 +1527,7 @@ class _LoadState:
     policy: WritePolicy
     staging_name: str
     columns: tuple[str, ...]
-    timestamp_ntz_columns: frozenset[str]
-    binary_columns: frozenset[str]
+    column_types: tuple[str, ...]
     rows: int
     bytes: int
     target_existed: bool = False
@@ -1613,6 +1627,106 @@ def _sql_type(data_type: str) -> str:
         return types[" ".join(data_type.casefold().split())]
     except KeyError:
         raise _unsupported_type(data_type) from None
+
+
+def _staging_insert(
+    staging_name: str, columns: tuple[str, ...], column_types: tuple[str, ...]
+) -> str:
+    """Build one INSERT that reads any number of rows from a single JSON parameter.
+
+    A statement accepts at most 255 parameters, too few for multi-row VALUES. Every value
+    arrives as text and is cast to its staging type. A cast that yields NULL for a value that
+    was not NULL stops the statement, because compute without ANSI mode would store the NULL.
+    """
+
+    expressions = []
+    for index, kind in enumerate(column_types):
+        text = f"record[{index}]"
+        if kind == "STRING":
+            expressions.append(text)
+            continue
+        value = f"unhex({text})" if kind == "BINARY" else f"CAST({text} AS {kind})"
+        expressions.append(
+            f"CASE WHEN {text} IS NOT NULL AND {value} IS NULL "
+            f"THEN CAST(raise_error('A staged value does not fit its column.') AS {kind}) "
+            f"ELSE {value} END"
+        )
+    names = ", ".join(_quote(name) for name in columns)
+    return (
+        f"INSERT INTO {staging_name} ({names}) SELECT {', '.join(expressions)} "
+        "FROM (SELECT explode(from_json(?, 'array<array<string>>', "
+        "map('mode', 'FAILFAST'))) AS record)"
+    )
+
+
+def _staging_payloads(rows: Iterable[tuple[Any, ...]]) -> Iterator[str]:
+    """Group rows into JSON arrays that stay within one statement's size."""
+
+    pending: list[str] = []
+    size = 2  # The enclosing brackets.
+    for row in rows:
+        encoded = json.dumps(
+            [_staging_text(value) for value in row], ensure_ascii=False, separators=(",", ":")
+        )
+        added = len(encoded.encode()) + 1  # The row and its comma.
+        if pending and (
+            size + added > _STAGING_PAYLOAD_BYTES or len(pending) >= _STAGING_STATEMENT_ROWS
+        ):
+            yield f"[{','.join(pending)}]"
+            pending, size = [], 2
+        pending.append(encoded)
+        size += added
+    if pending:
+        yield f"[{','.join(pending)}]"
+
+
+def _staging_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, (str, int, float, Decimal)):
+        return str(value)
+    raise _unsupported_type(type(value).__name__)
+
+
+def _publication_rejection(exc: ServerOperationError) -> ConnectorError | None:
+    """Return a definite failure when Databricks refused the write before committing it.
+
+    The driver passes on only the message text. Its opening error class is the error itself;
+    any later class or SQLSTATE can belong to a quoted cause. An error raised after the commit
+    can quote a permission error, so an SQLSTATE alone never proves a rejection.
+    """
+
+    message = str(exc.message or "").lstrip()
+    opening = _ERROR_CLASS.match(message)
+    state = _REJECTED_ERROR_CLASSES.get(opening[1]) if opening else None
+    if state is None or any(
+        name not in _REJECTED_ERROR_CLASSES for name in _ERROR_CLASS.findall(message)
+    ):
+        return None
+    if any(found != state for found in re.findall(r"SQLSTATE:\s*([0-9A-Z]{5})\b", message)):
+        return None
+    if state == "42501":
+        code = TransferErrorCode.PERMISSION_DENIED
+        summary = "Databricks denied the write to the destination table. Nothing was published."
+    elif state.startswith("23"):
+        code = TransferErrorCode.DESTINATION_CONFLICT
+        summary = (
+            "Databricks rejected the rows because they break a constraint on the destination "
+            "table. Nothing was published."
+        )
+    else:
+        code = TransferErrorCode.SCHEMA_DRIFT
+        summary = (
+            "Databricks rejected the rows because they do not fit the destination table. "
+            "Nothing was published."
+        )
+    return ConnectorError(code, summary, retryable=False, sqlstate=state)
 
 
 def _quote(identifier: str) -> str:

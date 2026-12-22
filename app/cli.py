@@ -129,6 +129,17 @@ def main() -> None:
         "submissions", help="Control new transfer and diagnostic submissions for this database"
     )
     submissions_parser.add_argument("action", choices=("status", "pause", "resume"))
+    release_parser = subparsers.add_parser(
+        "release-databricks-target",
+        help="Release a Databricks table lock that recovery could not clear",
+    )
+    release_parser.add_argument("--run-id", required=True)
+    release_parser.add_argument(
+        "--destination-checked",
+        action="store_true",
+        required=True,
+        help="Confirm that you checked the table and that no Data Mover query is still running",
+    )
     subparsers.add_parser("send-email", help="Deliver queued email")
     retry_parser = subparsers.add_parser(
         "retry-email", help="Requeue dead-lettered email for another delivery cycle"
@@ -188,6 +199,16 @@ def main() -> None:
             )
         print("New submissions are paused." if paused else "New submissions are open.")
         print(f"Queued or active transfers: {transfers}. Active diagnostic suites: {diagnostics}.")
+    if args.command == "release-databricks-target":
+        from app.services.databricks_publication import release_publication_target
+
+        assert_schema_current()
+        with SessionLocal() as db:
+            try:
+                record = release_publication_target(db, run_id=args.run_id, actor=None)
+            except (LookupError, ValueError) as exc:
+                raise SystemExit(str(exc)) from exc
+            print(f"Table lock released. Staging table, if it remains: {record.staging_name}")
     if args.command == "send-email":
         assert_schema_current()
         settings = get_settings()

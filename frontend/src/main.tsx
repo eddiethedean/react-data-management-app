@@ -91,6 +91,7 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 function TextInput(props: React.ComponentPropsWithRef<'input'>) { return <input className="input" {...props} />; }
 function SelectInput(props: React.SelectHTMLAttributes<HTMLSelectElement>) { return <select className="input" {...props} />; }
 function Button({ kind = 'primary', ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { kind?: 'primary' | 'secondary' | 'ghost' | 'danger' }) { return <button className={`button button-${kind}`} {...props} />; }
+function PasswordRule() { return <small id="password-rule" className="muted">Use at least 15 characters.</small>; }
 function safeLoginTarget(value: string): string {
   const path = value.split(/[?#]/, 1)[0];
   const safe = value.startsWith('/') && !value.startsWith('//') &&
@@ -186,8 +187,9 @@ function ResetPage() {
       <ErrorText error={error} />
       <form className="form-stack" onSubmit={submit}>
         <Field label="New password">
-          <TextInput type="password" autoComplete="new-password" required value={password} onChange={e => setPassword(e.target.value)} />
+          <TextInput aria-describedby="password-rule" type="password" autoComplete="new-password" required value={password} onChange={e => setPassword(e.target.value)} />
         </Field>
+        <PasswordRule />
         <Field label="Confirm password">
           <TextInput ref={confirmInput} type="password" autoComplete="new-password" required value={confirm}
             onChange={e => setConfirm(e.target.value)} aria-invalid={mismatch || undefined}
@@ -229,7 +231,8 @@ function VerifyPage() {
       <ErrorText error={error} />
       <form className="form-stack" onSubmit={submit}>
         {session.value?.features.local_password && <>
-          <Field label="Choose a password"><TextInput type="password" autoComplete="new-password" required value={password} onChange={event => setPassword(event.target.value)} /></Field>
+          <Field label="Choose a password"><TextInput aria-describedby="password-rule" type="password" autoComplete="new-password" required value={password} onChange={event => setPassword(event.target.value)} /></Field>
+          <PasswordRule />
           <Field label="Confirm password"><TextInput type="password" autoComplete="new-password" required value={confirm} onChange={event => setConfirm(event.target.value)} /></Field>
         </>}
         <Button disabled={busy || !token}>{busy ? 'Verifying…' : 'Verify email'}</Button>
@@ -240,7 +243,7 @@ function VerifyPage() {
 function InviteAcceptPage() {
   const session = useSession(); const [params] = useSearchParams(); const token = params.get('token') || ''; const [fullName, setFullName] = useState(''); const [password, setPassword] = useState(''); const [confirm, setConfirm] = useState(''); const [done, setDone] = useState(false); const [error, setError] = useState<unknown>(null); const [busy, setBusy] = useState(false);
   async function submit(event: React.FormEvent) { event.preventDefault(); setBusy(true); setError(null); try { await preauthPost('/auth/invitations/accept', { token, full_name: fullName, password, password_confirm: confirm }); setDone(true); } catch (e) { setError(e); } finally { setBusy(false); } }
-  return <AuthFrame title="Accept your invitation" subtitle="Complete your account setup to join Data Mover.">{done ? <><Notice tone="success">Invitation accepted. You can now sign in.</Notice><Link to="/login" className="button button-secondary">Go to sign in</Link></> : <><ErrorText error={error} /><form className="form-stack" onSubmit={submit}><Field label="Full name"><TextInput autoComplete="name" value={fullName} onChange={e => setFullName(e.target.value)} /></Field>{session.value?.features.local_password && <><Field label="Password"><TextInput type="password" autoComplete="new-password" required value={password} onChange={e => setPassword(e.target.value)} /></Field><Field label="Confirm password"><TextInput type="password" autoComplete="new-password" required value={confirm} onChange={e => setConfirm(e.target.value)} /></Field></>}<Button disabled={busy || !token}>{busy ? 'Accepting…' : 'Accept invitation'}</Button></form></>}</AuthFrame>;
+  return <AuthFrame title="Accept your invitation" subtitle="Complete your account setup to join Data Mover.">{done ? <><Notice tone="success">Invitation accepted. You can now sign in.</Notice><Link to="/login" className="button button-secondary">Go to sign in</Link></> : <><ErrorText error={error} /><form className="form-stack" onSubmit={submit}><Field label="Full name"><TextInput autoComplete="name" value={fullName} onChange={e => setFullName(e.target.value)} /></Field>{session.value?.features.local_password && <><Field label="Password"><TextInput aria-describedby="password-rule" type="password" autoComplete="new-password" required value={password} onChange={e => setPassword(e.target.value)} /></Field><PasswordRule /><Field label="Confirm password"><TextInput type="password" autoComplete="new-password" required value={confirm} onChange={e => setConfirm(e.target.value)} /></Field></>}<Button disabled={busy || !token}>{busy ? 'Accepting…' : 'Accept invitation'}</Button></form></>}</AuthFrame>;
 }
 
 function AppShell() {
@@ -638,8 +641,8 @@ function PipelinePage() {
     try {
       const actions = actionableFindings.flatMap((finding: any) => {
         const action = guardrailDecision(finding, decisions);
-        return action === 'hash' || action === 'remove'
-          ? [{ detector: finding.detector, column: finding.column, action }]
+        return action === 'hash' || action === 'remove' || action === 'keep'
+          ? [{ detector: finding.detector, column: finding.column, action, review_key: action === 'keep' ? finding.review_key : '' }]
           : [];
       });
       const body = {
@@ -670,6 +673,12 @@ function PipelinePage() {
   async function reconcile() {
     if (!run) return;
     try { const result = await post<{ run: any }>(`/runs/${encodeURIComponent(run.id)}/reconcile`, {}); showRun({ ...result.run, events: mergeRunEvents(run.events || [], result.run.events || []) }); }
+    catch (e) { setError(e); }
+  }
+  async function releaseTarget() {
+    if (!run) return;
+    if (!window.confirm('Release this table lock? Continue only if you checked the destination table and no Data Mover query is still running in Databricks. A later run could otherwise write the same rows twice.')) return;
+    try { const result = await post<{ run: any }>(`/runs/${encodeURIComponent(run.id)}/release-target`, {}); showRun({ ...result.run, events: mergeRunEvents(run.events || [], result.run.events || []) }); }
     catch (e) { setError(e); }
   }
   async function retry() {
@@ -714,7 +723,7 @@ function PipelinePage() {
       column_type_overrides: policy.column_type_overrides || {}, guardrail_source_key: actions.find(action => action.source_key)?.source_key || '',
     };
     setDraft(nextDraft); setSavedActions(actions);
-    setDecisions(Object.fromEntries(actions.map(action => [findingKey(action), action.action])));
+    setDecisions(Object.fromEntries(actions.map(action => [findingKey(action), storedDecision(action.action, action.review_key)])));
     selectPipeline(item.id); setFormOpen(true); setDestinationReview(null);
     try {
       if (item.source_provider === 'csv' && item.source_upload_id) {
@@ -799,7 +808,7 @@ function PipelinePage() {
       </div>
       {run.error_summary && <Notice tone={run.status === 'failed' || run.status === 'failed_needs_reconciliation' ? 'danger' : 'info'}>{run.error_summary}</Notice>}
       {run.reconciliation_required && <Notice tone="danger">Destination state needs review. Inspect the target before recording reconciliation.</Notice>}
-      <div className="run-actions">{!terminalRun && <Button kind="secondary" onClick={() => void cancel()}>Request cancellation</Button>}{run.reconciliation_required && !run.reconciliation_reviewed_at && <Button kind="secondary" onClick={() => void reconcile()}>I reviewed destination state</Button>}{run.retryable && <Button disabled={run.publication?.target_protected} onClick={() => void retry()}>Retry with new run</Button>}</div>
+      <div className="run-actions">{!terminalRun && <Button kind="secondary" onClick={() => void cancel()}>Request cancellation</Button>}{run.reconciliation_required && !run.reconciliation_reviewed_at && <Button kind="secondary" onClick={() => void reconcile()}>I reviewed destination state</Button>}{terminalRun && run.publication?.releasable && (!run.reconciliation_required || run.reconciliation_reviewed_at) && <Button kind="danger" onClick={() => void releaseTarget()}>Release table lock</Button>}{run.retryable && <Button disabled={run.publication?.target_protected} onClick={() => void retry()}>Retry with new run</Button>}</div>
       {run.publication && <RunPublicationDetails publication={run.publication} />}
       {(terminalRun || run.schema_evidence) && <RunSchemaDetails evidence={run.schema_evidence ?? null} />}
       {run.guardrail?.findings?.length > 0 && <section className="run-evidence"><h3>Sensitive-data decisions</h3>{run.guardrail.findings.map((finding: any, index: number) => <div className="finding-row" key={`${finding.detector}-${finding.column}-${index}`}><b>{finding.column}</b><span>{finding.source || finding.detector}</span><span>{finding.action ? `${finding.action} · ${finding.outcome || 'selected'}` : finding.outcome || 'review required'}</span></div>)}</section>}
@@ -841,8 +850,8 @@ function PipelinePage() {
         {draft.destination_provider === 'postgres' && draft.destination_object === '__new__' && ['append', 'replace'].includes(draft.write_mode) && <section className="policy-editor"><h3>New table key</h3><Field label="Primary key source columns" hint="Comma-separated source columns; leave blank to keep the source key when available."><TextInput value={draft.primary_key_columns || ''} onChange={event => setDraft({ ...draft, primary_key_columns: event.target.value })} /></Field><Field label="Auto-increment key name" hint="Choose this instead of source primary-key columns."><TextInput value={draft.auto_increment_primary_key || ''} onChange={event => setDraft({ ...draft, auto_increment_primary_key: event.target.value })} /></Field></section>}
         {review && <section className="source-review"><div className="panel-heading"><div><div className="eyebrow">SOURCE REVIEW</div><h3>Schema and sensitive-data findings</h3></div><span className="count-badge">{review.schema.columns?.length || 0} columns</span></div>
           {review.blockers?.map((message: string) => <Notice key={message} tone="danger">{message}</Notice>)}
-          <p className="muted">The scan reports counts and column names only. Choose an action for every finding before saving.</p>
-          {reviewFindings.length > 0 ? <div className="finding-list">{reviewFindings.map((finding: any, index: number) => <div className="finding-row" key={`${findingKey(finding)}-${index}`}><div><b>{finding.column}</b><small>{finding.source || finding.detector}{finding.markers?.length ? ` · ${finding.markers.join(', ')}` : ''}</small></div><span>{finding.previouslySaved ? 'Previously reviewed' : finding.count == null ? 'Marked' : `${finding.count} matches`}</span>{finding.table_level ? <StatusPill status="blocked" /> : <Field label="Action"><SelectInput value={guardrailDecision(finding, decisions)} onChange={event => setDecisions({ ...decisions, [findingKey(finding)]: event.target.value })}><option value="">Choose action</option><option value="hash">Hash values</option><option value="remove">Remove column</option>{finding.previouslySaved && <option value="no_longer_needed">No longer needed</option>}</SelectInput></Field>}</div>)}</div> : <Notice tone="success">Review complete. No sensitive-data findings were detected.</Notice>}
+          <p className="muted">The scan reports counts and column names only. Choose an action for every finding before saving. A match can be an ordinary ID number: keep the values only after checking that the column holds no Social Security numbers.</p>
+          {reviewFindings.length > 0 ? <div className="finding-list">{reviewFindings.map((finding: any, index: number) => <div className="finding-row" key={`${findingKey(finding)}-${index}`}><div><b>{finding.column}</b><small>{finding.source || finding.detector}{finding.markers?.length ? ` · ${finding.markers.join(', ')}` : ''}</small></div><span>{finding.previouslySaved ? 'Previously reviewed' : finding.count == null ? 'Marked' : `${finding.count} matches`}{reviewChanged(finding, decisions) && ' · Changed since you kept it'}</span>{finding.table_level ? <StatusPill status="blocked" /> : <Field label="Action"><SelectInput value={guardrailDecision(finding, decisions)} onChange={event => setDecisions({ ...decisions, [findingKey(finding)]: storedDecision(event.target.value, finding.review_key) })}><option value="">Choose action</option><option value="hash">Hash values</option><option value="remove">Remove column</option>{finding.detector === 'ssn' && <option value="keep">Not sensitive, keep values</option>}{finding.previouslySaved && <option value="no_longer_needed">No longer needed</option>}</SelectInput></Field>}</div>)}</div> : <Notice tone="success">Review complete. No sensitive-data findings were detected.</Notice>}
           {review.schema.columns?.length > 0 && <div className="table-wrap schema-preview"><table><thead><tr><th>Source column</th><th>Detected type</th><th>Destination type</th><th>Nullable</th></tr></thead><tbody>{review.schema.columns.map((column: any) => <tr key={column.name}><td>{column.name}</td><td>{column.data_type || 'Unknown'}</td><td><SelectInput aria-label={`Destination type for ${column.name}`} value={draft.column_type_overrides?.[column.name] || 'auto'} onChange={event => { const overrides = { ...(draft.column_type_overrides || {}) }; if (event.target.value === 'auto') delete overrides[column.name]; else overrides[column.name] = event.target.value; setDraft({ ...draft, column_type_overrides: overrides }); }}><option value="auto">Use detected type</option><option value="text">Text</option><option value="boolean">Boolean</option><option value="smallint">Small integer</option><option value="integer">Integer</option><option value="bigint">Big integer</option><option value="real">Float (32-bit)</option><option value="double">Float (64-bit)</option><option value="decimal">Decimal</option><option value="date">Date</option><option value="timestamp">Timestamp</option><option value="time">Time</option><option value="interval">Interval / duration</option><option value="binary">Binary</option></SelectInput></td><td>{column.nullable ? 'Yes' : 'No'}</td></tr>)}</tbody></table></div>}
         </section>}
         <div className="form-actions"><Button type="button" kind="ghost" onClick={closeDesigner}>Cancel</Button><Button disabled={busy || !!sourceTask || !reviewComplete || !draft.source_object || !draft.destination_provider || !draft.destination_namespace || !draft.destination_object || (draft.destination_object === '__new__' && !draft.destination_table_new) || (draft.destination_provider === 'postgres' && draft.write_mode === 'upsert' && (!destinationReview || !draft.conflict_columns))}>{busy ? 'Saving…' : 'Save pipeline'}</Button></div>
@@ -853,15 +862,21 @@ function PipelinePage() {
     {selected && <section className="panel history-panel"><div className="panel-heading"><div><div className="eyebrow">RUN HISTORY · {selected.name}</div><h2>Recent transfers</h2></div><Button kind="secondary" onClick={() => setHistoryRefresh(current => current + 1)}>Refresh history</Button></div>{currentHistory?.error ? <ErrorText error={currentHistory.error} /> : !history ? <LoadingState /> : history.items.length === 0 ? <Empty title="No transfers yet" detail="Runs started from this pipeline will appear here." /> : <><div className="table-wrap"><table><thead><tr><th>Status</th><th>Stage</th><th>Attempt</th><th>Started</th><th>Rows loaded</th><th>Impact</th><th /></tr></thead><tbody>{history.items.map((entry: any) => <tr key={entry.id}><td><StatusPill status={entry.status} /></td><td>{entry.stage || '—'}</td><td>{entry.attempt}</td><td>{entry.started_at ? new Date(entry.started_at).toLocaleString() : new Date(entry.queued_at).toLocaleString()}</td><td>{entry.loaded_rows_measured ? entry.loaded_rows : '—'}</td><td>{entry.data_impact || '—'}</td><td><Button kind="secondary" onClick={() => openRun(entry.id)}>Open</Button></td></tr>)}</tbody></table></div><div className="pagination-row"><Button kind="ghost" disabled={history.page <= 1} onClick={() => setHistoryPage(history.page - 1)}>Previous</Button><span>Page {history.page} of {history.pages} · {history.total} runs</span><Button kind="ghost" disabled={history.page >= history.pages} onClick={() => setHistoryPage(history.page + 1)}>Next</Button></div></>}</section>}
   </>;
 }
-type GuardrailSelection = { detector: string; column: string; action: string; source_key?: string };
+type GuardrailSelection = { detector: string; column: string; action: string; source_key?: string; review_key?: string };
+// A keep decision covers only the matched values that were reviewed, so it carries their key.
+function storedDecision(action: string, reviewKey?: string) { return action === 'keep' ? `keep:${reviewKey || ''}` : action; }
 function findingKey(finding: { detector?: string; column?: string }) { return `${finding.detector || ''}::${finding.column || ''}`; }
 function guardrailDecision(
-  finding: { detector: string; column: string; previouslySaved?: boolean },
+  finding: { detector: string; column: string; previouslySaved?: boolean; review_key?: string },
   decisions: Record<string, string>,
 ) {
   const decision = decisions[findingKey(finding)];
   if (decision === 'hash' || decision === 'remove') return decision;
+  if (finding.detector === 'ssn' && decision === storedDecision('keep', finding.review_key)) return 'keep';
   return decision === 'no_longer_needed' && finding.previouslySaved ? decision : '';
+}
+function reviewChanged(finding: { detector: string; column: string; review_key?: string }, decisions: Record<string, string>) {
+  return Boolean(decisions[findingKey(finding)]?.startsWith('keep:')) && guardrailDecision(finding, decisions) !== 'keep';
 }
 function maxSequence(events: any[]) { return events.reduce((sequence, event) => Math.max(sequence, Number(event.sequence) || 0), 0); }
 function mergeRunEvents(existing: any[], incoming: any[]) { return [...new Map([...existing, ...incoming].map(event => [event.sequence, event])).values()].sort((left: any, right: any) => left.sequence - right.sequence); }
@@ -1063,7 +1078,7 @@ function ProfilePage() {
       <section className="panel"><div className="eyebrow">PROFILE</div><h2>Personal details</h2><form className="form-stack" onSubmit={save}><Field label="Email"><TextInput disabled value={data.user.email} /></Field><Field label="Full name"><TextInput value={data.user.full_name || ''} onChange={event => setData({ ...data, user: { ...data.user, full_name: event.target.value } })} /></Field><Field label="Organization"><TextInput value={data.user.organization || ''} onChange={event => setData({ ...data, user: { ...data.user, organization: event.target.value } })} /></Field><Field label="Job title"><TextInput value={data.user.job_title || ''} onChange={event => setData({ ...data, user: { ...data.user, job_title: event.target.value } })} /></Field><Field label="Phone"><TextInput value={data.user.phone || ''} onChange={event => setData({ ...data, user: { ...data.user, phone: event.target.value } })} /></Field><Button disabled={busy}>{busy ? 'Saving…' : 'Save profile'}</Button></form></section>
       <section className="panel"><div className="eyebrow">SECURITY</div><h2>Active sessions</h2><p className="muted">Revoke a browser you no longer use.</p>{sessions.length === 0 ? <Empty title="No active sessions" detail="Your active browser sessions will appear here." /> : <div className="session-list">{sessions.map((item: any) => <div className="session-item" key={item.id}><span className="session-icon">⌘</span><div><div className="session-name"><b title={item.user_agent || undefined}>{item.user_agent || 'Browser session'}</b>{item.current && <span className="current-tag">This device</span>}</div><small>{item.source_ip || 'Network address unavailable'} · Seen {new Date(item.last_seen_at).toLocaleString()}</small></div>{!item.current && <Button kind="ghost" onClick={() => void revoke(item.id)}>Revoke</Button>}</div>)}</div>}</section>
       <section className="panel"><div className="eyebrow">SECURITY ACTIVITY</div><h2>Recent account events</h2>{activity.length === 0 ? <p className="muted">No recent account-security events.</p> : <div className="session-list">{activity.map((item: any) => <div className="session-item" key={item.id}><span className="session-icon">≋</span><div><b>{item.event_type.replaceAll('_', ' ')}</b><small>{new Date(item.occurred_at).toLocaleString()} · {item.outcome || 'recorded'}{item.request_id ? ` · ${item.request_id}` : ''}</small></div></div>)}</div>}</section>
-      {data.local_password && <section className="panel"><div className="eyebrow">CREDENTIALS</div><h2>Change password</h2><form className="form-stack" onSubmit={changePassword}><Field label="Current password"><TextInput type="password" autoComplete="current-password" value={password.current_password} onChange={event => setPassword({ ...password, current_password: event.target.value })} /></Field><Field label="New password"><TextInput type="password" autoComplete="new-password" value={password.new_password} onChange={event => setPassword({ ...password, new_password: event.target.value })} /></Field><Field label="Confirm new password"><TextInput type="password" autoComplete="new-password" value={password.password_confirm} onChange={event => setPassword({ ...password, password_confirm: event.target.value })} /></Field><Button disabled={busy}>{busy ? 'Updating…' : 'Update password'}</Button></form></section>}
+      {data.local_password && <section className="panel"><div className="eyebrow">CREDENTIALS</div><h2>Change password</h2><form className="form-stack" onSubmit={changePassword}><Field label="Current password"><TextInput type="password" autoComplete="current-password" value={password.current_password} onChange={event => setPassword({ ...password, current_password: event.target.value })} /></Field><Field label="New password"><TextInput aria-describedby="password-rule" type="password" autoComplete="new-password" value={password.new_password} onChange={event => setPassword({ ...password, new_password: event.target.value })} /></Field><PasswordRule /><Field label="Confirm new password"><TextInput type="password" autoComplete="new-password" value={password.password_confirm} onChange={event => setPassword({ ...password, password_confirm: event.target.value })} /></Field><Button disabled={busy}>{busy ? 'Updating…' : 'Update password'}</Button></form></section>}
     </div>}
   </>;
 }

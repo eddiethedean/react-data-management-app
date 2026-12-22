@@ -43,14 +43,27 @@ def create_compute_attempt(
         )
     compute_key = _hash_key([workspace_id, compute_kind, compute_id])
     active = db.scalar(
-        select(DatabricksComputeAttempt).where(
-            DatabricksComputeAttempt.active_key == compute_key,
-        )
+        select(DatabricksComputeAttempt)
+        .where(DatabricksComputeAttempt.active_key == compute_key)
+        .with_for_update()
     )
+    now = utcnow()
+    if active is not None and active.status == "cancelled" and now >= active.deadline_at:
+        # Nothing polls a stopped observation, so it would otherwise hold this shared
+        # compute for every user until its owner returned.
+        _finish(
+            active,
+            status="timed_out",
+            state=active.last_state,
+            now=now,
+            error_code="compute_start_timeout",
+            error_summary="Readiness checks were stopped and the startup deadline has passed.",
+        )
+        db.flush()
+        active = None
     if active is not None:
         return active, False
 
-    now = utcnow()
     attempt = DatabricksComputeAttempt(
         user_id=user.id,
         workspace_id=workspace_id,

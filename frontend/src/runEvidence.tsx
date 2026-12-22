@@ -22,6 +22,8 @@ export type PublicationEvidence = {
   staged_rows: string;
   target_protected: boolean;
   recovery_pending: boolean;
+  releasable: boolean;
+  staging_name: string;
 };
 
 function Columns({ schema, label }: { schema: Schema | null; label: string }) {
@@ -89,6 +91,6 @@ export function RunPublicationDetails({ publication }: { publication: Publicatio
     <h3>Databricks publication</h3>
     <strong>{publication.title}</strong>
     <p>{publication.message}</p>
-    <small>{publication.staged_rows} staged rows{publication.target_protected && ' · Target protected'}</small>
+    <small>{publication.staged_rows} staged rows{publication.target_protected && ' · Target protected'}{publication.staging_name && ` · Staging table ${publication.staging_name}`}</small>
   </section>;
 }

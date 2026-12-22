@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.domain.csv_inference import is_numeric_text
 
 GuardrailDetector = Literal["foundry_metadata", "databricks_metadata", "ssn"]
-GuardrailActionName = Literal["hash", "remove"]
+GuardrailActionName = Literal["hash", "remove", "keep"]
 
 
 class GuardrailAction(BaseModel):
@@ -25,6 +26,8 @@ class GuardrailAction(BaseModel):
     column: str = Field(min_length=1, max_length=256)
     action: GuardrailActionName
     source_key: str = Field(default="", max_length=64)
+    # For "keep": the scan's keyed digest of the matched values that the person reviewed.
+    review_key: str = Field(default="", max_length=64)
 
     @field_validator("column")
     @classmethod
@@ -37,12 +40,22 @@ class GuardrailAction(BaseModel):
             raise ValueError("Guardrail column names must not contain control characters.")
         return value
 
-    @field_validator("source_key")
+    @field_validator("source_key", "review_key")
     @classmethod
-    def validate_source_key(cls, value: str) -> str:
+    def validate_key(cls, value: str) -> str:
         if value and not re.fullmatch(r"[0-9a-f]{64}", value):
             raise ValueError("Guardrail source identity is invalid.")
         return value
+
+    @model_validator(mode="after")
+    def validate_keep(self) -> GuardrailAction:
+        # A content match can be an ordinary ID number, so a person may review it as
+        # not sensitive. A provider's own marking is not open to that judgement.
+        if self.action == "keep" and self.detector != "ssn":
+            raise ValueError("Only a content-scan finding can be kept as not sensitive.")
+        if (self.action == "keep") != bool(self.review_key):
+            raise ValueError("Review the source again before keeping a column as not sensitive.")
+        return self
 
 
 @dataclass(frozen=True)
@@ -68,6 +81,9 @@ class GuardrailFinding:
 
 
 _SSN_PATTERN = re.compile(r"(?<!\d)(?!000|666|9\d\d)\d{3}[- ]?(?!00)\d{2}[- ]?(?!0000)\d{4}(?!\d)")
+
+
+_SSN_NAME_HINTS = ("ssn", "socialsec", "socsec", "taxpayer")
 
 
 def guardrail_source_key(
@@ -312,13 +328,17 @@ def matching_metadata_markers(metadata: object, configured: frozenset[str]) -> t
     return tuple(sorted(hits))
 
 
-def contains_supported_ssn(value: object) -> bool:
-    """Check one cell without returning or retaining any matched source text."""
+def _ssn_match(value: object) -> tuple[Literal["", "full", "padded"], str]:
+    """Classify one cell and return its matched digits.
+
+    "padded" means leading zeros had to be restored to match.
+    """
 
     if value is None:
-        return False
+        return "", ""
     if isinstance(value, bool):
-        return False
+        return "", ""
+    padded = False
     text = str(value).strip()
     if isinstance(value, (int, float, Decimal)) or is_numeric_text(text):
         # Numeric storage can discard leading zeros and retain a decimal
@@ -328,31 +348,94 @@ def contains_supported_ssn(value: object) -> bool:
         try:
             number = Decimal(text)
         except InvalidOperation:
-            return False
+            return "", ""
         if (
             not number.is_finite()
             or not 0 <= number <= 999_999_999
             or number != number.to_integral_value()
         ):
-            return False
-        text = str(int(number)).zfill(9)
-    return _SSN_PATTERN.search(text) is not None
+            return "", ""
+        digits = str(int(number))
+        # Text can still hold its leading zeros, and then nothing had to be restored.
+        written = re.split(r"[.eE]", text.lstrip("+"), maxsplit=1)[0]
+        padded = len(digits) < 9 and not (isinstance(value, str) and len(written) == 9)
+        text = digits.zfill(9)
+    matches = _SSN_PATTERN.findall(text)
+    if not matches:
+        return "", ""
+    digits = " ".join(re.sub(r"[- ]", "", match) for match in matches)
+    return ("padded" if padded else "full"), digits
 
 
-def scan_ssn_frame(frame: Any, *, ignored_columns: Sequence[str] = ()) -> dict[str, int]:
-    """Count matching cells by column; no matched values leave this function."""
+def contains_supported_ssn(value: object) -> bool:
+    """Check one cell without returning or retaining any matched source text."""
 
-    columns = getattr(frame, "columns", ())
-    ignored = set(ignored_columns)
-    findings: dict[str, int] = {}
-    for column in columns:
-        if str(column) in ignored:
-            continue
-        values = frame.get_column(column).to_list()
-        count = sum(1 for value in values if contains_supported_ssn(value))
-        if count:
-            findings[str(column)] = count
-    return findings
+    return bool(_ssn_match(value)[0])
+
+
+def _names_ssn(column: str) -> bool:
+    name = normalize_marker(column)
+    return any(hint in name for hint in _SSN_NAME_HINTS)
+
+
+@dataclass
+class _ColumnMatches:
+    full: int = 0
+    padded: int = 0
+    digest: int = 0
+
+
+class SsnScan:
+    """Collect one source scan's matches by column; no matched value leaves this object.
+
+    Restoring leading zeros makes almost every seven- or eight-digit ID look like an SSN.
+    Those shorter numbers count only when the column's name suggests an SSN or the column
+    also holds a full nine-digit match.
+    """
+
+    def __init__(self, key: bytes, *, ignored_columns: Iterable[str] = ()) -> None:
+        self._key = key
+        self._ignored = frozenset(ignored_columns)
+        self._columns: dict[str, _ColumnMatches] = {}
+
+    def add(self, frame: Any) -> None:
+        for column in map(str, frame.columns):
+            if column in self._ignored:
+                continue
+            found = self._columns.setdefault(column, _ColumnMatches())
+            for value in frame.get_column(column).to_list():
+                kind, digits = _ssn_match(value)
+                if not kind:
+                    continue
+                if kind == "full":
+                    found.full += 1
+                else:
+                    found.padded += 1
+                # A sum does not depend on row or batch order, which a source can change
+                # between two scans, and needs no memory for each value.
+                cell = hmac.digest(self._key, digits.encode(), "sha256")
+                found.digest = (found.digest + int.from_bytes(cell)) % (1 << 256)
+
+    def findings(self) -> list[dict[str, object]]:
+        """Return the count and the review key of each flagged column."""
+
+        return [
+            {
+                "detector": "ssn",
+                "source": "Content scan",
+                "column": column,
+                "count": found.full + found.padded,
+                "review_key": self._review_key(column, found),
+            }
+            for column, found in sorted(self._columns.items())
+            if found.full or (found.padded and _names_ssn(column))
+        ]
+
+    def _review_key(self, column: str, found: _ColumnMatches) -> str:
+        """Identify the matched values, so a "keep" decision covers only what was reviewed."""
+
+        facts = json.dumps([column, found.full + found.padded, f"{found.digest:x}"])
+        return hmac.new(self._key, facts.encode(), hashlib.sha256).hexdigest()
 
 
 def action_lookup(actions: Sequence[GuardrailAction]) -> dict[tuple[str, str], GuardrailActionName]:
@@ -363,6 +446,7 @@ __all__ = [
     "GuardrailAction",
     "GuardrailActionName",
     "GuardrailDetector",
+    "SsnScan",
     "GuardrailFinding",
     "action_lookup",
     "configured_marker_values",
@@ -374,5 +458,4 @@ __all__ = [
     "matching_metadata_markers",
     "parse_guardrail_action_values",
     "parse_guardrail_scan_result",
-    "scan_ssn_frame",
 ]

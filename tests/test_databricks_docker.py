@@ -15,10 +15,13 @@ from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
+import polars as pl
 import pytest
 
 from app.config import get_settings
+from app.connectors.base import AbortResult, ColumnSchema, ObjectSchema, TransferBatch
 from app.connectors.databricks import DatabricksConnector, databricks_workspace_id
+from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.connectors.locators import (
     DatabricksAppendPolicy,
     DatabricksCreatePolicy,
@@ -120,12 +123,8 @@ def _destination(endpoint: str) -> DatabricksConnector:
     )
 
 
-def test_postgres_types_survive_create_append_and_replace(spark_endpoint, source_rows) -> None:
-    source = PostgresConnector(connector_settings())
-    source_locator = postgres_table("public", "docker_source")
-    schema = source_transfer_schema(source.inspect_object(source_rows, source_locator))
-    destination = _destination(spark_endpoint)
-    credentials: dict[str, Any] = {
+def _credentials() -> dict[str, Any]:
+    return {
         "workspace_url": WORKSPACE_URL,
         "token": "synthetic-api-token",
         "compute_kind": "warehouse",
@@ -135,13 +134,25 @@ def test_postgres_types_survive_create_append_and_replace(spark_endpoint, source
         "connection_generation": GENERATION,
         "_publication_event": lambda *_args, **_kwargs: None,
     }
-    target = DatabricksTableLocator(
+
+
+def _target(table: str) -> DatabricksTableLocator:
+    return DatabricksTableLocator(
         workspace_id=databricks_workspace_id(WORKSPACE_URL),
         catalog=CATALOG,
         schema="analytics",
-        table="orders",
+        table=table,
         connection_generation=GENERATION,
     )
+
+
+def test_postgres_types_survive_create_append_and_replace(spark_endpoint, source_rows) -> None:
+    source = PostgresConnector(connector_settings())
+    source_locator = postgres_table("public", "docker_source")
+    schema = source_transfer_schema(source.inspect_object(source_rows, source_locator))
+    destination = _destination(spark_endpoint)
+    credentials = _credentials()
+    target = _target("orders")
 
     for policy, copies in (
         (DatabricksCreatePolicy(), 1),
@@ -195,3 +206,78 @@ def test_postgres_types_survive_create_append_and_replace(spark_endpoint, source
         "amount": "Decimal(precision=10, scale=2)",
         **dict.fromkeys(("uid", "doc", "tags", "stay", "price", "tiers"), "String"),
     }
+
+
+def _numbers(count: int, label: str | None = "x") -> tuple[ObjectSchema, TransferBatch]:
+    frame = pl.DataFrame(
+        {"id": range(count), "label": [label] * count},
+        schema={"id": pl.Int32, "label": pl.String},
+    )
+    schema = ObjectSchema(
+        locator=postgres_table("public", "numbers"),
+        columns=tuple(ColumnSchema(name, str(dtype)) for name, dtype in frame.schema.items()),
+    )
+    return schema, TransferBatch(frame, count, int(frame.estimated_size()), 1)
+
+
+def test_a_batch_loads_with_one_staging_commit(spark_endpoint) -> None:
+    destination = _destination(spark_endpoint)
+    schema, batch = _numbers(20_000)
+    session = destination.prepare_destination(
+        _credentials(),
+        _target("numbers"),
+        schema,
+        DatabricksCreatePolicy(),
+        run_id=str(uuid.uuid4()),
+    )
+    destination.write_batch(session, batch)
+
+    cursor = spark_sql_connect(spark_endpoint)().cursor()
+    cursor.execute(f"DESCRIBE HISTORY {CATALOG}.staging.{session.staging_name}")
+    assert len(cursor.fetchall()) == 2  # CREATE TABLE and one INSERT
+    destination.finalize(session)
+    cursor.execute(f"SELECT count(*), sum(id) FROM {CATALOG}.analytics.numbers")
+    assert cursor.fetchall() == [(20_000, sum(range(20_000)))]
+
+
+def test_a_staged_value_that_does_not_fit_stops_the_load(spark_endpoint) -> None:
+    destination = _destination(spark_endpoint)
+    schema, _batch = _numbers(1)
+    session = destination.prepare_destination(
+        _credentials(),
+        _target("overflow"),
+        schema,
+        DatabricksCreatePolicy(),
+        run_id=str(uuid.uuid4()),
+    )
+    frame = pl.DataFrame({"id": [2**40], "label": ["x"]})
+    with pytest.raises(ConnectorError):
+        destination.write_batch(session, TransferBatch(frame, 1, 8, 1))
+    cursor = spark_sql_connect(spark_endpoint)().cursor()
+    cursor.execute(f"SELECT count(*) FROM {CATALOG}.staging.{session.staging_name}")
+    assert cursor.fetchall() == [(0,)]
+    assert destination.abort(session) is AbortResult.ROLLED_BACK
+
+
+def test_a_constraint_violation_is_a_definite_failure(spark_endpoint) -> None:
+    cursor = spark_sql_connect(spark_endpoint)().cursor()
+    cursor.execute(
+        f"CREATE TABLE {CATALOG}.analytics.strict (id INT, label STRING NOT NULL) USING DELTA"
+    )
+    destination = _destination(spark_endpoint)
+    schema, batch = _numbers(3, label=None)
+    events: list[str] = []
+    credentials = {**_credentials(), "_publication_event": lambda event, **_: events.append(event)}
+    session = destination.prepare_destination(
+        credentials, _target("strict"), schema, DatabricksAppendPolicy(), run_id=str(uuid.uuid4())
+    )
+    destination.write_batch(session, batch)
+
+    with pytest.raises(ConnectorError) as rejected:
+        destination.finalize(session)
+
+    assert rejected.value.code is TransferErrorCode.DESTINATION_CONFLICT
+    assert destination.abort(session) is AbortResult.ROLLED_BACK
+    assert events[-2:] == ["publish_rejected", "abort_confirmed"]
+    cursor.execute(f"SELECT count(*) FROM {CATALOG}.analytics.strict")
+    assert cursor.fetchall() == [(0,)]

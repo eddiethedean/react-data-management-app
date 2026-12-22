@@ -204,7 +204,7 @@ findings and saved decisions, resolve the required actions or select an allowed 
 a new run. Retrying the unchanged blocked run cannot resolve the finding.
 
 Enqueue preflight does not repeat the content scan. The worker scans the complete extracted source
-and resolves saved Hash/Remove choices before destination staging, including findings in later
+and resolves saved choices before destination staging, including findings in later
 batches. A selected action in a failed or cancelled review does not prove that the destination
 committed it; inspect the separate execution and destination outcomes. Uncertain publication still
 requires reconciliation through the procedure above.
@@ -219,12 +219,13 @@ for detector scope, marker configuration, key scope, and deployment controls.
 
 The in-process janitor drops eligible expired events, terminal runs, catalog cache rows, and old spool files.
 Unreviewed reconciliation runs retain their evidence. Runs/events with a Databricks publication
-outside `complete`/`unchanged`, or with an active target fence, are retained even beyond
+outside `complete`/`unchanged`/`released`, or with an active target fence, are retained even beyond
 `PIPELINE_RUN_RETENTION_DAYS` / `PIPELINE_EVENT_RETENTION_DAYS`. This includes confirmed commits
 whose staging cleanup is pending; recording reconciliation review does not remove that hold.
 Inspect the run's publication state, resolve provider recovery/cleanup through the normal worker,
-and approve longer retention of protected staging data. Do not delete publication rows or manually
-clear a fence to force expiry. Other independently eligible local cache/spool cleanup still runs.
+and approve longer retention of protected staging data. Do not delete publication rows or edit
+a fence in the database. When recovery cannot finish, use the
+[audited release](../providers/databricks.md) after checking the destination. Other independently eligible local cache/spool cleanup still runs.
 Restart the app after correcting a runtime failure so the lifecycle supervisor can resume recovery
 and cleanup. See the [diagnostic event dictionary](../diagnostics-event-dictionary.md) for the
 allowlisted schema and permitted traceback behavior.

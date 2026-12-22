@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from collections.abc import Mapping
 
+from app.config import Settings
 from app.connectors.base import ColumnSchema, ObjectSchema
 from app.connectors.errors import ConnectorError, TransferErrorCode
+
+
+def guardrail_review_hmac_key(settings: Settings, user_id: str) -> bytes:
+    """Key the digest that ties a "keep" decision to the values its owner reviewed."""
+
+    key = settings.api_token_key_ring[settings.api_token_active_key_id]
+    context = b"data-mover-guardrail-review-v1\x00" + user_id.encode("utf-8")
+    return hmac.new(key, context, hashlib.sha256).digest()
 
 
 def project_schema_for_guardrails(schema: ObjectSchema, actions: Mapping[str, str]) -> ObjectSchema:

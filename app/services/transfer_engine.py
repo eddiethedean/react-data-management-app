@@ -51,9 +51,8 @@ from app.connectors.registry import (
 from app.domain.feedback import DataImpact
 from app.domain.pipelines.guardrails import (
     GuardrailAction,
-    action_lookup,
+    SsnScan,
     databricks_guardrail_source_key,
-    scan_ssn_frame,
 )
 from app.models import PipelineRun
 from app.services import pipeline_runs
@@ -66,7 +65,10 @@ from app.services.column_casting import (
     cast_batch_columns,
     source_transfer_schema,
 )
-from app.services.guardrail_schema import project_schema_for_guardrails
+from app.services.guardrail_schema import (
+    guardrail_review_hmac_key,
+    project_schema_for_guardrails,
+)
 from app.services.pipeline_metadata import manifest_metadata
 from app.services.pipeline_state import RunConflictError
 
@@ -424,18 +426,25 @@ def _effective_actions(
     findings: list[dict[str, object]],
     actions: list[GuardrailAction],
 ) -> tuple[dict[str, str], list[dict[str, object]]]:
-    by_finding = action_lookup(actions)
+    by_finding = {(action.detector, action.column): action for action in actions}
     effective: dict[str, set[str]] = {}
     resolved_findings: list[dict[str, object]] = []
     for finding in findings:
         detector = str(finding.get("detector") or "")
         column = str(finding.get("column") or "")
-        selected = by_finding.get((detector, column))
+        saved = by_finding.get((detector, column))
+        selected = saved.action if saved else None
         resolved = dict(finding)
+        review_key = resolved.pop("review_key", None)
+        if saved and saved.action == "keep" and review_key not in (None, saved.review_key):
+            # The person reviewed other values, so their decision does not cover these.
+            selected = None
+            resolved["review_changed"] = True
         resolved["action"] = selected
         resolved["outcome"] = "applied" if selected else "review_required"
         resolved_findings.append(resolved)
-        if selected:
+        # A kept column was reviewed as not sensitive, so it needs no transform.
+        if selected and selected != "keep":
             effective.setdefault(column, set()).add(selected)
     resolved_actions = {
         column: "remove" if "remove" in values else "hash" for column, values in effective.items()
@@ -834,11 +843,14 @@ def execute_transfer(
     source_schema_columns: tuple[str, ...] = ()
     scanned_rows = 0
     scanned_bytes = 0
-    ssn_counts: dict[str, int] = {}
     metadata_findings = _metadata_guardrail_findings(source_schema)
     metadata_sensitive_columns = {
         str(finding["column"]) for finding in metadata_findings if finding.get("column")
     }
+    ssn_scan = SsnScan(
+        guardrail_review_hmac_key(settings, run.user_id),
+        ignored_columns=metadata_sensitive_columns,
+    )
     spool = _EncryptedBatchSpool(
         run_id=run.id,
         maximum_bytes=settings.pipeline_max_spool_bytes,
@@ -940,11 +952,7 @@ def execute_transfer(
                     sequence=extracted_batch.sequence,
                 )
             source_schema_columns = expected
-            for column, count in scan_ssn_frame(
-                extracted_batch.frame,
-                ignored_columns=tuple(sorted(metadata_sensitive_columns)),
-            ).items():
-                ssn_counts[column] = ssn_counts.get(column, 0) + count
+            ssn_scan.add(extracted_batch.frame)
             spool.append(extracted_batch)
             if (clock() - last_heartbeat).total_seconds() >= min(
                 10, settings.pipeline_lease_seconds / 3
@@ -1002,16 +1010,7 @@ def execute_transfer(
                     retryable=False,
                 )
 
-        findings = [*metadata_findings]
-        findings.extend(
-            {
-                "detector": "ssn",
-                "source": "Content scan",
-                "column": column,
-                "count": count,
-            }
-            for column, count in sorted(ssn_counts.items())
-        )
+        findings = [*metadata_findings, *ssn_scan.findings()]
         finding_keys = {
             (str(finding.get("detector") or ""), str(finding.get("column") or ""))
             for finding in findings
@@ -1080,7 +1079,8 @@ def execute_transfer(
             if (action.detector, action.column)
             in {
                 (str(finding.get("detector") or ""), str(finding.get("column") or ""))
-                for finding in findings
+                for finding in resolved_findings
+                if finding.get("action")
             }
         ]
         # Persist the selected decision as pending until destination commit.
@@ -1104,8 +1104,18 @@ def execute_transfer(
             if unresolved and blocked_reason == "One or more findings still need an action.":
                 summary = (
                     "Sensitive-data guardrails blocked the run before destination writes. "
-                    "Review the flagged source columns and choose Hash or Remove."
+                    "Review the flagged source columns and choose an action for each."
                 )
+                changed = [
+                    str(finding["column"])
+                    for finding in resolved_findings
+                    if finding.get("review_changed")
+                ]
+                if changed:
+                    summary += (
+                        " Matched values changed since these columns were kept as not sensitive: "
+                        f"{', '.join(changed)}."
+                    )
             elif "destination key" in blocked_reason:
                 summary = (
                     "Sensitive-data guardrails blocked the run before destination writes because "
@@ -1412,13 +1422,19 @@ def execute_transfer(
             ),
             guardrail={
                 **guardrail,
-                "outcome": "applied" if applied_actions else "clear",
-                "execution_outcome": "completed" if applied_actions else "not_applicable",
+                "outcome": "applied" if effective_actions else "clear",
+                "execution_outcome": "completed" if effective_actions else "not_applicable",
                 "destination_outcome": "committed",
                 "findings": [
                     {
                         **finding,
-                        "outcome": ("applied" if finding.get("action") else finding.get("outcome")),
+                        "outcome": (
+                            "kept"
+                            if finding.get("action") == "keep"
+                            else "applied"
+                            if finding.get("action")
+                            else finding.get("outcome")
+                        ),
                     }
                     for finding in resolved_findings
                 ],

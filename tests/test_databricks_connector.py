@@ -10,9 +10,7 @@ from typing import Any, cast
 import polars as pl
 import pytest
 from databricks.sdk.service import compute
-from databricks.sql.parameters import (
-    TimestampNTZParameter,  # pyright: ignore[reportPrivateImportUsage]
-)
+from databricks.sql.exc import ServerOperationError
 
 from app.config import Settings, get_settings
 from app.connectors.base import AbortResult, TransferBatch
@@ -27,6 +25,7 @@ from app.connectors.databricks import (
     _publication_target_marker,
     _quote,
     _sql_type,
+    _staging_payloads,
     _tag_marker,
 )
 from app.connectors.errors import ConnectorError, TransferErrorCode
@@ -246,7 +245,16 @@ def test_databricks_writer_creates_matching_timestamp_delta_types(
     assert f"`occurred` {expected_delta_type}" in create_statement
 
 
-def test_databricks_writer_binds_ntz_values_as_ntz_parameters() -> None:
+def _staged_rows(harness: _SQLHarness, start: int = 0) -> list[tuple[str, list[list[str | None]]]]:
+    """Return each staging INSERT with the rows decoded from its single parameter."""
+    return [
+        (statement, json.loads(parameters[0]))
+        for statement, parameters in harness.statements[start:]
+        if statement.startswith("INSERT INTO `private`.`staging`")
+    ]
+
+
+def test_databricks_writer_casts_ntz_values_to_ntz() -> None:
     harness = _SQLHarness()
     connector, credentials = _sql_connector(harness)
     credentials["_publication_event"] = lambda *_args, **_details: None
@@ -269,14 +277,9 @@ def test_databricks_writer_binds_ntz_values_as_ntz_parameters() -> None:
         TransferBatch(frame=frame, row_count=1, byte_count=int(frame.estimated_size()), sequence=1),
     )
 
-    parameters = next(
-        parameters
-        for statement, parameters in harness.statements
-        if statement.startswith("INSERT INTO `private`.`staging`")
-    )
-    bound_value = parameters[0][0]
-    assert isinstance(bound_value, TimestampNTZParameter)
-    assert bound_value.value == value
+    statement, rows = _staged_rows(harness)[0]
+    assert "CAST(record[0] AS TIMESTAMP_NTZ)" in statement
+    assert rows == [["2026-10-27T12:00:00"]]
 
 
 @pytest.mark.parametrize(
@@ -423,9 +426,6 @@ class _SQLCursor:
         result = self.rows[self.fetch_index : self.fetch_index + size]
         self.fetch_index += len(result)
         return result
-
-    def executemany(self, statement: str, rows) -> None:
-        self.harness.statements.append((statement, list(rows)))
 
     def cancel(self) -> None:
         self.cancelled = True
@@ -721,27 +721,23 @@ def test_postgres_source_types_publish_to_databricks(postgres_credentials, polic
         in declarations
     )
     assert all(f"`{name}` STRING" in declarations for name in text_columns)
-    written_rows = [
-        row
-        for statement, parameters in harness.statements
-        if statement.startswith("INSERT INTO `private`.`staging`")
-        for row in parameters
+    ((staging_insert, written_rows),) = _staged_rows(harness)
+    assert written_rows == [
+        [
+            "7",
+            "example",
+            "true",
+            "1.5",
+            "2.5",
+            "2026-10-21",
+            "2026-10-21T12:30:00",
+            b"payload".hex(),
+            "123.45",
+            *values[9:],
+        ]
     ]
-    assert len(written_rows) == 1
-    written_row = written_rows[0]
-    occurred = written_row[6]
-    assert isinstance(occurred, TimestampNTZParameter)
-    assert (*written_row[:6], occurred.value, *written_row[7:]) == (
-        *values[:7],
-        b"payload".hex(),
-        *values[8:],
-    )
-    staging_insert = next(
-        statement
-        for statement, _ in harness.statements
-        if statement.startswith("INSERT INTO `private`.`staging`")
-    )
-    assert staging_insert.endswith(f"VALUES ({', '.join(['?'] * 7 + ['unhex(?)'] + ['?'] * 7)})")
+    assert "ELSE unhex(record[7]) END" in staging_insert
+    assert "ELSE CAST(record[8] AS DECIMAL(10,2)) END" in staging_insert
     # SET stores its value as raw text, so the run ID must be in the statement itself.
     assert (
         "SET spark.databricks.delta.commitInfo.userMetadata = 11111111-1111-4111-8111-111111111111",
@@ -1492,6 +1488,7 @@ def test_staging_batches_bind_values_by_column_name_and_split_large_payloads(
     if reordered:
         frame = frame.select("ssn", "id")
     boundary = len(harness.statements)
+    monkeypatch.setattr("app.connectors.databricks._STAGING_STATEMENT_ROWS", 500)
 
     result = connector.write_batch(
         session,
@@ -1500,18 +1497,105 @@ def test_staging_batches_bind_values_by_column_name_and_split_large_payloads(
         ),
     )
 
-    inserts = harness.statements[boundary:]
-    assert len(inserts) == 2
-    assert [len(parameters) for _statement, parameters in inserts] == [500, 1]
-    assert [row for _statement, parameters in inserts for row in parameters] == list(
-        zip(range(501), values, strict=True)
-    )
-    assert all("(`id`, `ssn`) VALUES (?, ?)" in statement for statement, _ in inserts)
+    inserts = _staged_rows(harness, boundary)
+    assert [len(rows) for _statement, rows in inserts] == [500, 1]
+    assert [row for _statement, rows in inserts for row in rows] == [
+        [str(index), value] for index, value in enumerate(values)
+    ]
+    assert all("(`id`, `ssn`) SELECT" in statement for statement, _ in inserts)
     assert all("DROP TABLE orders" not in statement for statement, _ in inserts)
     assert result.rows_acknowledged == 501
     assert result.bytes_acknowledged == frame.estimated_size()
     assert events.count("batch_written") == 1
     assert connector.abort(session) is AbortResult.ROLLED_BACK
+
+
+def test_staging_payloads_stay_within_the_statement_size(monkeypatch) -> None:
+    monkeypatch.setattr("app.connectors.databricks._STAGING_PAYLOAD_BYTES", 60)
+    rows = [("a" * 20,), ("b" * 20,), ("c" * 200,), ("d",), (None,)]
+
+    payloads = [json.loads(payload) for payload in _staging_payloads(iter(rows))]
+
+    # A single row above the limit is sent on its own instead of being dropped.
+    assert [len(payload) for payload in payloads] == [2, 1, 2]
+    assert [tuple(row) for payload in payloads for row in payload] == rows
+
+
+def test_staging_payload_limit_counts_utf8_bytes(monkeypatch) -> None:
+    monkeypatch.setattr("app.connectors.databricks._STAGING_PAYLOAD_BYTES", 100)
+    rows = [("界" * 10,)] * 9 + [("é" * 7,)] * 9
+
+    payloads = list(_staging_payloads(iter(rows)))
+
+    assert max(len(payload.encode()) for payload in payloads) <= 100
+    assert [tuple(row) for payload in payloads for row in json.loads(payload)] == rows
+
+
+def _reject_publication(monkeypatch, message: str) -> None:
+    original = _SQLCursor.execute
+
+    def execute(cursor, statement, parameters=None):
+        original(cursor, statement, parameters)
+        if statement.startswith("INSERT INTO `main`"):
+            raise ServerOperationError(message)
+
+    monkeypatch.setattr(_SQLCursor, "execute", execute)
+
+
+@pytest.mark.parametrize(
+    ("message", "code"),
+    [
+        ("[DELTA_NOT_NULL_CONSTRAINT_VIOLATED] private SQLSTATE: 23502", "destination_conflict"),
+        ("[DELTA_NOT_NULL_CONSTRAINT_VIOLATED] private", "destination_conflict"),
+        ("[CAST_OVERFLOW] private SQLSTATE: 22003", "schema_drift"),
+        ("[INSUFFICIENT_PERMISSIONS] private SQLSTATE: 42501", "permission_denied"),
+    ],
+)
+def test_rejected_publication_is_a_definite_failure(monkeypatch, message: str, code: str) -> None:
+    harness = _SQLHarness(exists=True)
+    connector, _credentials, session, events = _prepare_two_column_load(
+        monkeypatch, harness, DatabricksAppendPolicy()
+    )
+    _reject_publication(monkeypatch, message)
+
+    with pytest.raises(ConnectorError) as rejected:
+        connector.finalize(session)
+
+    assert rejected.value.code == code
+    assert not rejected.value.retryable
+    assert "private" not in rejected.value.summary
+    assert events[-2:] == ["publish_submitted", "publish_rejected"]
+    assert connector.abort(session) is AbortResult.ROLLED_BACK
+    assert events[-1] == "abort_confirmed"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "The operation failed without a state",
+        "[INTERNAL_ERROR] SQLSTATE: XX000",
+        "Statement failed. SQLSTATE: 42501",
+        "[DELTA_POST_COMMIT_HOOK_FAILED] Committing succeeded but a hook failed: SQLSTATE: 42501",
+        "Post-commit hook failed: [INSUFFICIENT_PERMISSIONS] private SQLSTATE: 42501",
+        "[INSUFFICIENT_PERMISSIONS] raised by [DELTA_POST_COMMIT_HOOK_FAILED] SQLSTATE: 42501",
+        "[TABLE_OR_VIEW_ALREADY_EXISTS] private SQLSTATE: 42P07",
+        "[DELTA_POST_COMMIT_HOOK_FAILED] [DELTA_NOT_NULL_CONSTRAINT_VIOLATED]",
+        "[DELTA_POST_COMMIT_HOOK_FAILED] caused by [X] SQLSTATE: 42501. SQLSTATE: 2DKD0",
+    ],
+)
+def test_unclear_publication_errors_stay_uncertain(monkeypatch, message: str) -> None:
+    harness = _SQLHarness(exists=True)
+    connector, _credentials, session, events = _prepare_two_column_load(
+        monkeypatch, harness, DatabricksAppendPolicy()
+    )
+    _reject_publication(monkeypatch, message)
+
+    with pytest.raises(ConnectorError) as uncertain:
+        connector.finalize(session)
+
+    assert uncertain.value.code is TransferErrorCode.PUBLISH_UNCERTAIN
+    assert events[-1] == "publish_uncertain"
+    assert connector.abort(session) is AbortResult.UNCERTAIN
 
 
 @pytest.mark.parametrize("extra_column", [False, True], ids=["missing-column", "extra-column"])

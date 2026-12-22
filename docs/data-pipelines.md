@@ -29,7 +29,7 @@ The saved definition contains:
   operations require explicit metadata-visibility verification);
 - a typed write policy, such as PostgreSQL append/upsert/replace, Foundry file replace, or
   Databricks create/append/replace when writer prerequisites are met; and
-- saved Hash or Remove decisions for detected sensitive columns.
+- saved Hash, Remove or keep decisions for detected sensitive columns.
 
 Credentials are deliberately absent. The definition refers to the owner's provider slots, and the
 runtime decrypts the necessary credential bundles only after it claims a run. The separate catalog
@@ -179,7 +179,7 @@ so worker and cancellation transactions cannot publish the same sequence.
 | `queued` | Persist the snapshot and wait for the app runtime to claim a lease. |
 | `validating` | Parse the snapshot, resolve the owner's credentials, test both connections, inspect the source schema, verify configured Foundry sensitivity metadata, and collect best-effort destination metadata. An unavailable or malformed sensitivity response fails closed. |
 | `extracting` | Read and scan the complete source in bounded Polars batches before destination staging. The worker records SSN-match counts only and encrypts a temporary batch spool. It blocks table-level markings, unresolved findings, missing marked columns, or a required key selected for removal. A single oversized row or a spool over its configured limit fails before writes. |
-| `loading` | Prepare the destination, transform every reviewed batch with the saved Hash or Remove decisions before handing it to the writer, and persist acknowledged counters. |
+| `loading` | Prepare the destination, transform every reviewed batch with the saved decisions before handing it to the writer, and persist acknowledged counters. |
 | `verifying` | Finalize the destination and capture provider-appropriate manifests, counts, checksums, remote IDs, and schema metadata when available. |
 | terminal | Persist `succeeded`, `blocked`, `failed`, `cancelled`, or `failed_needs_reconciliation` and release the lease. A `blocked` run confirms no destination writes occurred. |
 
@@ -211,7 +211,7 @@ yet execute user-defined data-quality rules:
 | Credential field validation and connection test | Connection setup | Confirm that a credential bundle is well formed and can reach its provider. |
 | Route, capability, locator, ownership, and write-policy validation | Save | Prevent unsupported or cross-owner definitions. |
 | Read-only source and destination readiness checks | Run submission, before enqueue and extraction | Catch stale source objects or permissions and destination access, schema, write-policy, or Foundry dataset/branch problems before a worker starts writing. |
-| Foundry sensitivity metadata and SSN content scan | Before destination staging | Detect configured Foundry table/column markers and supported SSN patterns. Table-level markings and unresolved column findings block writes; a column action hashes or removes the full affected column. |
+| Foundry sensitivity metadata and SSN content scan | Before destination staging | Detect configured Foundry table/column markers and supported SSN patterns. Table-level markings and unresolved column findings block writes; a column action hashes or removes the full affected column, or keeps a content match reviewed as not sensitive. |
 | Batch column-set and row/byte limit checks | During extraction/load | Detect column drift and enforce bounded execution, including rejecting one indivisible oversized row. |
 | Destination finalization and manifest capture | After load | Record provider-appropriate evidence about what the destination acknowledged. |
 
@@ -234,7 +234,13 @@ punctuation. The connector reads every resource-marking page and treats unavaila
 metadata as a failure instead of a clean result. Table-level markings block the run before source
 extraction. Column-level metadata findings require a saved
 Hash or Remove choice. The content scan checks untagged columns for SSN patterns; each match
-requires a saved Hash or Remove choice. Hashing uses deterministic
+requires a saved Hash or Remove choice, or **Not sensitive, keep values** when a person has checked
+that the matches are ordinary numbers. Keeping a column is not offered for provider markings.
+A keep decision covers only the matched values that were reviewed. If they change, including when
+new matching rows arrive, the next run is blocked before any write until someone reviews the source
+again. Rotating the active connection-encryption key also ends saved keep decisions.
+Seven- and eight-digit numbers are checked as SSNs with lost leading zeros only when the column name
+suggests an SSN or the column also holds a nine-digit match. Hashing uses deterministic
 HMAC-SHA256 with a key derived from the active connection-encryption key and scoped to the user and
 pipeline. Hashes preserve nulls and are emitted as strings; Remove drops the column. For an existing
 PostgreSQL target, Remove transactionally drops that column and its prior values from the target

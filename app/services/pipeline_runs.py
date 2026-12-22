@@ -748,6 +748,19 @@ def record_reconciliation_review(db: Session, *, user: User, run_id: str) -> Pip
     run = owned_run(db, user=user, run_id=run_id)
     if not _run_requires_reconciliation_review(run):
         raise ValueError("This pipeline run does not require reconciliation review.")
+    mark_reconciliation_reviewed(db, run)
+    db.commit()
+    db.refresh(run)
+    return run
+
+
+def reconciliation_review_pending(run: PipelineRun) -> bool:
+    return _run_requires_reconciliation_review(run) and not _reconciliation_reviewed(run)
+
+
+def mark_reconciliation_reviewed(db: Session, run: PipelineRun) -> None:
+    """Record the review in the caller's transaction, so later runs can use the destination."""
+
     try:
         verification = json.loads(run.verification_json or "{}")
     except (TypeError, ValueError):
@@ -759,9 +772,6 @@ def record_reconciliation_review(db: Session, *, user: User, run_id: str) -> Pip
     run.reconciliation_reviewed_at = reviewed_at
     run.verification_json = json.dumps(redact_mapping(verification), separators=(",", ":"))
     append_event(db, run, "Operator recorded reconciliation review.", stage="reconcile")
-    db.commit()
-    db.refresh(run)
-    return run
 
 
 def owned_run(db: Session, *, user: User, run_id: str) -> PipelineRun:
@@ -1168,7 +1178,8 @@ def _record_guardrail_terminal_outcome(
         return
     scanned_rows = document.get("scanned_rows")
     has_selected_action = isinstance(findings, list) and any(
-        isinstance(finding, dict) and finding.get("action") for finding in findings
+        isinstance(finding, dict) and finding.get("action") not in {None, "", "keep"}
+        for finding in findings
     )
     transformed_rows = max(0, int(run.source_rows or 0))
     scanned_rows = max(0, scanned_rows) if isinstance(scanned_rows, int) else 0
@@ -1695,7 +1706,7 @@ def janitor(db: Session, settings) -> dict[str, int]:
         db.scalars(
             select(DatabricksPublication.run_id).where(
                 or_(
-                    DatabricksPublication.state.not_in(("complete", "unchanged")),
+                    DatabricksPublication.state.not_in(("complete", "unchanged", "released")),
                     DatabricksPublication.active_target_key.is_not(None),
                 )
             )

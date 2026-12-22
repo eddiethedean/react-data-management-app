@@ -129,7 +129,7 @@ def run_outcome(run: Any) -> FeedbackOutcome | None:
             severity=FeedbackSeverity.WARNING,
             title="Sensitive-data review is required.",
             message=(
-                "No destination writes occurred. Review the flagged columns, choose Hash or Remove, "
+                "No destination writes occurred. Review the flagged columns, choose an action for each, "
                 "save the route, then start a new run."
             ),
             action=FeedbackAction.RECONFIGURE,

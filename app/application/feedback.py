@@ -94,7 +94,7 @@ _PIPELINE_FAILURE_COPY = {
     ),
     TransferErrorCode.SENSITIVE_DATA_GUARDRAIL_BLOCKED: (
         "Sensitive-data review is required.",
-        "No destination writes occurred. Review the flagged columns, choose Hash or Remove, save the route, then start a new run.",
+        "No destination writes occurred. Review the flagged columns, choose an action for each, save the route, then start a new run.",
         FeedbackAction.RECONFIGURE,
         DataImpact.UNCHANGED,
     ),

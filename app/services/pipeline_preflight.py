@@ -120,7 +120,9 @@ def project_guardrail_schema(
 
     by_column: dict[str, str] = {}
     for action in actions:
-        if any(column.name == action.column for column in source_schema.columns):
+        if action.action != "keep" and any(
+            column.name == action.column for column in source_schema.columns
+        ):
             if action.action == "remove" or by_column.get(action.column) != "remove":
                 by_column[action.column] = action.action
     return project_schema_for_guardrails(source_schema, by_column)

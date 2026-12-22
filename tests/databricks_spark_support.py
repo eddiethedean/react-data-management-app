@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx2
 import pytest
+from databricks.sql.exc import ServerOperationError
 from databricks.sql.parameters.native import DbsqlParameterBase, dbsql_parameter_from_primitive
 
 from tests.databricks_tools_support import TOOLS, require_tool
@@ -130,7 +131,8 @@ class SparkConnection:
         response = self._client.post(path, json=body)
         payload = response.json()
         if "error" in payload:
-            raise RuntimeError(payload["error"])
+            # The Databricks driver reports a failed statement with this exception.
+            raise ServerOperationError(payload["error"])
         return payload
 
     def execute(self, statement: str, parameters: Any) -> dict[str, Any]:
@@ -162,11 +164,6 @@ class SparkCursor:
         result = self._connection.execute(statement, parameters)
         self.description = [(name,) for name in result["columns"]]
         self._rows = [tuple(_decode(value) for value in row) for row in result["rows"]]
-        return self
-
-    def executemany(self, statement: str, rows: Any) -> SparkCursor:
-        for row in rows:
-            self.execute(statement, row)
         return self
 
     def fetchone(self) -> tuple[Any, ...] | None:

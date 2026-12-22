@@ -216,19 +216,34 @@ def test_react_edit_preserves_saved_actions_until_explicitly_cleared(demo_server
             "score": "remove",
         }
 
+        review_keys = iter(("a" * 64, "b" * 64))
         page.get_by_role("row").filter(has_text="Saved decisions edited").get_by_role(
             "button", name="Edit", exact=True
         ).click()
         page.route(
             f"{base_api}/catalog/postgres/scan",
             lambda route: route.fulfill(
-                json={"items": [{"detector": "ssn", "column": "score", "count": "1"}]}
+                json={
+                    "items": [
+                        {
+                            "detector": "ssn",
+                            "column": "score",
+                            "count": "1",
+                            "review_key": next(review_keys),
+                        }
+                    ]
+                }
             ),
-            times=1,
         )
         source.get_by_role("button", name="Review source schema").click()
         expect(score).to_contain_text("1 matches")
         expect(score.get_by_role("option", name="No longer needed")).to_have_count(0)
+        score.get_by_label("Action").select_option(label="Not sensitive, keep values")
+        expect(score.get_by_label("Action")).to_have_value("keep")
+        source.get_by_role("button", name="Review source again").click()
+        expect(score).to_contain_text("Changed since you kept it")
+        expect(score.get_by_label("Action")).to_have_value("")
+        page.unroute(f"{base_api}/catalog/postgres/scan")
         unit.get_by_label("Action").select_option(label="No longer needed")
         save = page.get_by_role("button", name="Save pipeline")
         score.get_by_label("Action").select_option("")

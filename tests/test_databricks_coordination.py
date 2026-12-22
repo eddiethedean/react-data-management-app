@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import json
+import sys
 from collections.abc import Callable
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
 
+from app import cli
 from app.config import get_settings
 from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.database import SessionLocal
 from app.domain.locators import DatabricksTableLocator
 from app.models import (
+    AuditEvent,
     DatabricksComputeAttempt,
     DatabricksPublication,
     PipelineRun,
@@ -20,6 +25,7 @@ from app.models import (
     UserSecret,
     utcnow,
 )
+from app.services import databricks_publication, secrets
 from app.services.databricks_compute import (
     cancel_compute_observation,
     claim_due_attempt,
@@ -33,13 +39,20 @@ from app.services.databricks_compute import (
 from app.services.databricks_publication import (
     process_pending_publication_recovery,
     record_publication_event,
+    release_publication_target,
 )
-from app.services.pipeline_runs import claim_run, defer_run_for_databricks_compute
+from app.services.pipeline_runs import (
+    claim_run,
+    defer_run_for_databricks_compute,
+    require_destination_reconciled,
+)
+from app.services.run_evidence import publication_evidence
 from app.services.secrets import (
     SecretStorageError,
     decrypt_user_credentials_for_run,
     store_user_credentials,
 )
+from tests.helpers import ADMIN_EMAIL, API, csrf_headers, web_login
 
 
 def _credentials(generation: str = "revision-1") -> dict[str, str]:
@@ -306,6 +319,35 @@ def test_compute_observation_cancellation_is_owner_scoped_and_fences_pollers(
         saved = db.get(DatabricksComputeAttempt, attempt_id)
         assert saved is not None
         assert saved.status == "ready"
+
+
+def test_cancelled_observation_stops_blocking_other_users_after_its_deadline(
+    access_app, make_user
+) -> None:
+    owner = make_user("dbx.stopped.owner@example.gov")
+    other = make_user("dbx.stopped.other@example.gov")
+    with SessionLocal() as db:
+        stopped, _ = create_compute_attempt(
+            db, user=owner, credentials=_credentials(), settings=get_settings()
+        )
+        db.commit()
+        assert cancel_compute_observation(db, user_id=owner.id, attempt_id=stopped.id)
+
+        waiting, created = create_compute_attempt(
+            db, user=other, credentials=_credentials("other"), settings=get_settings()
+        )
+        assert (waiting.id, created) == (stopped.id, False)
+
+        stopped.deadline_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+        started, created = create_compute_attempt(
+            db, user=other, credentials=_credentials("other"), settings=get_settings()
+        )
+        db.commit()
+        assert created
+        assert started.user_id == other.id
+        db.refresh(stopped)
+        assert (stopped.status, stopped.active_key) == ("timed_out", None)
 
 
 def test_resuming_cancelled_compute_observation_after_deadline_times_out(
@@ -625,6 +667,133 @@ def test_databricks_publication_serializes_target_and_keeps_uncertain_lock(
                 staging_name="private.staging.data_mover_22222222222242228222222222222222",
             )
         assert still_conflicted.value.code is TransferErrorCode.DESTINATION_CONFLICT
+
+
+def test_rejected_publication_releases_target_once_staging_is_dropped(
+    access_app, make_user
+) -> None:
+    owner = make_user("dbx.rejected@example.gov")
+    with SessionLocal() as db:
+        run = _run(owner.id, run_id="11111111-1111-4111-8111-111111111111", lease_token="lease-1")
+        db.add(run)
+        db.commit()
+        states = []
+        for event in (
+            "prepare_started",
+            "publish_submitted",
+            "publish_rejected",
+            "abort_confirmed",
+        ):
+            record = record_publication_event(
+                db,
+                run_id=run.id,
+                lease_token="lease-1",
+                user_id=owner.id,
+                locator=_locator(),
+                connection_generation="revision-1",
+                write_mode="databricks_append",
+                event=event,
+            )
+            states.append((record.state, record.active_target_key is not None))
+    assert states == [
+        ("preparing", True),
+        ("publishing", True),
+        ("staging", True),
+        ("unchanged", False),
+    ]
+
+
+@pytest.mark.parametrize("state", ["uncertain", "cleanup_required"])
+def test_owner_can_release_a_target_after_review(access_app, make_user, state: str) -> None:
+    owner = make_user("dbx.release@example.gov")
+    other = make_user("dbx.release.other@example.gov")
+    with SessionLocal() as db:
+        run_id = _create_recovery_candidate(db, owner=owner, generation="revision-1", state=state)
+        run = db.get(PipelineRun, run_id)
+        assert run is not None
+        run.reconciliation_required = True
+        db.commit()
+        evidence = publication_evidence(db, run)
+        assert evidence is not None and evidence.releasable
+
+        with pytest.raises(LookupError):
+            release_publication_target(db, run_id=run_id, actor=other)
+        with pytest.raises(ValueError, match="Record your destination review"):
+            release_publication_target(db, run_id=run_id, actor=owner)
+        run.reconciliation_reviewed_at = utcnow()
+        db.commit()
+
+        record = release_publication_target(db, run_id=run_id, actor=owner)
+        assert (record.state, record.active_target_key) == ("released", None)
+        evidence = publication_evidence(db, run)
+        assert evidence is not None and not evidence.releasable
+        event = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == "databricks.publication_target_released"
+            )
+        )
+        assert event is not None
+        with pytest.raises(ValueError, match="no longer locks"):
+            release_publication_target(db, run_id=run_id, actor=owner)
+
+
+def test_operator_command_releases_a_target_but_not_an_active_run(access_app, make_user) -> None:
+    owner = make_user("dbx.release.cli@example.gov")
+    with SessionLocal() as db:
+        run_id = _create_recovery_candidate(
+            db, owner=owner, generation="revision-1", state="uncertain"
+        )
+        run = db.get(PipelineRun, run_id)
+        assert run is not None
+        run.status = PipelineRunStatus.LOADING.value
+        db.commit()
+        with pytest.raises(ValueError, match="still working"):
+            release_publication_target(db, run_id=run_id, actor=None)
+        run.status = PipelineRunStatus.FAILED.value
+        db.commit()
+        assert release_publication_target(db, run_id=run_id, actor=None).state == "released"
+        with pytest.raises(LookupError):
+            release_publication_target(db, run_id="missing", actor=None)
+
+
+def test_operator_release_lets_another_user_load_the_table(access_app, make_user) -> None:
+    owner = make_user("dbx.release.left@example.gov")
+    other = make_user("dbx.release.next@example.gov")
+    with SessionLocal() as db:
+        run_id = _create_recovery_candidate(
+            db, owner=owner, generation="revision-1", state="uncertain"
+        )
+        run = db.get(PipelineRun, run_id)
+        publication = db.get(DatabricksPublication, run_id)
+        assert run is not None and publication is not None
+        destination = json.loads(publication.target_locator_json)
+        run.status = PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value
+        run.reconciliation_required = True
+        run.definition_snapshot_json = json.dumps(
+            {"destination_provider": "databricks", "destination": destination}
+        )
+        db.commit()
+
+        def submit_as_other_user() -> None:
+            require_destination_reconciled(
+                db,
+                user_id=other.id,
+                provider="databricks",
+                destination=destination,
+                connection_identity=None,
+            )
+
+        with pytest.raises(ValueError):
+            submit_as_other_user()
+        release_publication_target(db, run_id=run_id, actor=None)
+        submit_as_other_user()
+        event = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == "databricks.publication_target_released"
+            )
+        )
+        assert event is not None
+        assert json.loads(event.detail)["review_recorded"] is True
 
 
 def test_publication_marker_releases_target_only_after_confirmed_commit(
@@ -1367,6 +1536,77 @@ def test_stale_cleanup_result_cannot_overwrite_another_recovery_owner(
         assert saved.last_error_code == "newer-review-required"
 
 
+def test_recovery_cannot_claim_a_target_released_after_it_was_selected(
+    access_app, make_user, monkeypatch
+) -> None:
+    settings = _enabled_databricks_settings()
+    owner = make_user("dbx.release-claim@example.gov")
+    with SessionLocal() as db:
+        credentials = _saved_databricks_credentials(db, settings, owner)
+        run_id = _create_recovery_candidate(
+            db,
+            owner=owner,
+            generation=credentials["connection_generation"],
+            state="cleanup_pending",
+        )
+
+    def release_then_issue_token(_size: int) -> str:
+        # Recovery creates its token between selecting the row and claiming it.
+        with SessionLocal() as db:
+            release_publication_target(db, run_id=run_id, actor=None)
+        return "f" * 64
+
+    monkeypatch.setattr(
+        databricks_publication, "secrets", SimpleNamespace(token_hex=release_then_issue_token)
+    )
+    probe = _RecoveryProbe()
+    assert not _recover_publication(settings, probe)
+    assert (probe.reconciled, probe.cleaned) == ([], [])
+    with SessionLocal() as db:
+        saved = db.get(DatabricksPublication, run_id)
+        assert saved is not None
+        assert (saved.state, saved.recovery_token) == ("released", None)
+
+
+@pytest.mark.parametrize("access_app", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("released_during", ["read", "provider_call"])
+def test_release_during_recovery_is_not_overwritten(
+    access_app, make_user, monkeypatch, released_during: str
+) -> None:
+    settings = _enabled_databricks_settings()
+    owner = make_user("dbx.release-race@example.gov")
+    with SessionLocal() as db:
+        credentials = _saved_databricks_credentials(db, settings, owner)
+        # A stale connection makes recovery stop right after it reads its record.
+        stale = released_during == "read"
+        run_id = _create_recovery_candidate(
+            db,
+            owner=owner,
+            generation="older-generation" if stale else credentials["connection_generation"],
+            state="cleanup_pending",
+        )
+
+    def release(*_args) -> None:
+        with SessionLocal() as db:
+            release_publication_target(db, run_id=run_id, actor=None)
+
+    if stale:
+
+        def decrypt_then_release(*args, **kwargs):
+            decrypted = decrypt_user_credentials_for_run(*args, **kwargs)
+            args[0].commit()
+            release()
+            return decrypted
+
+        monkeypatch.setattr(secrets, "decrypt_user_credentials_for_run", decrypt_then_release)
+    assert _recover_publication(settings, _RecoveryProbe(release))
+    with SessionLocal() as db:
+        saved = db.get(DatabricksPublication, run_id)
+        assert saved is not None
+        assert (saved.state, saved.active_target_key) == ("released", None)
+        assert saved.last_error_code is None
+
+
 @pytest.mark.parametrize("stale_state", ["RUNNING", "ERROR"])
 def test_reclaimed_poll_lease_rejects_results_from_a_cached_old_worker(
     access_app, make_user, stale_state: str
@@ -1448,3 +1688,35 @@ def test_diagnostic_publication_recovery_never_requests_compute_start(access_app
     with SessionLocal() as db:
         record = db.get(DatabricksPublication, run_id)
         assert record is not None and record.state == "unchanged"
+
+
+def test_release_endpoint_and_command_release_only_locked_targets(
+    client, monkeypatch, capsys
+) -> None:
+    web_login(client)
+    with SessionLocal() as db:
+        admin = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert admin is not None
+        first, second = (
+            _create_recovery_candidate(db, owner=admin, generation="revision-1", state="uncertain")
+            for _ in range(2)
+        )
+    path = f"{API}/runs/{first}/release-target"
+    assert client.post(path, json={}).status_code == 403
+    released = client.post(path, json={}, headers=csrf_headers(client))
+    assert released.status_code == 200, released.text
+    assert released.json()["run"]["publication"]["state"] == "released"
+    assert client.post(path, json={}, headers=csrf_headers(client)).status_code == 409
+    missing = f"{API}/runs/missing/release-target"
+    assert client.post(missing, json={}, headers=csrf_headers(client)).status_code == 404
+
+    monkeypatch.setattr(cli, "assert_schema_current", lambda: None)
+    arguments = ["access-registry", "release-databricks-target", "--run-id", second]
+    monkeypatch.setattr(sys, "argv", arguments)
+    with pytest.raises(SystemExit):
+        cli.main()
+    monkeypatch.setattr(sys, "argv", [*arguments, "--destination-checked"])
+    cli.main()
+    assert "Table lock released" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="no longer locks"):
+        cli.main()

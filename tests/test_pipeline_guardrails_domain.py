@@ -10,6 +10,7 @@ import pytest
 
 from app.domain.pipelines.guardrails import (
     GuardrailAction,
+    SsnScan,
     action_lookup,
     configured_marker_values,
     contains_supported_ssn,
@@ -19,8 +20,37 @@ from app.domain.pipelines.guardrails import (
     normalize_marker,
     parse_guardrail_action_values,
     parse_guardrail_scan_result,
-    scan_ssn_frame,
 )
+
+
+def _scan(*frames: pl.DataFrame, ignored_columns: tuple[str, ...] = ()) -> SsnScan:
+    scan = SsnScan(b"test-key", ignored_columns=ignored_columns)
+    for frame in frames:
+        scan.add(frame)
+    return scan
+
+
+def scan_ssn_frame(frame: pl.DataFrame, *, ignored_columns: tuple[str, ...] = ()):
+    findings = _scan(frame, ignored_columns=ignored_columns).findings()
+    return {finding["column"]: finding["count"] for finding in findings}
+
+
+def _review_key(*values: list[object]) -> object:
+    return _scan(*(pl.DataFrame({"id": batch}) for batch in values)).findings()[0]["review_key"]
+
+
+def test_review_key_follows_the_matched_values_and_not_their_order_or_batches() -> None:
+    reviewed = _review_key([123456789, 234567890, 12345678])
+    assert reviewed == _review_key([12345678], [234567890, 123456789])
+    assert reviewed == _review_key(["234567890", "note", "012345678", "123456789"])
+    assert reviewed != _review_key([123456789, 234567891, 12345678])
+    assert reviewed != _review_key([123456789, 234567890, 12345678, 234567890])
+    assert "123456789" not in str(reviewed)
+
+
+def test_a_full_match_in_another_batch_makes_short_values_count() -> None:
+    frames = [pl.DataFrame({"id": [12345678]}), pl.DataFrame({"id": [123456789]})]
+    assert [finding["count"] for finding in _scan(*frames).findings()] == [2]
 
 
 def test_guardrail_actions_preserve_identifiers_and_reject_blank_or_control_names() -> None:
@@ -179,11 +209,39 @@ def test_ssn_detection_rejects_invalid_numeric_values(value) -> None:
 def test_scan_frame_detects_leading_zero_ssns_in_float_and_decimal_columns() -> None:
     frame = pl.DataFrame(
         {
-            "floating": [12345678.0, None, 12345678.5],
-            "decimal": [Decimal("12345678.00"), None, Decimal("12345678.01")],
+            "Employee_SSN": [12345678.0, None, 12345678.5],
+            # A full nine-digit match elsewhere in the column also makes short values count.
+            "decimal": [Decimal("12345678.00"), Decimal("123456789.00"), Decimal("12345678.01")],
         }
     )
-    assert scan_ssn_frame(frame) == {"floating": 1, "decimal": 1}
+    assert scan_ssn_frame(frame) == {"Employee_SSN": 1, "decimal": 2}
+
+
+def test_scan_frame_ignores_short_numeric_ids() -> None:
+    frame = pl.DataFrame(
+        {
+            "order_id": [1234567, 12345678],
+            "loaded_on": [20251222, 20251223],
+            "text_id": ["1234567", "12345678"],
+        }
+    )
+    assert scan_ssn_frame(frame) == {}
+
+
+@pytest.mark.parametrize("value", ["012345678", "012345678.0", "+012345678", " 001234567 "])
+def test_scan_frame_finds_intact_ssn_text_with_leading_zeros(value: str) -> None:
+    assert scan_ssn_frame(pl.DataFrame({"reference": [value, "n/a"]})) == {"reference": 1}
+    assert scan_ssn_frame(pl.DataFrame({"reference": ["000001234", "12345678"]})) == {}
+
+
+def test_only_content_findings_can_be_kept_as_not_sensitive() -> None:
+    kept = GuardrailAction(detector="ssn", column="id", action="keep", review_key="a" * 64)
+    assert kept.action == "keep"
+    with pytest.raises(ValueError, match="Review the source again"):
+        GuardrailAction(detector="ssn", column="id", action="keep")
+    for detector in ("foundry_metadata", "databricks_metadata"):
+        with pytest.raises(ValueError, match="Only a content-scan finding"):
+            GuardrailAction(detector=detector, column="id", action="keep", review_key="a" * 64)
 
 
 def test_action_lookup_keys_detector_and_column() -> None:
