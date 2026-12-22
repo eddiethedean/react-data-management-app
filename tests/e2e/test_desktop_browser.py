@@ -798,33 +798,38 @@ def test_react_audit_filters_follow_bookmarks_history_and_current_request(demo_s
         )
         assert requests[-1]["page"] == ["1"]
 
-        page.goto(f"{demo_server}/admin/audit?event_type=slow.event")
+        slow_audit_url = (
+            f"{demo_server}/api/ui/v1/admin/audit?event_type=slow.event&outcome=&page=1"
+        )
+        with page.expect_request(slow_audit_url):
+            page.goto(f"{demo_server}/admin/audit?event_type=slow.event")
         expect(page.get_by_text("Loading…")).to_be_visible()
-        assert len(held) == 1
         event_filter.fill("auth.login")
         page.get_by_role("button", name="Filter").click()
         expect(page.get_by_role("row").filter(has_text="auth.login")).to_be_visible()
-        held[0].fulfill(
-            json={
-                "items": [
-                    {
-                        "id": "stale",
-                        "event_type": "slow.event",
-                        "outcome": "failure",
-                        "occurred_at": "2026-12-08T12:00:00Z",
-                        "actor": "",
-                        "target": "",
-                        "request_id": reference,
-                        "detail": {},
-                    }
-                ],
-                "total": 1,
-                "page": 1,
-                "pages": 1,
-                "event_type": "slow.event",
-                "outcome": "",
-            }
-        )
+        assert len(held) == 1
+        with page.expect_request_finished(lambda request: request.url == slow_audit_url):
+            held[0].fulfill(
+                json={
+                    "items": [
+                        {
+                            "id": "stale",
+                            "event_type": "slow.event",
+                            "outcome": "failure",
+                            "occurred_at": "2026-12-08T12:00:00Z",
+                            "actor": "",
+                            "target": "",
+                            "request_id": reference,
+                            "detail": {},
+                        }
+                    ],
+                    "total": 1,
+                    "page": 1,
+                    "pages": 1,
+                    "event_type": "slow.event",
+                    "outcome": "",
+                }
+            )
         page.evaluate(
             "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
         )
