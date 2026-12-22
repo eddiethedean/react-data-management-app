@@ -24,6 +24,7 @@ from app.models import (
     UserSecret,
     utcnow,
 )
+from app.services import secrets
 from app.services.databricks_compute import (
     cancel_compute_observation,
     claim_due_attempt,
@@ -1532,6 +1533,45 @@ def test_stale_cleanup_result_cannot_overwrite_another_recovery_owner(
         assert saved.active_target_key == saved.target_key
         assert saved.recovery_token == "replacement-recovery-owner"
         assert saved.last_error_code == "newer-review-required"
+
+
+@pytest.mark.parametrize("access_app", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("released_during", ["read", "provider_call"])
+def test_release_during_recovery_is_not_overwritten(
+    access_app, make_user, monkeypatch, released_during: str
+) -> None:
+    settings = _enabled_databricks_settings()
+    owner = make_user("dbx.release-race@example.gov")
+    with SessionLocal() as db:
+        credentials = _saved_databricks_credentials(db, settings, owner)
+        # A stale connection makes recovery stop right after it reads its record.
+        stale = released_during == "read"
+        run_id = _create_recovery_candidate(
+            db,
+            owner=owner,
+            generation="older-generation" if stale else credentials["connection_generation"],
+            state="cleanup_pending",
+        )
+
+    def release(*_args) -> None:
+        with SessionLocal() as db:
+            release_publication_target(db, run_id=run_id, actor=None)
+
+    if stale:
+
+        def decrypt_then_release(*args, **kwargs):
+            decrypted = decrypt_user_credentials_for_run(*args, **kwargs)
+            args[0].commit()
+            release()
+            return decrypted
+
+        monkeypatch.setattr(secrets, "decrypt_user_credentials_for_run", decrypt_then_release)
+    assert _recover_publication(settings, _RecoveryProbe(release))
+    with SessionLocal() as db:
+        saved = db.get(DatabricksPublication, run_id)
+        assert saved is not None
+        assert (saved.state, saved.active_target_key) == ("released", None)
+        assert saved.last_error_code is None
 
 
 @pytest.mark.parametrize("stale_state", ["RUNNING", "ERROR"])

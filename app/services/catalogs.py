@@ -49,7 +49,7 @@ from app.connectors.registry import (
 )
 from app.db_compat import insert_for
 from app.domain.locators import Locator, PostgresTableLocator, PostgresUpsertPolicy, WritePolicy
-from app.domain.pipelines.guardrails import scan_ssn_frame
+from app.domain.pipelines.guardrails import SsnScan
 from app.models import (
     FoundryDataset,
     PipelineCatalogCache,
@@ -63,6 +63,7 @@ from app.services.diagnostic_guards import (
     DiagnosticAdministratorUnavailable,
     DiagnosticCredentialsStale,
 )
+from app.services.guardrail_schema import guardrail_review_hmac_key
 
 CREATE_TABLE_VALUE = "__new__"
 NEW_TABLE_VALUE_PREFIX = f"{CREATE_TABLE_VALUE}:"
@@ -353,7 +354,7 @@ class UserCatalog:
         *,
         source_upload_id: str = "",
     ) -> list[dict[str, object]]:
-        """Scan a complete source through bounded batches and return counts only."""
+        """Scan a complete source through bounded batches; return counts and review keys only."""
 
         locator = validate_locator(locator)
         provider_id = provider.casefold()
@@ -438,7 +439,10 @@ class UserCatalog:
                 locator = inspected.locator
 
         source = source_reader_for(provider_id)
-        counts: dict[str, int] = {}
+        scan = SsnScan(
+            guardrail_review_hmac_key(self.settings, self.user.id),
+            ignored_columns=ignored_sensitive_columns,
+        )
         total_bytes = 0
         started = time.monotonic()
         iterator = source.extract(
@@ -462,24 +466,12 @@ class UserCatalog:
                         "The sensitive-data scan exceeded its time limit.",
                         retryable=False,
                     )
-                for name, count in scan_ssn_frame(
-                    batch.frame,
-                    ignored_columns=tuple(sorted(ignored_sensitive_columns)),
-                ).items():
-                    counts[name] = counts.get(name, 0) + count
+                scan.add(batch.frame)
         finally:
             close = getattr(iterator, "close", None)
             if close is not None:
                 close()
-        return [
-            {
-                "detector": "ssn",
-                "source": "Content scan",
-                "column": column,
-                "count": count,
-            }
-            for column, count in sorted(counts.items())
-        ]
+        return scan.findings()
 
     @staticmethod
     def _missing_foundry_metadata_refresh() -> ConnectorError:

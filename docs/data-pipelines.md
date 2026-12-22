@@ -236,6 +236,9 @@ extraction. Column-level metadata findings require a saved
 Hash or Remove choice. The content scan checks untagged columns for SSN patterns; each match
 requires a saved Hash or Remove choice, or **Not sensitive, keep values** when a person has checked
 that the matches are ordinary numbers. Keeping a column is not offered for provider markings.
+A keep decision covers only the matched values that were reviewed. If they change, including when
+new matching rows arrive, the next run is blocked before any write until someone reviews the source
+again. Rotating the active connection-encryption key also ends saved keep decisions.
 Seven- and eight-digit numbers are checked as SSNs with lost leading zeros only when the column name
 suggests an SSN or the column also holds a nine-digit match. Hashing uses deterministic
 HMAC-SHA256 with a key derived from the active connection-encryption key and scoped to the user and

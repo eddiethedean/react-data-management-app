@@ -1306,10 +1306,13 @@ and returns column-level matching-cell counts without returning matched values. 
 all PII or prove that a detected number is an assigned SSN.
 A content match also accepts **Not sensitive, keep values**, which transfers the column unchanged
 and is recorded in the pipeline audit event and the run's findings. Provider markings never accept it.
+The decision stores a keyed HMAC-SHA256 digest of the matched values, scoped to the user. The worker
+recomputes it from its own complete scan and blocks the run when it differs, so values added after
+the review are never kept. The digest does not reveal the values without the encryption key.
 Finite whole numeric values (including float/decimal scalars and numeric text) are normalized to
 nine digits to restore leading zeros lost in storage. Almost every seven- or eight-digit ID matches
 after that padding, so a padded value counts only when the column name suggests an SSN (`ssn`,
-`social sec`, `soc sec` or `taxpayer`) or the same batch of that column holds a full nine-digit match.
+`social sec`, `soc sec` or `taxpayer`) or the same column holds a full nine-digit match.
 A numeric column that holds only SSNs with lost leading zeros, under an unrelated name, is
 therefore not detected; mark such columns in the provider. Fractional, negative, non-finite, and
 out-of-range numeric values are excluded rather than rounded into an SSN-shaped value.

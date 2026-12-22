@@ -199,12 +199,7 @@ def release_publication_target(
         if actor is not None
         else db.get(PipelineRun, run_id)
     )
-    record = db.scalar(
-        select(DatabricksPublication)
-        .where(DatabricksPublication.run_id == run_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
+    record = _lock_publication(db, run_id)
     if run is None or record is None:
         raise LookupError("No Databricks publication was found for that run.")
     if record.active_target_key is None:
@@ -335,13 +330,15 @@ def process_pending_publication_recovery(
             return True
         user = db.get(User, record.user_id)
         if user is None or not user.is_active:
-            _defer_recovery(
-                record,
-                error_code="owner_unavailable",
-                summary="The connection owner is unavailable for Databricks recovery.",
-                delay_seconds=300,
-            )
-            db.commit()
+            record = _lock_publication(db, candidate, recovery_token=token)
+            if record is not None:
+                _defer_recovery(
+                    record,
+                    error_code="owner_unavailable",
+                    summary="The connection owner is unavailable for Databricks recovery.",
+                    delay_seconds=300,
+                )
+                db.commit()
             return True
         try:
             credentials = decrypt_user_credentials_for_run(
@@ -352,8 +349,8 @@ def process_pending_publication_recovery(
                 purpose="publication_recovery",
             )
         except (SecretStorageError, ValueError):
-            record = db.get(DatabricksPublication, candidate)
-            if record is not None and record.recovery_token == token:
+            record = _lock_publication(db, candidate, recovery_token=token)
+            if record is not None:
                 _defer_recovery(
                     record,
                     error_code="credentials_unavailable",
@@ -366,14 +363,18 @@ def process_pending_publication_recovery(
                 db.commit()
             return True
         if credentials.get("connection_generation") != record.connection_generation:
-            _defer_recovery(
-                record,
-                error_code="credentials_stale",
-                summary="The Databricks connection changed; confirm the current identity before recovery.",
-                delay_seconds=3600,
-                state=("cleanup_required" if record.confirmed_at is None else "cleanup_pending"),
-            )
-            db.commit()
+            record = _lock_publication(db, candidate, recovery_token=token)
+            if record is not None:
+                _defer_recovery(
+                    record,
+                    error_code="credentials_stale",
+                    summary="The Databricks connection changed; confirm the current identity before recovery.",
+                    delay_seconds=3600,
+                    state=(
+                        "cleanup_required" if record.confirmed_at is None else "cleanup_pending"
+                    ),
+                )
+                db.commit()
             return True
         pipeline_run = db.get(PipelineRun, record.run_id)
         if pipeline_run is None or pipeline_run.is_diagnostic:
@@ -441,8 +442,8 @@ def process_pending_publication_recovery(
             )
             if result != "committed":
                 with session_factory() as db:
-                    record = db.get(DatabricksPublication, operation["run_id"])
-                    if record is not None and record.recovery_token == token:
+                    record = _lock_publication(db, operation["run_id"], recovery_token=token)
+                    if record is not None:
                         _defer_recovery(
                             record,
                             error_code="publish_unconfirmed",
@@ -453,8 +454,8 @@ def process_pending_publication_recovery(
                         db.commit()
                 return True
             with session_factory() as db:
-                record = db.get(DatabricksPublication, operation["run_id"])
-                if record is None or record.recovery_token != token:
+                record = _lock_publication(db, operation["run_id"], recovery_token=token)
+                if record is None:
                     return True
                 record.state = "cleanup_pending"
                 record.active_target_key = None
@@ -473,14 +474,7 @@ def process_pending_publication_recovery(
             validate_staging(run_id=operation["run_id"], staging_name=operation["staging_name"])
         cleanup(credentials, run_id=operation["run_id"])
         with session_factory() as db:
-            record = db.scalar(
-                select(DatabricksPublication)
-                .where(
-                    DatabricksPublication.run_id == operation["run_id"],
-                    DatabricksPublication.recovery_token == token,
-                )
-                .with_for_update()
-            )
+            record = _lock_publication(db, operation["run_id"], recovery_token=token)
             if record is None:
                 return True
             record.state = "complete" if record.confirmed_at is not None else "unchanged"
@@ -493,8 +487,8 @@ def process_pending_publication_recovery(
             db.commit()
     except ConnectorError as exc:
         with session_factory() as db:
-            record = db.get(DatabricksPublication, operation["run_id"])
-            if record is not None and record.recovery_token == token:
+            record = _lock_publication(db, operation["run_id"], recovery_token=token)
+            if record is not None:
                 _defer_recovery(
                     record,
                     error_code=str(exc.code),
@@ -509,8 +503,8 @@ def process_pending_publication_recovery(
                 db.commit()
     except Exception:
         with session_factory() as db:
-            record = db.get(DatabricksPublication, operation["run_id"])
-            if record is not None and record.recovery_token == token:
+            record = _lock_publication(db, operation["run_id"], recovery_token=token)
+            if record is not None:
                 _defer_recovery(
                     record,
                     error_code="recovery_unavailable",
@@ -524,6 +518,35 @@ def process_pending_publication_recovery(
                 )
                 db.commit()
     return True
+
+
+def _lock_publication(
+    db: Session, run_id: str, *, recovery_token: str | None = None
+) -> DatabricksPublication | None:
+    """Take the row's write lock, then read it, so a stale record is never written back.
+
+    With a token, return the record only while that recovery pass still owns it. The update
+    changes nothing; it locks the row on PostgreSQL and the database on SQLite, where
+    ``SELECT ... FOR UPDATE`` has no effect.
+    """
+
+    owned = [DatabricksPublication.run_id == run_id]
+    if recovery_token is not None:
+        owned.append(DatabricksPublication.recovery_token == recovery_token)
+    locked = db.execute(
+        update(DatabricksPublication)
+        .where(*owned)
+        .values(run_id=run_id, updated_at=DatabricksPublication.updated_at)
+        .execution_options(synchronize_session=False)
+    )
+    if int(getattr(locked, "rowcount", 0) or 0) != 1:
+        db.rollback()
+        return None
+    return db.scalar(
+        select(DatabricksPublication)
+        .where(DatabricksPublication.run_id == run_id)
+        .execution_options(populate_existing=True)
+    )
 
 
 def _defer_recovery(

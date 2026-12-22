@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
 from uuid import uuid4
 
 import polars as pl
@@ -68,9 +69,9 @@ def test_decimal_ssn_requires_review_before_destination_preparation(
         json={"locator": upload.json()["locator"], "source_upload_id": upload.json()["id"]},
     )
     assert preview.status_code == 200
-    assert preview.json()["items"] == [
-        {"detector": "ssn", "source": "Content scan", "column": "ssn", "count": "1"}
-    ]
+    items = preview.json()["items"]
+    assert re.fullmatch(r"[0-9a-f]{64}", items[0].pop("review_key"))
+    assert items == [{"detector": "ssn", "source": "Content scan", "column": "ssn", "count": "1"}]
     assert numeric_text not in preview.text
     saved = client.post(f"{API}/pipelines", headers=headers, json=form)
     assert saved.status_code == 200, saved.text
@@ -300,3 +301,80 @@ def test_saved_content_decisions_protect_every_batch_and_keep_review_value_free(
         assert (
             settings.api_token_key_ring[settings.api_token_active_key_id].hex() not in diagnostics
         )
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_keep_decision_covers_only_the_values_that_were_reviewed(
+    client, demo_connections, monkeypatch, changed
+) -> None:
+    web_login(client, next_path="/pipeline")
+    headers = csrf_headers(client)
+    upload = client.post(
+        f"{API}/uploads/csv",
+        headers=headers,
+        files={"file": ("orders.csv", b"id,order_id\n1,123456789\n2,7\n3,8\n", "text/csv")},
+    ).json()
+    findings = client.post(
+        f"{API}/catalog/csv/scan",
+        headers=headers,
+        json={"locator": upload["locator"], "source_upload_id": upload["id"]},
+    ).json()["items"]
+    assert [(item["column"], item["count"]) for item in findings] == [("order_id", "1")]
+    keep = {"detector": "ssn", "column": "order_id", "action": "keep"}
+    body = {
+        "name": "Kept order numbers",
+        "source_provider": "csv",
+        "source_upload_id": upload["id"],
+        "source_object": upload["filename"],
+        "source_namespace": "uploaded",
+        "destination_provider": "postgres",
+        "destination_namespace": "public",
+        "destination_object": f"kept_orders_{changed}".lower(),
+        "write_mode": "append",
+        "guardrail_source_key": upload["guardrail_source_key"],
+        "guardrail_actions": [keep],
+    }
+    assert client.post(f"{API}/pipelines", headers=headers, json=body).status_code == 422
+    body["guardrail_actions"] = [{**keep, "review_key": findings[0]["review_key"]}]
+    saved = client.post(f"{API}/pipelines", headers=headers, json=body)
+    assert saved.status_code == 200, saved.text
+
+    # The source keeps its names and types; only its rows differ from the review.
+    source = source_reader_for("csv")
+    destination = destination_writer_for("postgres")
+    original_extract = source.extract
+    original_write = destination.write_batch
+    values = [123456789, 234567890, 345678901] if changed else [7, 8, 123456789]
+    written: list[int] = []
+
+    def extract(*args, **kwargs):
+        for batch in original_extract(*args, **kwargs):
+            column = pl.Series("order_id", values, dtype=batch.frame["order_id"].dtype)
+            yield replace(batch, frame=batch.frame.with_columns(column))
+
+    def write(session, batch):
+        written.extend(batch.frame["order_id"].to_list())
+        return original_write(session, batch)
+
+    monkeypatch.setattr(source, "extract", extract)
+    monkeypatch.setattr(destination, "write_batch", write)
+    monkeypatch.setattr("app.worker.source_reader_for", lambda _provider: source)
+    monkeypatch.setattr("app.worker.destination_writer_for", lambda _provider: destination)
+    queued = client.post(
+        f"{API}/pipelines/{saved.json()['pipeline']['id']}/runs",
+        headers=headers,
+        json={"idempotency_key": str(uuid4())},
+    )
+    assert queued.status_code == 200, queued.text
+    with SessionLocal() as db:
+        assert process_one(db, get_settings(), run_id=queued.json()["run"]["id"])
+    with SessionLocal() as db:
+        run = db.get(PipelineRun, queued.json()["run"]["id"])
+        assert run is not None
+        finding = json.loads(run.guardrail_json or "{}")["findings"][0]
+        if changed:
+            assert (run.status, finding["outcome"], written) == ("blocked", "review_required", [])
+            assert "changed since" in (run.error_summary or "")
+            assert "234567890" not in (run.guardrail_json or "") + (run.error_summary or "")
+        else:
+            assert (run.status, finding["outcome"], written) == ("succeeded", "kept", values)

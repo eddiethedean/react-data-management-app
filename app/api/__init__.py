@@ -580,6 +580,7 @@ class SensitiveFindingResponse(BaseModel):
     source: str
     column: str
     count: str | None
+    review_key: str
 
 
 class SensitiveFindingListResponse(BaseModel):
@@ -1869,6 +1870,7 @@ async def scan_catalog_object(provider: str, body: ScanInput, request: Request, 
                 "source": str(item.get("source") or "Content scan"),
                 "column": str(item.get("column") or ""),
                 "count": str(item["count"]) if item.get("count") is not None else None,
+                "review_key": str(item.get("review_key") or ""),
             }
             for item in findings
         ]
@@ -1972,6 +1974,7 @@ async def save_pipeline_api(body: PipelineSaveInput, request: Request, auth: Aut
             column=action.column,
             action=action.action,
             source_key=body.guardrail_source_key if provider == "databricks" else "",
+            review_key=action.review_key,
         )
         for action in body.guardrail_actions
     ]

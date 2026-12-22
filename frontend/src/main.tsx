@@ -642,7 +642,7 @@ function PipelinePage() {
       const actions = actionableFindings.flatMap((finding: any) => {
         const action = guardrailDecision(finding, decisions);
         return action === 'hash' || action === 'remove' || action === 'keep'
-          ? [{ detector: finding.detector, column: finding.column, action }]
+          ? [{ detector: finding.detector, column: finding.column, action, review_key: action === 'keep' ? finding.review_key : '' }]
           : [];
       });
       const body = {
@@ -723,7 +723,7 @@ function PipelinePage() {
       column_type_overrides: policy.column_type_overrides || {}, guardrail_source_key: actions.find(action => action.source_key)?.source_key || '',
     };
     setDraft(nextDraft); setSavedActions(actions);
-    setDecisions(Object.fromEntries(actions.map(action => [findingKey(action), action.action])));
+    setDecisions(Object.fromEntries(actions.map(action => [findingKey(action), storedDecision(action.action, action.review_key)])));
     selectPipeline(item.id); setFormOpen(true); setDestinationReview(null);
     try {
       if (item.source_provider === 'csv' && item.source_upload_id) {
@@ -851,7 +851,7 @@ function PipelinePage() {
         {review && <section className="source-review"><div className="panel-heading"><div><div className="eyebrow">SOURCE REVIEW</div><h3>Schema and sensitive-data findings</h3></div><span className="count-badge">{review.schema.columns?.length || 0} columns</span></div>
           {review.blockers?.map((message: string) => <Notice key={message} tone="danger">{message}</Notice>)}
           <p className="muted">The scan reports counts and column names only. Choose an action for every finding before saving. A match can be an ordinary ID number: keep the values only after checking that the column holds no Social Security numbers.</p>
-          {reviewFindings.length > 0 ? <div className="finding-list">{reviewFindings.map((finding: any, index: number) => <div className="finding-row" key={`${findingKey(finding)}-${index}`}><div><b>{finding.column}</b><small>{finding.source || finding.detector}{finding.markers?.length ? ` · ${finding.markers.join(', ')}` : ''}</small></div><span>{finding.previouslySaved ? 'Previously reviewed' : finding.count == null ? 'Marked' : `${finding.count} matches`}</span>{finding.table_level ? <StatusPill status="blocked" /> : <Field label="Action"><SelectInput value={guardrailDecision(finding, decisions)} onChange={event => setDecisions({ ...decisions, [findingKey(finding)]: event.target.value })}><option value="">Choose action</option><option value="hash">Hash values</option><option value="remove">Remove column</option>{finding.detector === 'ssn' && <option value="keep">Not sensitive, keep values</option>}{finding.previouslySaved && <option value="no_longer_needed">No longer needed</option>}</SelectInput></Field>}</div>)}</div> : <Notice tone="success">Review complete. No sensitive-data findings were detected.</Notice>}
+          {reviewFindings.length > 0 ? <div className="finding-list">{reviewFindings.map((finding: any, index: number) => <div className="finding-row" key={`${findingKey(finding)}-${index}`}><div><b>{finding.column}</b><small>{finding.source || finding.detector}{finding.markers?.length ? ` · ${finding.markers.join(', ')}` : ''}</small></div><span>{finding.previouslySaved ? 'Previously reviewed' : finding.count == null ? 'Marked' : `${finding.count} matches`}{reviewChanged(finding, decisions) && ' · Changed since you kept it'}</span>{finding.table_level ? <StatusPill status="blocked" /> : <Field label="Action"><SelectInput value={guardrailDecision(finding, decisions)} onChange={event => setDecisions({ ...decisions, [findingKey(finding)]: storedDecision(event.target.value, finding.review_key) })}><option value="">Choose action</option><option value="hash">Hash values</option><option value="remove">Remove column</option>{finding.detector === 'ssn' && <option value="keep">Not sensitive, keep values</option>}{finding.previouslySaved && <option value="no_longer_needed">No longer needed</option>}</SelectInput></Field>}</div>)}</div> : <Notice tone="success">Review complete. No sensitive-data findings were detected.</Notice>}
           {review.schema.columns?.length > 0 && <div className="table-wrap schema-preview"><table><thead><tr><th>Source column</th><th>Detected type</th><th>Destination type</th><th>Nullable</th></tr></thead><tbody>{review.schema.columns.map((column: any) => <tr key={column.name}><td>{column.name}</td><td>{column.data_type || 'Unknown'}</td><td><SelectInput aria-label={`Destination type for ${column.name}`} value={draft.column_type_overrides?.[column.name] || 'auto'} onChange={event => { const overrides = { ...(draft.column_type_overrides || {}) }; if (event.target.value === 'auto') delete overrides[column.name]; else overrides[column.name] = event.target.value; setDraft({ ...draft, column_type_overrides: overrides }); }}><option value="auto">Use detected type</option><option value="text">Text</option><option value="boolean">Boolean</option><option value="smallint">Small integer</option><option value="integer">Integer</option><option value="bigint">Big integer</option><option value="real">Float (32-bit)</option><option value="double">Float (64-bit)</option><option value="decimal">Decimal</option><option value="date">Date</option><option value="timestamp">Timestamp</option><option value="time">Time</option><option value="interval">Interval / duration</option><option value="binary">Binary</option></SelectInput></td><td>{column.nullable ? 'Yes' : 'No'}</td></tr>)}</tbody></table></div>}
         </section>}
         <div className="form-actions"><Button type="button" kind="ghost" onClick={closeDesigner}>Cancel</Button><Button disabled={busy || !!sourceTask || !reviewComplete || !draft.source_object || !draft.destination_provider || !draft.destination_namespace || !draft.destination_object || (draft.destination_object === '__new__' && !draft.destination_table_new) || (draft.destination_provider === 'postgres' && draft.write_mode === 'upsert' && (!destinationReview || !draft.conflict_columns))}>{busy ? 'Saving…' : 'Save pipeline'}</Button></div>
@@ -862,16 +862,21 @@ function PipelinePage() {
     {selected && <section className="panel history-panel"><div className="panel-heading"><div><div className="eyebrow">RUN HISTORY · {selected.name}</div><h2>Recent transfers</h2></div><Button kind="secondary" onClick={() => setHistoryRefresh(current => current + 1)}>Refresh history</Button></div>{currentHistory?.error ? <ErrorText error={currentHistory.error} /> : !history ? <LoadingState /> : history.items.length === 0 ? <Empty title="No transfers yet" detail="Runs started from this pipeline will appear here." /> : <><div className="table-wrap"><table><thead><tr><th>Status</th><th>Stage</th><th>Attempt</th><th>Started</th><th>Rows loaded</th><th>Impact</th><th /></tr></thead><tbody>{history.items.map((entry: any) => <tr key={entry.id}><td><StatusPill status={entry.status} /></td><td>{entry.stage || '—'}</td><td>{entry.attempt}</td><td>{entry.started_at ? new Date(entry.started_at).toLocaleString() : new Date(entry.queued_at).toLocaleString()}</td><td>{entry.loaded_rows_measured ? entry.loaded_rows : '—'}</td><td>{entry.data_impact || '—'}</td><td><Button kind="secondary" onClick={() => openRun(entry.id)}>Open</Button></td></tr>)}</tbody></table></div><div className="pagination-row"><Button kind="ghost" disabled={history.page <= 1} onClick={() => setHistoryPage(history.page - 1)}>Previous</Button><span>Page {history.page} of {history.pages} · {history.total} runs</span><Button kind="ghost" disabled={history.page >= history.pages} onClick={() => setHistoryPage(history.page + 1)}>Next</Button></div></>}</section>}
   </>;
 }
-type GuardrailSelection = { detector: string; column: string; action: string; source_key?: string };
+type GuardrailSelection = { detector: string; column: string; action: string; source_key?: string; review_key?: string };
+// A keep decision covers only the matched values that were reviewed, so it carries their key.
+function storedDecision(action: string, reviewKey?: string) { return action === 'keep' ? `keep:${reviewKey || ''}` : action; }
 function findingKey(finding: { detector?: string; column?: string }) { return `${finding.detector || ''}::${finding.column || ''}`; }
 function guardrailDecision(
-  finding: { detector: string; column: string; previouslySaved?: boolean },
+  finding: { detector: string; column: string; previouslySaved?: boolean; review_key?: string },
   decisions: Record<string, string>,
 ) {
   const decision = decisions[findingKey(finding)];
   if (decision === 'hash' || decision === 'remove') return decision;
-  if (decision === 'keep' && finding.detector === 'ssn') return decision;
+  if (finding.detector === 'ssn' && decision === storedDecision('keep', finding.review_key)) return 'keep';
   return decision === 'no_longer_needed' && finding.previouslySaved ? decision : '';
+}
+function reviewChanged(finding: { detector: string; column: string; review_key?: string }, decisions: Record<string, string>) {
+  return Boolean(decisions[findingKey(finding)]?.startsWith('keep:')) && guardrailDecision(finding, decisions) !== 'keep';
 }
 function maxSequence(events: any[]) { return events.reduce((sequence, event) => Math.max(sequence, Number(event.sequence) || 0), 0); }
 function mergeRunEvents(existing: any[], incoming: any[]) { return [...new Map([...existing, ...incoming].map(event => [event.sequence, event])).values()].sort((left: any, right: any) => left.sequence - right.sequence); }

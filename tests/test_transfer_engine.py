@@ -64,11 +64,13 @@ def test_normalized_source_type_matches_postgres_and_polars_timestamps(
 
 def _settings(**values: object) -> Settings:
     values.setdefault("pipeline_spool_root", None)
+    values.setdefault("api_token_active_key_id", "test")
+    values.setdefault("api_token_key_ring", {"test": b"k" * 32})
     return cast(Settings, SimpleNamespace(**values))
 
 
 def _run(run_id: str) -> PipelineRun:
-    return cast(PipelineRun, SimpleNamespace(id=run_id))
+    return cast(PipelineRun, SimpleNamespace(id=run_id, user_id="user-1"))
 
 
 def _snapshot_with_policy(write_policy: WritePolicy) -> DefinitionSnapshot:
@@ -365,24 +367,34 @@ def test_upsert_reconciliation_covers_ignored_and_updated_rows() -> None:
 
 def test_kept_findings_are_resolved_without_a_transform() -> None:
     findings: list[dict[str, object]] = [
-        {"detector": "ssn", "column": name, "count": 2} for name in ("order_id", "ssn", "other")
+        {"detector": "ssn", "column": name, "count": 2, "review_key": "a" * 64}
+        for name in ("order_id", "changed_id", "ssn", "other")
     ]
     effective, resolved = transfer_engine._effective_actions(
         findings,
         [
-            GuardrailAction(detector="ssn", column="order_id", action="keep"),
+            GuardrailAction(detector="ssn", column="order_id", action="keep", review_key="a" * 64),
+            GuardrailAction(
+                detector="ssn", column="changed_id", action="keep", review_key="b" * 64
+            ),
             GuardrailAction(detector="ssn", column="ssn", action="hash"),
         ],
     )
 
     assert effective == {"ssn": "hash"}
-    assert [finding["action"] for finding in resolved] == ["keep", "hash", None]
+    assert [finding["action"] for finding in resolved] == ["keep", None, "hash", None]
+    assert [bool(finding.get("review_changed")) for finding in resolved] == [
+        False,
+        True,
+        False,
+        False,
+    ]
 
     schema = ObjectSchema(
         locator=postgres_table("ops", "events"),
         columns=(ColumnSchema(name="order_id", data_type="Int64"),),
     )
-    kept = GuardrailAction(detector="ssn", column="order_id", action="keep")
+    kept = GuardrailAction(detector="ssn", column="order_id", action="keep", review_key="a" * 64)
     assert project_guardrail_schema(schema, [kept]).columns == schema.columns
 
 
