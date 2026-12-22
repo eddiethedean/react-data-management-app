@@ -24,6 +24,7 @@ from app.connectors.locators import (
     postgres_table,
 )
 from app.connectors.postgres import PostgresConnector, connect, drop_abandoned_staging
+from app.services.column_casting import source_transfer_schema
 from app.services.csv_uploads import inspect_csv
 from tests.postgres_support import connector_settings
 
@@ -274,6 +275,122 @@ def test_postgres_extract_preserves_calendar_intervals_as_text(postgres_credenti
     assert schema.columns[0].data_type == "interval"
     assert batches[0].frame.schema["value"] == pl.String
     assert batches[0].frame["value"].to_list() == ["P1M", "P2D"]
+
+
+def test_postgres_types_without_a_polars_dtype_round_trip_as_text(postgres_credentials) -> None:
+    columns = """
+        id INTEGER PRIMARY KEY, uid UUID, doc JSON, docb JSONB, tags TEXT[], nums INTEGER[],
+        host INET, net CIDR, span INT4RANGE, spot POINT, bits BIT(3), mood public.mood,
+        price MONEY, fixed CHARACTER(4)
+    """
+    _execute(postgres_credentials, "CREATE TYPE public.mood AS ENUM ('calm', 'busy')")
+    conn = connect(postgres_credentials, connector_settings())
+    try:
+        for table in ("native_source", "native_destination"):
+            conn.execute(
+                sql.SQL("CREATE TABLE public.{} ({})").format(
+                    sql.Identifier(table),
+                    sql.SQL(columns),  # pyright: ignore[reportArgumentType]
+                )
+            )
+        conn.execute(
+            """
+            INSERT INTO public.native_source VALUES
+            (1, '6f1c1f0e-7f0a-4c55-9d8c-0a1b2c3d4e5f', '{"a": 1}', '{"b": [1, 2]}',
+             '{x,"y,z"}', '{1,2}', '10.0.0.1', '10.0.0.0/8', '[1,3)', '(1,2)', '101', 'busy',
+             1234.5, 'ab'),
+            (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    connector = PostgresConnector(connector_settings())
+    source = postgres_table("public", "native_source")
+    schema = connector.inspect_object(postgres_credentials, source)
+    frame = pl.concat(
+        [
+            batch.frame
+            for batch in connector.extract(
+                postgres_credentials, source, batch_rows=10, batch_bytes=100_000
+            )
+        ]
+    )
+    assert set(frame.dtypes[1:]) == {pl.String}
+    assert frame["tags"].to_list() == ['{x,"y,z"}', None]
+    assert frame["price"].to_list() == ["1234.50", None]
+    assert frame["fixed"].to_list() == ["ab  ", None]
+
+    # Existing typed columns parse the text; new tables store it as TEXT.
+    transfer_schema = source_transfer_schema(schema)
+    assert {column.data_type for column in transfer_schema.columns} == {
+        "integer",
+        "text",
+        "character",
+    }
+    for table in ("native_destination", "created_destination"):
+        destination = postgres_table("public", table)
+        if table == "native_destination":
+            connector.preflight_destination(
+                postgres_credentials, destination, transfer_schema, PostgresAppendPolicy()
+            )
+        manifest = _load(
+            postgres_credentials,
+            destination,
+            PostgresAppendPolicy(),
+            frame,
+            f"native-{table}",
+            schema=transfer_schema,
+        )
+        assert manifest.rows == 2
+    assert _fetchall(
+        postgres_credentials, "SELECT * FROM public.native_source ORDER BY id"
+    ) == _fetchall(postgres_credentials, "SELECT * FROM public.native_destination ORDER BY id")
+    assert _fetchall(
+        postgres_credentials,
+        "SELECT DISTINCT data_type FROM information_schema.columns "
+        "WHERE table_name = 'created_destination' ORDER BY data_type",
+    ) == [("bigint",), ("text",)]
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value", "message"),
+    [
+        ("NUMERIC(10, 2)", "NaN", "Source column amount contains NaN"),
+        ("DATE", "infinity", "date or time value"),
+        ("TIMESTAMP", "-infinity", "date or time value"),
+        ("TIME", "24:00", "date or time value"),
+    ],
+)
+def test_postgres_extract_rejects_values_that_polars_cannot_hold(
+    postgres_credentials, column_type: LiteralString, value: str, message: str
+) -> None:
+    conn = connect(postgres_credentials, connector_settings())
+    try:
+        conn.execute(
+            sql.SQL("CREATE TABLE public.special_source (amount {})").format(sql.SQL(column_type))
+        )
+        conn.execute(
+            sql.SQL("INSERT INTO public.special_source VALUES (NULL), ({})").format(
+                sql.Literal(value)
+            )
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(ConnectorError, match=message) as raised:
+        list(
+            PostgresConnector(connector_settings()).extract(
+                postgres_credentials,
+                postgres_table("public", "special_source"),
+                batch_rows=10,
+                batch_bytes=1024,
+            )
+        )
+    assert raised.value.code == TransferErrorCode.UNSUPPORTED_TYPE
+    assert raised.value.retryable is False
 
 
 @pytest.mark.parametrize(

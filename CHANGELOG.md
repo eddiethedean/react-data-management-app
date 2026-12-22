@@ -9,6 +9,11 @@
 
 ### Fixed
 
+- Transfer PostgreSQL source tables with `UUID`, `JSON`, `JSONB`, array, network, range, enum and
+  `MONEY` columns instead of failing the run.
+- Stop a run with a clear message when a PostgreSQL source holds `NaN` in a fixed-precision column
+  or a date or time that cannot be transferred, and keep the background worker running when Polars
+  panics.
 - Keep the sign-in password field flexible while sizing the visibility button to its label.
 - Preserve the signed-out color theme on reload and show a retry when Account fails to load.
 - Show each run's saved source and destination, keep Audit log actions visible at desktop widths,

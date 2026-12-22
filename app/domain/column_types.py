@@ -38,7 +38,44 @@ COLUMN_TYPE_OVERRIDE_DATA_TYPES = {
     "binary": "Binary",
 }
 
+# PostgreSQL types, as information_schema names them, that keep their own type
+# in transit. Every other type travels as the server's exact text form.
+_POSTGRES_NATIVE_TYPES = frozenset(
+    {
+        "bigint",
+        "boolean",
+        "bytea",
+        "character",
+        "character varying",
+        "date",
+        "decimal",
+        "double precision",
+        "integer",
+        "interval",
+        "numeric",
+        "real",
+        "smallint",
+        "text",
+        "time with time zone",
+        "time without time zone",
+        "timestamp with time zone",
+        "timestamp without time zone",
+    }
+)
+
 _ALLOWED_FORM_TYPES = frozenset({"auto", *COLUMN_TYPE_OVERRIDE_DATA_TYPES})
+
+
+def postgres_transfer_type(data_type: str) -> str:
+    """Return the type a PostgreSQL source column has while it is transferred."""
+
+    if data_type in {"ARRAY", "USER-DEFINED"}:
+        return "text"
+    # PostgreSQL names are lower case. Schemas that already hold Polars names,
+    # such as Int64 or Decimal(precision=12, scale=2), need no translation.
+    if data_type in _POSTGRES_NATIVE_TYPES or data_type[:1].isupper():
+        return data_type
+    return "text"
 
 
 def parse_column_type_override_values(values: Sequence[str]) -> dict[str, str]:

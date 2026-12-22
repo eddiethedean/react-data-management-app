@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 
 import polars as pl
 
 from app.connectors.base import ColumnSchema, ObjectSchema, TransferBatch
 from app.connectors.errors import ConnectorError, TransferErrorCode
-from app.domain.column_types import COLUMN_TYPE_OVERRIDE_DATA_TYPES
+from app.connectors.locators import PostgresTableLocator
+from app.domain.column_types import COLUMN_TYPE_OVERRIDE_DATA_TYPES, postgres_transfer_type
 
 _POLARS_CAST_TYPES = {
     "text": pl.String,
@@ -24,6 +26,20 @@ _POLARS_CAST_TYPES = {
     "interval": pl.Duration("us"),
     "binary": pl.Binary,
 }
+
+
+def source_transfer_schema(schema: ObjectSchema) -> ObjectSchema:
+    """Describe source columns with the types their extracted batches carry."""
+
+    if not isinstance(schema.locator, PostgresTableLocator):
+        return schema
+    return replace(
+        schema,
+        columns=tuple(
+            replace(column, data_type=postgres_transfer_type(column.data_type))
+            for column in schema.columns
+        ),
+    )
 
 
 def apply_column_type_overrides_to_schema(

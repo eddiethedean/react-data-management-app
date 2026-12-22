@@ -8,9 +8,10 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from contextvars import copy_context
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import anyio
+import polars as pl
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.orm import Session
@@ -883,6 +884,34 @@ def test_composed_lifespan_clears_readiness_before_worker_drain(tmp_path, monkey
         release.set()
         composition.close()
     assert readiness_during_shutdown == [False]
+
+
+@pytest.mark.parametrize(
+    ("process", "target"),
+    [
+        (pipeline_tasks.process_pending_pipeline_run_background, "app.worker.process_one"),
+        (
+            pipeline_tasks.process_pending_diagnostic_run_background,
+            "app.services.live_diagnostics.process_pending_diagnostic_runs",
+        ),
+    ],
+)
+def test_background_work_survives_a_polars_panic(tmp_path, monkeypatch, process, target) -> None:
+    app = create_app(_settings(tmp_path))
+    composition = app.state.composition
+    Base.metadata.create_all(composition.database.engine)
+
+    def panic(*args, **kwargs):
+        # Polars panics do not inherit from Exception.
+        raise cast(Any, pl.exceptions.PanicException)("synthetic panic")
+
+    monkeypatch.setattr(target, panic)
+    try:
+        assert process(composition.execution) is False
+        assert composition.execution.is_accepting()
+        assert not composition.execution.pipeline_lock.locked()
+    finally:
+        composition.close()
 
 
 def test_composed_lifespan_drains_worker_before_supervisor_failure_disposal(

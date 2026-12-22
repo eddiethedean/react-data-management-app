@@ -48,6 +48,14 @@ Read namespaces and tables from `information_schema` / `pg_catalog`. Inspect col
   the original numeric schema retained for destination loading. Precision and scale are never
   reduced to fit a Polars decimal.
 
+- Types without a matching Polars type, such as `UUID`, `JSON`, `JSONB`, arrays, `INET`, ranges and
+  enums, are extracted as PostgreSQL's own text form. `MONEY` is extracted as plain decimal text.
+  Existing destination columns parse that text; a new destination table stores it as `TEXT`.
+  Databricks destinations receive `STRING`.
+- A run stops before destination writes with `unsupported_type` when a value has no lossless
+  equivalent: `NaN` in a `NUMERIC(p,s)` column, an infinite date or timestamp, the time `24:00`, or
+  a year outside 1 to 9999.
+
 ## Destination load
 
 - Create a uniquely named staging table per run (`dm_stage_{short_run_id}`), never a shared `temp_upload_table`.

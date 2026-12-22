@@ -37,6 +37,7 @@ from app.connectors.locators import (
     WritePolicy,
     postgres_table,
 )
+from app.domain.feedback import DataImpact
 from app.domain.pipelines.guardrails import GuardrailAction
 from app.models import PipelineRun
 from app.services import transfer_engine
@@ -433,6 +434,51 @@ def test_missing_abort_result_is_treated_as_uncertain() -> None:
             return None
 
     assert transfer_engine._abort_quietly(LegacyDestination(), object()) == AbortResult.UNCERTAIN
+
+
+def test_polars_panic_rolls_back_the_open_destination(monkeypatch) -> None:
+    class PanickingDestination(_Destination):
+        def write_batch(self, load_session: LoadSession, batch: TransferBatch) -> BatchWriteResult:
+            # Polars panics do not inherit from Exception.
+            raise cast(Any, pl.exceptions.PanicException)("synthetic panic")
+
+    destination = PanickingDestination()
+    monkeypatch.setattr(transfer_engine, "route_allowed", lambda *_args: True)
+    monkeypatch.setattr(transfer_engine, "writer_enabled", lambda provider, **kwargs: True)
+    for name in (
+        "heartbeat",
+        "transition",
+        "add_counters",
+        "append_event",
+        "record_guardrail_review",
+    ):
+        monkeypatch.setattr(transfer_engine.pipeline_runs, name, lambda *args, **kwargs: None)
+
+    with pytest.raises(ConnectorError) as raised:
+        transfer_engine.execute_transfer(
+            Mock(),
+            run=_run("panic-run"),
+            lease_token="lease",
+            snapshot=_snapshot_with_policy(PostgresAppendPolicy()),
+            source_credentials={},
+            destination_credentials={},
+            settings=_settings(
+                is_demo_mode=True,
+                app_env="test",
+                pipeline_lease_seconds=120,
+                pipeline_batch_rows=100,
+                pipeline_batch_target_bytes=1_048_576,
+                pipeline_max_run_seconds=60,
+                pipeline_max_source_bytes=1_048_576,
+                pipeline_max_spool_bytes=1_048_576,
+            ),
+            cancel_requested=lambda: False,
+            source_resolver=lambda _provider: _Source(),
+            destination_resolver=lambda _provider: destination,
+        )
+
+    assert destination.aborted
+    assert raised.value.data_impact == DataImpact.ROLLED_BACK
 
 
 def test_failure_after_destination_commit_requires_reconciliation(monkeypatch) -> None:

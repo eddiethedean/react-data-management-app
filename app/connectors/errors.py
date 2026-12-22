@@ -5,7 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+import polars as pl
+
 from app.domain.feedback import DataImpact
+
+# Polars reports a Rust panic with an exception that does not inherit from
+# Exception. Work boundaries must catch it too, or one value can end the worker.
+TRANSFER_FAILURES = (Exception, pl.exceptions.PanicException)
 
 
 class TransferErrorCode(StrEnum):

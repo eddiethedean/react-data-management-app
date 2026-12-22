@@ -9,7 +9,8 @@ import logging
 import math
 import re
 import struct
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from decimal import Decimal
 from uuid import uuid4
 
 import polars as pl
@@ -1065,15 +1066,13 @@ class PostgresConnector(DiagnosticScratchCleaner):
         # Convert values without a lossless Polars dtype on the server before
         # psycopg or Polars can coerce them into a narrower representation.
         selections = [
-            sql.SQL("{}::text").format(sql.Identifier(column.name))
-            if polars_schema[column.name] == pl.String
-            and (
-                column.data_type.casefold().startswith(("decimal", "numeric"))
-                or column.data_type.casefold() == "time with time zone"
-                or column.data_type.casefold() == "interval"
-            )
-            else sql.Identifier(column.name)
+            _extract_expression(column.name, column.data_type, polars_schema[column.name])
             for column in schema.columns
+        ]
+        decimal_columns = [
+            (index, column.name)
+            for index, column in enumerate(schema.columns)
+            if isinstance(polars_schema[column.name], pl.Decimal)
         ]
         conn = connect(credentials, self.settings)
         try:
@@ -1094,9 +1093,22 @@ class PostgresConnector(DiagnosticScratchCleaner):
                 cursor.execute(query)
                 sequence = 1
                 while True:
-                    rows = cursor.fetchmany(batch_rows)
+                    try:
+                        rows = cursor.fetchmany(batch_rows)
+                    except psycopg.DataError as exc:
+                        if exc.sqlstate is not None:
+                            raise
+                        # psycopg, not the server, rejected a value that Python's
+                        # date and time types cannot hold.
+                        raise ConnectorError(
+                            TransferErrorCode.UNSUPPORTED_TYPE,
+                            "The source has a date or time value that cannot be transferred, "
+                            "such as infinity, 24:00, or a year outside 1 to 9999.",
+                            retryable=False,
+                        ) from None
                     if not rows:
                         break
+                    _reject_non_finite_decimals(rows, decimal_columns)
                     frame = pl.DataFrame(rows, schema=polars_schema, orient="row")
                     batches = tuple(
                         bounded_frame_batches(
@@ -2322,9 +2334,36 @@ def _polars_type(data_type: str):
         # PostgreSQL permits unconstrained NUMERIC columns. Preserve their full
         # value in text because Polars Decimal requires one fixed scale.
         return pl.String
-    if folded == "money":
-        return pl.Decimal(precision=None, scale=2)
     return pl.String
+
+
+def _extract_expression(name: str, data_type: str, polars_type) -> sql.Composable:
+    """Select a column in the form that its Polars dtype can hold exactly."""
+
+    column = sql.Identifier(name)
+    folded = data_type.casefold()
+    if polars_type != pl.String or folded in {"text", "character varying", "character"}:
+        return column
+    if folded == "money":
+        # Money text carries the server locale's currency symbol and separators.
+        return sql.SQL("{}::numeric::text").format(column)
+    return sql.SQL("{}::text").format(column)
+
+
+def _reject_non_finite_decimals(
+    rows: Sequence[Sequence[object]], decimal_columns: Sequence[tuple[int, str]]
+) -> None:
+    """Stop with a clear error before Polars panics on a NaN in a decimal column."""
+
+    for index, name in decimal_columns:
+        for row in rows:
+            value = row[index]
+            if isinstance(value, Decimal) and not value.is_finite():
+                raise ConnectorError(
+                    TransferErrorCode.UNSUPPORTED_TYPE,
+                    f"Source column {name} contains NaN, which a decimal column cannot transfer.",
+                    retryable=False,
+                )
 
 
 def drop_abandoned_staging(credentials: Mapping[str, str], *, keep: set[str] | None = None) -> int:

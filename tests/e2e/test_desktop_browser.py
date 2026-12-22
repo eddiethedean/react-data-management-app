@@ -642,6 +642,10 @@ def test_react_audit_filters_follow_bookmarks_history_and_current_request(demo_s
 
         page.goto(f"{demo_server}/admin/audit?event_type=slow.event")
         expect(page.get_by_text("Loading…")).to_be_visible()
+        # "Loading…" can appear before the route handler has received the request.
+        deadline = time.monotonic() + 5
+        while not held and time.monotonic() < deadline:
+            page.wait_for_timeout(20)
         assert len(held) == 1
         event_filter.fill("auth.login")
         page.get_by_role("button", name="Filter").click()
