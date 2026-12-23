@@ -288,6 +288,10 @@ function providerReady(provider: any, side: RouteSide) {
   return side === 'destination' && provider.dataset_creation && provider.connection_status === 'untested';
 }
 
+function canBeDestination(provider: string, object: string) {
+  return !['mss', 'mcscop'].includes(provider) || String(object).toLowerCase().endsWith('.parquet');
+}
+
 function writeModesFor(provider: any, object: string): string[] {
   return (provider?.write_modes || []).filter((mode: string) => {
     if (provider.provider === 'databricks') return (mode === 'create') === (object === '__new__');
@@ -655,6 +659,8 @@ function PipelinePage() {
     setBusy(true); setError(null); setDatasetNotice('');
     try {
       const created = await post<any>('/foundry/datasets', { provider: draft.destination_provider, parent_folder_rid: datasetParentRid, name: datasetName });
+      // The first dataset also proves an untested connection works.
+      void api<{ items: any[] }>('/providers').then(result => setProviders(result.items)).catch(() => {});
       if (version !== selectionVersion.current.destination) return;
       const namespace = { name: created.dataset_rid, display_name: created.name };
       setDestinationNamespaces(current => [namespace, ...current.filter(item => item.name !== created.dataset_rid)]);
@@ -818,16 +824,32 @@ function PipelinePage() {
     if (!canSwap) return;
     invalidateSelection('source');
     invalidateSelection('destination');
-    const nextModes = writeModesFor(swappedDestination, draft.source_object);
-    setDraft((prev: any) => ({ ...prev, write_mode: nextModes.includes(prev.write_mode) ? prev.write_mode : nextModes[0], ...emptySourceSelection, source_provider: prev.destination_provider, destination_provider: prev.source_provider, source_namespace: prev.destination_namespace, destination_namespace: prev.source_namespace, source_object: prev.destination_object, destination_object: prev.source_object, source_locator: prev.destination_locator, destination_locator: prev.source_locator, source_branch: prev.destination_branch, destination_branch: prev.source_branch, destination_table_new: '', conflict_columns: '' }));
+    // Saved destinations use write locators, so take the new source from the catalog.
+    const source = destinationObjects.find(item => item.name === draft.destination_object);
+    const target = canBeDestination(draft.source_provider, draft.source_object) ? draft.source_object : '';
+    const nextModes = writeModesFor(swappedDestination, target);
+    const sourceBranch = source ? draft.destination_branch : '';
+    setDraft((prev: any) => ({
+      ...prev, ...emptySourceSelection, ...emptyDestinationKeys,
+      write_mode: nextModes.includes(prev.write_mode) ? prev.write_mode : nextModes[0],
+      source_provider: prev.destination_provider, source_namespace: prev.destination_namespace,
+      source_object: source?.name || '', source_branch: sourceBranch,
+      source_locator: source?.locator && sourceBranch ? { ...source.locator, branch: sourceBranch } : source?.locator || null,
+      destination_provider: prev.source_provider, destination_namespace: prev.source_namespace,
+      destination_object: target, destination_locator: target ? prev.source_locator : null,
+      destination_branch: prev.source_branch, destination_table_new: '',
+    }));
     setSourceNamespaces(destinationNamespaces); setSourceObjects(destinationObjects); setDestinationNamespaces(sourceNamespaces); setDestinationObjects(sourceObjects);
   }
 
   const swappedDestination = destinationProviders.find(provider => provider.provider === draft.source_provider);
-  const canSwap = Boolean(swappedDestination) && draft.destination_object !== '__new__';
+  const swappedSource = sourceProviders.find(provider => provider.provider === draft.destination_provider);
+  const canSwap = Boolean(!busy && draft.destination_object !== '__new__'
+    && swappedDestination && providerReady(swappedDestination, 'destination')
+    && swappedSource && providerReady(swappedSource, 'source'));
   const selectedModes = modes.length ? modes : selectedDestination?.write_modes || [];
   const canCreate = draft.destination_provider === 'postgres' || Boolean(selectedDestination?.dataset_creation) || (draft.destination_provider === 'databricks' && Boolean(draft.destination_namespace));
-  const destinationObjectOptions = destinationObjects.filter(item => !(['mss', 'mcscop'].includes(draft.destination_provider) && !String(item.name).toLowerCase().endsWith('.parquet')));
+  const destinationObjectOptions = destinationObjects.filter(item => canBeDestination(draft.destination_provider, item.name));
   const destinationKeys = destinationReview?.keys || [];
   return <>
     <PageTitle eyebrow="DATA OPERATIONS" title="Pipelines" description="Configure routes, review their data policies, and monitor durable transfers." actions={<div className="page-actions"><Link className="button button-secondary" to="/security">Manage connections</Link><Button disabled={busy} onClick={newPipeline}>＋ New pipeline</Button></div>} />

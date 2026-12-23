@@ -387,6 +387,137 @@ def test_react_swap_uses_a_supported_write_mode(demo_server) -> None:
         assert (pipeline["destination_provider"], pipeline["write_mode"]) == ("mss", "replace")
 
 
+def _replace_mss_connection(page: Page, demo_server: str, dataset_rid: str = "") -> None:
+    """Save MSS again. Without a default dataset the connection stays untested."""
+    base_api = f"{demo_server}/api/ui/v1"
+    headers = {"X-CSRF-Token": page.request.get(f"{base_api}/session").json()["csrf_token"]}
+    assert page.request.delete(f"{base_api}/connections/mss", headers=headers).ok
+    changes = {"endpoint": "https://mss.demo.invalid", "token": "fake-mss-token-for-demo-only"}
+    if dataset_rid:
+        changes["dataset_rid"] = dataset_rid
+    saved = page.request.put(
+        f"{base_api}/connections/mss",
+        headers=headers,
+        data={"revision": "", "changes": changes, "clear_fields": [], "replace_all": False},
+    )
+    assert saved.ok, saved.text()
+    page.reload()
+
+
+def test_react_swap_requires_choosing_an_eligible_destination(demo_server) -> None:
+    from app.connectors.fake import DEMO_RAW_DATASET
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        _replace_mss_connection(page, demo_server, DEMO_RAW_DATASET)
+        page.get_by_role("button", name="New pipeline").click()
+        page.get_by_label("Pipeline name").fill("Swapped CSV source")
+        source, destination = page.locator(".route-card").all()
+        _pick_object(
+            source,
+            "mss",
+            "Load Dataset",
+            ("Dataset", "File"),
+            ({"value": DEMO_RAW_DATASET}, {"value": "source_events.csv"}),
+        )
+        _pick_object(
+            destination,
+            "postgres",
+            "Load Schema",
+            ("Schema", "Table"),
+            ({"value": "public"}, {"value": "asset_inventory"}),
+        )
+        page.get_by_role("button", name="Swap source and destination").click()
+        source.get_by_role("button", name="Review source schema").click()
+        expect(source.get_by_role("button", name="Review source again")).to_be_visible()
+        save = page.get_by_role("button", name="Save pipeline")
+        target = destination.get_by_role("combobox", name="File")
+        expect(target).to_have_value("")
+        expect(save).to_be_disabled()
+
+        target.select_option("__new__")
+        expect(save).to_be_disabled()
+        destination.get_by_label("New Parquet file name").fill("chosen_target")
+        with page.expect_response(
+            lambda response: (
+                response.url.endswith("/api/ui/v1/pipelines") and response.request.method == "POST"
+            )
+        ) as saved:
+            save.click()
+        assert saved.value.ok, saved.value.text()
+        pipeline = saved.value.json()["pipeline"]
+        assert pipeline["destination_object"] == "chosen_target.snappy.parquet"
+
+
+def test_react_first_dataset_makes_an_untested_provider_a_source(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        _replace_mss_connection(page, demo_server)
+        page.get_by_role("button", name="New pipeline").click()
+        source, destination = page.locator(".route-card").all()
+        source_option = source.locator('option[value="mss"]')
+        swap = page.get_by_role("button", name="Swap source and destination")
+        source.get_by_label("Provider").select_option("postgres")
+        destination.get_by_label("Provider").select_option("mss")
+        expect(source_option).to_be_disabled()
+        expect(swap).to_be_disabled()
+
+        destination.get_by_role("button", name="Create a Foundry dataset").click()
+        destination.get_by_label("Parent folder RID").fill("ri.compass.main.folder.demo")
+        destination.get_by_label("Dataset name").fill("First dataset")
+        destination.get_by_role("button", name="Create dataset").click()
+        expect(destination.get_by_text("Created dataset First dataset")).to_be_visible()
+        expect(source_option).to_be_enabled()
+        expect(source_option).to_have_text("MSS")
+        destination.get_by_role("combobox", name="File").select_option("")
+        expect(swap).to_be_enabled()
+
+
+def test_react_swap_reads_a_saved_foundry_destination(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.get_by_role("button", name="New pipeline").click()
+        page.get_by_label("Pipeline name").fill("Saved Foundry target")
+        source, destination = page.locator(".route-card").all()
+        _pick_object(
+            source,
+            "postgres",
+            "Load Schema",
+            ("Schema", "Table"),
+            ({"value": "public"}, {"value": "asset_inventory"}),
+        )
+        _pick_object(
+            destination,
+            "mss",
+            "Load Dataset",
+            ("Dataset", "File"),
+            ({"index": 1}, {"value": "mission_orders.parquet"}),
+        )
+        source.get_by_role("button", name="Review source schema").click()
+        page.get_by_role("button", name="Save pipeline").click()
+        page.get_by_role("row").filter(has_text="Saved Foundry target").get_by_role(
+            "button", name="Edit"
+        ).click()
+        page.get_by_role("button", name="Swap source and destination").click()
+        expect(source.get_by_role("combobox", name="File")).to_have_value("mission_orders.parquet")
+        source.get_by_role("button", name="Review source schema").click()
+        expect(page.locator(".schema-preview tbody tr").first).to_be_visible()
+        page.get_by_label("Write mode").select_option("append")
+        with page.expect_response(
+            lambda response: (
+                response.url.endswith("/api/ui/v1/pipelines") and response.request.method == "POST"
+            )
+        ) as saved:
+            page.get_by_role("button", name="Save pipeline").click()
+        assert saved.value.ok, saved.value.text()
+        pipeline = saved.value.json()["pipeline"]
+        assert pipeline["source_locator"]["file_paths"] == ["mission_orders.parquet"]
+        assert pipeline["destination_object"] == "asset_inventory"
+
+
 def test_react_save_error_is_visible_and_readable(demo_server) -> None:
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(viewport={"width": 1440, "height": 800})
