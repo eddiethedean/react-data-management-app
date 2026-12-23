@@ -2,8 +2,29 @@
 
 ## [Unreleased]
 
+### Added
+
+- Show each pipeline's last run in the list, with a filter for failed, running, successful and never-run
+  pipelines.
+- Rename a pipeline without reviewing its source again.
+- Ask before starting or retrying a transfer for a pipeline that is already running.
+- Show a not-found page with a way back, and a tab icon.
+
 ### Changed
 
+- Open a run or the pipeline form where it can be seen, move keyboard focus to it, and return focus on
+  closing. Lead a failed run with its cause and whether any rows were kept.
+- Load schema, dataset and catalog lists as soon as a provider is chosen, keep **Save pipeline** in
+  view, and name the next step while saving is unavailable.
+- Name the source columns that a destination table is missing.
+- Leave saved-credential use and session renewals out of the audit log and account events unless they
+  failed or an administrator asks for them. `GET /api/ui/v1/admin/audit` takes `include_routine=true`.
+- Use plain labels, colored statuses and one confirmation dialog throughout. Move **Delete** into a
+  row menu, and reword Diagnostics around checks and test plans.
+- Follow the computer's light or dark setting until a person chooses a theme. Existing accounts keep
+  their saved theme. Run the `0035_system_color_mode` migration.
+- Raise text sizes, contrast and field borders, and give every page its own title.
+- Return to the same page after an ended session, and keep an unsaved pipeline open while signing in.
 - Updated the desktop parity behavior and documentation for the React/FastAPI interface.
 - Refreshed current React screenshots and marked pre-cutover Hedron/HTMX material as historical.
 

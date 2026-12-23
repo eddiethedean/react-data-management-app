@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx2
 import pytest
-from playwright.sync_api import Dialog, Page, Route, expect, sync_playwright
+from playwright.sync_api import Page, Route, expect, sync_playwright
 
 from tests.test_integration_system import (
     ISOLATED_CLI,
@@ -126,6 +126,13 @@ def _react_login(page: Page, demo_server: str) -> None:
     expect(page.get_by_role("heading", name="Pipelines", exact=True)).to_be_visible()
 
 
+def _answer(page: Page, action: str) -> None:
+    """Pick a button in the open confirmation dialog."""
+    dialog = page.locator("dialog[open]")
+    dialog.get_by_role("button", name=action, exact=True).click()
+    expect(dialog).to_have_count(0)
+
+
 def test_react_desktop_discards_review_for_previous_source(demo_server) -> None:
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
@@ -135,8 +142,7 @@ def test_react_desktop_discards_review_for_previous_source(demo_server) -> None:
         source = page.locator(".route-card").first
         provider = source.get_by_label("Provider")
         provider.select_option("postgres")
-        source.get_by_role("button", name="Load Schema").click()
-        source.get_by_label("Schema").select_option("public")
+        source.get_by_role("combobox", name="Schema").select_option("public")
         table = source.get_by_label("Table")
         table.select_option("asset_inventory")
         table.select_option("")
@@ -178,8 +184,7 @@ def test_react_edit_preserves_saved_actions_until_explicitly_cleared(demo_server
         page.get_by_label("Pipeline name").fill("Saved decisions")
         source, destination = page.locator(".route-card").all()
         source.get_by_label("Provider").select_option("postgres")
-        source.get_by_role("button", name="Load Schema").click()
-        source.get_by_label("Schema").select_option("public")
+        source.get_by_role("combobox", name="Schema").select_option("public")
         source.get_by_label("Table").select_option("asset_inventory")
         base_api = f"{demo_server}/api/ui/v1"
         page.route(
@@ -200,8 +205,7 @@ def test_react_edit_preserves_saved_actions_until_explicitly_cleared(demo_server
         unit.get_by_label("Action").select_option("hash")
         score.get_by_label("Action").select_option("remove")
         destination.get_by_label("Provider").select_option("postgres")
-        destination.get_by_role("button", name="Load Schema").click()
-        destination.get_by_label("Schema").select_option("public")
+        destination.get_by_role("combobox", name="Schema").select_option("public")
         destination.get_by_label("Table").select_option("__new__")
         destination.get_by_label("New table name").fill("saved_decisions")
         page.get_by_role("button", name="Save pipeline").click()
@@ -248,7 +252,7 @@ def test_react_edit_preserves_saved_actions_until_explicitly_cleared(demo_server
             ),
         )
         source.get_by_role("button", name="Review source schema").click()
-        expect(score).to_contain_text("1 matches")
+        expect(score).to_contain_text("1 match")
         expect(score.get_by_role("option", name="No longer needed")).to_have_count(0)
         score.get_by_label("Action").select_option(label="Not sensitive, keep values")
         expect(score.get_by_label("Action")).to_have_value("keep")
@@ -330,8 +334,7 @@ def test_react_clears_new_table_key_when_editing_the_destination(demo_server) ->
         )
         source.get_by_role("button", name="Review source schema").click()
         destination.get_by_label("Provider").select_option("postgres")
-        destination.get_by_role("button", name="Load Schema").click()
-        destination.get_by_label("Schema").select_option("public")
+        destination.get_by_role("combobox", name="Schema").select_option("public")
         destination.get_by_label("Table").select_option("__new__")
         destination.get_by_label("New table name").fill("keyed_target")
         page.get_by_label("Auto-increment key name").fill("generated_id")
@@ -355,9 +358,8 @@ def test_react_clears_new_table_key_when_editing_the_destination(demo_server) ->
         assert result["write_policy"]["auto_increment_primary_key"] == ""
 
 
-def _pick_object(card, provider: str, load: str, labels: tuple[str, str], values) -> None:
+def _pick_object(card, provider: str, labels: tuple[str, str], values) -> None:
     card.get_by_label("Provider").select_option(provider)
-    card.get_by_role("button", name=load).click()
     card.get_by_role("combobox", name=labels[0]).select_option(**values[0])
     card.get_by_role("combobox", name=labels[1]).select_option(**values[1])
 
@@ -372,14 +374,12 @@ def test_react_swap_uses_a_supported_write_mode(demo_server) -> None:
         _pick_object(
             source,
             "mss",
-            "Load Dataset",
             ("Dataset", "File"),
             ({"index": 1}, {"value": "mission_orders.parquet"}),
         )
         _pick_object(
             destination,
             "postgres",
-            "Load Schema",
             ("Schema", "Table"),
             ({"value": "public"}, {"value": "asset_inventory"}),
         )
@@ -428,14 +428,12 @@ def test_react_swap_requires_choosing_an_eligible_destination(demo_server) -> No
         _pick_object(
             source,
             "mss",
-            "Load Dataset",
             ("Dataset", "File"),
             ({"value": DEMO_RAW_DATASET}, {"value": "source_events.csv"}),
         )
         _pick_object(
             destination,
             "postgres",
-            "Load Schema",
             ("Schema", "Table"),
             ({"value": "public"}, {"value": "asset_inventory"}),
         )
@@ -531,14 +529,12 @@ def test_react_foundry_file_the_server_would_rename_is_not_a_destination(
         _pick_object(
             source,
             "mss",
-            "Load Dataset",
             ("Dataset", "File"),
             ({"index": 1}, {"value": file_name}),
         )
         _pick_object(
             destination,
             "postgres",
-            "Load Schema",
             ("Schema", "Table"),
             ({"value": "public"}, {"value": "asset_inventory"}),
         )
@@ -587,14 +583,12 @@ def test_react_swap_reads_a_saved_foundry_destination(demo_server) -> None:
         _pick_object(
             source,
             "postgres",
-            "Load Schema",
             ("Schema", "Table"),
             ({"value": "public"}, {"value": "asset_inventory"}),
         )
         _pick_object(
             destination,
             "mss",
-            "Load Dataset",
             ("Dataset", "File"),
             ({"index": 1}, {"value": "mission_orders.parquet"}),
         )
@@ -635,7 +629,6 @@ def test_react_save_error_is_visible_and_readable(demo_server) -> None:
         _pick_object(
             destination,
             "postgres",
-            "Load Schema",
             ("Schema", "Table"),
             ({"value": "public"}, {"value": "__new__"}),
         )
@@ -662,18 +655,11 @@ def test_react_unfinished_pipeline_needs_confirmation_to_discard(demo_server) ->
         page.get_by_role("link", name="Pipelines", exact=True).click()
         new = page.get_by_role("button", name="New pipeline")
         name = page.get_by_label("Pipeline name")
-        unexpected: list[str] = []
-
-        def reject_unexpected(dialog: Dialog) -> None:
-            unexpected.append(dialog.message)
-            dialog.dismiss()
-
-        page.on("dialog", reject_unexpected)
+        discard = page.get_by_role("dialog", name="Discard your unsaved pipeline changes?")
         new.click()
         new.click()
         expect(name).to_have_value("")
-        assert unexpected == []
-        page.remove_listener("dialog", reject_unexpected)
+        expect(discard).to_have_count(0)
 
         name.fill("Unfinished")
         cancel = page.locator("form").get_by_role("button", name="Cancel")
@@ -684,22 +670,22 @@ def test_react_unfinished_pipeline_needs_confirmation_to_discard(demo_server) ->
             page.get_by_role("button", name="Sign out").click,
             lambda: page.evaluate("history.back()"),
         ):
-            page.once("dialog", lambda dialog: dialog.dismiss())
-            with page.expect_event("dialog") as asked:
-                leave()
-            assert asked.value.message == "Discard your unsaved pipeline changes?"
+            leave()
+            expect(discard.get_by_role("button", name="Cancel")).to_be_focused()
+            page.keyboard.press("Escape")
+            expect(discard).to_have_count(0)
             expect(page).to_have_url(f"{demo_server}/pipeline")
             expect(name).to_have_value("Unfinished")
 
         assert page.request.get(f"{demo_server}/api/ui/v1/session").json()["authenticated"]
-        page.once("dialog", lambda dialog: dialog.accept())
         connections.click()
+        _answer(page, "Discard changes")
         expect(page.get_by_role("heading", name="Connections", exact=True)).to_be_visible()
         page.get_by_role("link", name="Pipelines", exact=True).click()
         new.click()
         name.fill("Discard on logout")
-        page.once("dialog", lambda dialog: dialog.accept())
         page.get_by_role("button", name="Sign out").click()
+        _answer(page, "Discard changes")
         expect(page.get_by_role("heading", name="Welcome back")).to_be_visible()
         assert not page.request.get(f"{demo_server}/api/ui/v1/session").json()["authenticated"]
 
@@ -745,8 +731,7 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server, tmp_pat
         ).to_be_visible()
 
         destination.get_by_label("Provider").select_option("postgres")
-        destination.get_by_role("button", name="Load Schema").click()
-        destination.get_by_label("Schema").select_option("public")
+        destination.get_by_role("combobox", name="Schema").select_option("public")
         destination.get_by_label("Table").select_option("__new__")
         destination.get_by_label("New table name").fill("desktop_react_transfer")
         page.get_by_role("button", name="Save pipeline").click()
@@ -756,7 +741,7 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server, tmp_pat
         stages = page.get_by_role("list", name="Transfer stages")
         expect(stages.locator('[aria-current="step"]')).to_be_visible()
         monitor = page.locator(".run-panel")
-        expect(monitor.get_by_role("heading", name="succeeded", exact=True)).to_be_visible(
+        expect(monitor.get_by_role("heading", name="Transfer succeeded", exact=True)).to_be_visible(
             timeout=15000
         )
         expect(stages.locator('[data-state="complete"]')).to_have_count(5)
@@ -797,7 +782,9 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server, tmp_pat
 
         # A run can be restored before the separate saved pipeline list returns.
         page.reload()
-        expect(monitor.get_by_role("heading", name="succeeded", exact=True)).to_be_visible()
+        expect(
+            monitor.get_by_role("heading", name="Transfer succeeded", exact=True)
+        ).to_be_visible()
         expect(monitor.get_by_text("desktop.csv", exact=True)).to_be_visible()
         expect(monitor.get_by_text("public.desktop_react_transfer", exact=True)).to_be_visible()
         expect(history).to_have_count(0)
@@ -818,7 +805,10 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server, tmp_pat
         instant = datetime.fromisoformat(wire_timestamp)
         assert instant.tzinfo == UTC
         localized = page.evaluate("(time) => new Date(time).toLocaleString()", wire_timestamp)
-        expect(monitor.locator(".metric").filter(has_text="Queued")).to_contain_text(localized)
+        monitor.get_by_text("Timing and run ID", exact=True).click()
+        queued = monitor.locator(".run-timing div").filter(has_text="Queued").locator("time")
+        expect(queued).to_have_attribute("title", localized)
+        expect(queued).to_be_visible()
 
         # Keep the selected run ID after a failed fetch and retry it from history.
         details_url = f"{demo_server}/api/ui/v1/runs/{run_id}?latest=true&limit=8"
@@ -848,12 +838,14 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server, tmp_pat
         expect(history).to_be_visible()
         expect(page.locator(".history-panel")).to_contain_text("Desktop CSV transfer")
         page.goto(run_url)
-        expect(monitor.get_by_role("heading", name="succeeded", exact=True)).to_be_visible()
+        expect(
+            monitor.get_by_role("heading", name="Transfer succeeded", exact=True)
+        ).to_be_visible()
 
         # A cancelled run uses its persisted outcome instead of the completion steps.
         pipeline.get_by_role("button", name="Run", exact=True).click()
         monitor.get_by_role("button", name="Request cancellation").click()
-        expect(monitor.get_by_role("heading", name="cancelled", exact=True)).to_be_visible(
+        expect(monitor.get_by_role("heading", name="Transfer cancelled", exact=True)).to_be_visible(
             timeout=15000
         )
         expect(stages).to_have_count(0)
@@ -861,8 +853,9 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server, tmp_pat
             "Not completed"
         )
 
-        page.once("dialog", lambda dialog: dialog.accept())
-        pipeline.get_by_role("button", name="Delete Desktop CSV transfer").click()
+        pipeline.get_by_role("button", name="More actions for Desktop CSV transfer").click()
+        page.get_by_role("button", name="Delete Desktop CSV transfer").click()
+        _answer(page, "Delete pipeline")
         expect(page.get_by_role("heading", name="Transfers from deleted pipelines")).to_be_visible()
         page.goto(f"{demo_server}/pipeline")
         page.get_by_role("button", name="Deleted pipeline runs").click()
@@ -871,7 +864,9 @@ def test_react_desktop_transfer_stages_and_reopened_history(demo_server, tmp_pat
         record = archived.get_by_role("row").filter(has_text=run_id[:8])
         expect(record).to_contain_text("public.desktop_react_transfer")
         record.get_by_role("button", name="Open").click()
-        expect(monitor.get_by_role("heading", name="succeeded", exact=True)).to_be_visible()
+        expect(
+            monitor.get_by_role("heading", name="Transfer succeeded", exact=True)
+        ).to_be_visible()
         expect(page).to_have_url(run_url)
         expect(archived).to_be_visible()
 
@@ -958,8 +953,7 @@ def test_react_desktop_small_workspace_and_account_recovery(demo_server) -> None
         expect(page.get_by_role("heading", name="Personal details")).to_be_visible()
         expect(page.get_by_role("alert")).to_have_count(0)
 
-        page.get_by_role("button", name="Toggle color theme").click()
-        expect(page.locator("html")).to_have_attribute("data-theme", "light")
+        _choose_theme(page, "light")
         page.get_by_role("button", name="Sign out").click()
         expect(page.get_by_role("heading", name="Welcome back")).to_be_visible()
         page.reload()
@@ -1140,33 +1134,20 @@ def test_react_invitation_role_defaults_and_admin_requires_confirmation(demo_ser
 
         role.select_option("administrator")
         recipient.fill("new.admin@example.gov")
-        dismissed_dialogs: list[str] = []
-
-        def dismiss_admin_invitation(dialog: Dialog) -> None:
-            dismissed_dialogs.append(dialog.message)
-            dialog.dismiss()
-
-        page.once("dialog", dismiss_admin_invitation)
         page.get_by_role("button", name="Send invite").click()
-        assert len(dismissed_dialogs) == 1
-        assert "new.admin@example.gov" in dismissed_dialogs[0]
-        assert "administrator" in dismissed_dialogs[0].casefold()
+        expect(
+            page.get_by_role("dialog", name="Invite new.admin@example.gov as an administrator?")
+        ).to_be_visible()
+        _answer(page, "Cancel")
         assert len(invitations) == 1
 
-        accepted_dialogs: list[str] = []
-
-        def accept_admin_invitation(dialog: Dialog) -> None:
-            accepted_dialogs.append(dialog.message)
-            dialog.accept()
-
-        page.once("dialog", accept_admin_invitation)
         page.get_by_role("button", name="Send invite").click()
+        _answer(page, "Send administrator invite")
         expect(
             page.get_by_role("status").filter(
                 has_text="Invitation sent to new.admin@example.gov as Administrator"
             )
         ).to_be_visible()
-        assert len(accepted_dialogs) == 1
         assert invitations[-1] == {"email": "new.admin@example.gov", "role_name": "administrator"}
 
 
@@ -1311,8 +1292,8 @@ def test_react_new_postgres_connection_uses_port_and_ssl_defaults(demo_server) -
             has=page.get_by_role("heading", name="PostgreSQL", exact=True)
         )
         card.get_by_text("Edit credentials", exact=True).click()
-        page.once("dialog", lambda dialog: dialog.accept())
         card.get_by_role("button", name="Delete", exact=True).click()
+        _answer(page, "Delete credentials")
         expect(card.get_by_text("Set up connection", exact=True)).to_be_visible()
         editor = card.locator(".connection-editor")
         if editor.get_attribute("open") is None:
@@ -1325,7 +1306,7 @@ def test_react_new_postgres_connection_uses_port_and_ssl_defaults(demo_server) -
         card.get_by_placeholder("user.name.ctr", exact=True).fill("demo")
         card.get_by_placeholder("Enter database password", exact=True).fill("local-demo-fixture")
         card.get_by_role("button", name="Save connection", exact=True).click()
-        expect(card.get_by_text("connected", exact=True)).to_be_visible()
+        expect(card.get_by_text("Connected", exact=True)).to_be_visible()
 
 
 def test_react_audit_reapplies_current_filter_after_error(demo_server) -> None:
@@ -1360,9 +1341,7 @@ def test_react_skip_link_preserves_deep_link_and_works_in_both_themes(demo_serve
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         _react_login(page, demo_server)
         for theme in ("dark", "light"):
-            if page.locator("html").get_attribute("data-theme") != theme:
-                page.get_by_role("button", name="Toggle color theme").click()
-                expect(page.locator("html")).to_have_attribute("data-theme", theme)
+            _choose_theme(page, theme)
             deep_link = f"{demo_server}/admin/audit?event_type=auth.login&outcome=success&saved=1"
             page.goto(deep_link)
             expect(page.get_by_role("heading", name="Audit log", exact=True)).to_be_visible()
@@ -1390,9 +1369,7 @@ def test_react_parity_screens_render_at_desktop_width_in_both_themes(demo_server
         ]
 
         for theme in ("dark", "light"):
-            if page.locator("html").get_attribute("data-theme") != theme:
-                page.get_by_role("button", name="Toggle color theme").click()
-                expect(page.locator("html")).to_have_attribute("data-theme", theme)
+            _choose_theme(page, theme)
             for path, heading in screens:
                 page.goto(f"{demo_server}{path}")
                 expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
@@ -1579,9 +1556,7 @@ def test_react_diagnostics_cost_warning_and_route_matrix_consent(demo_server) ->
         expect(warning).to_be_visible()
         expect(readiness).to_have_attribute("aria-describedby", "readiness-cost-warning")
 
-        if page.locator("html").get_attribute("data-theme") != "light":
-            page.get_by_role("button", name="Toggle color theme").click()
-            expect(page.locator("html")).to_have_attribute("data-theme", "light")
+        _choose_theme(page, "light")
         expect(warning).to_be_visible()
         readiness.click()
         expect(readiness).to_have_text("Submitting…")
@@ -1592,10 +1567,8 @@ def test_react_diagnostics_cost_warning_and_route_matrix_consent(demo_server) ->
         consent = page.locator(".consent-row input")
         consent.check()
         expect(consent).to_be_checked()
-        page.get_by_role("button", name="Preview route plan").click()
-        expect(
-            page.get_by_role("status").filter(has_text="Immutable route plan created")
-        ).to_be_visible()
+        page.get_by_role("button", name="Save test plan").click()
+        expect(page.get_by_role("status").filter(has_text="Test plan saved")).to_be_visible()
         assert len(matrix_bodies) == 1 and matrix_bodies[0]["startup"] is True
 
 
@@ -1614,8 +1587,7 @@ def test_react_csv_switch_and_long_pipeline_name(demo_server) -> None:
         )
         source.get_by_role("button", name="Review source schema").click()
         destination.get_by_label("Provider").select_option("postgres")
-        destination.get_by_role("button", name="Load Schema").click()
-        destination.get_by_label("Schema").select_option("public")
+        destination.get_by_role("combobox", name="Schema").select_option("public")
         destination.get_by_label("Table").select_option("__new__")
         destination.get_by_label("New table name").fill("demo_regions")
         save = page.get_by_role("button", name="Save pipeline")
@@ -1645,8 +1617,8 @@ def test_react_csv_switch_and_long_pipeline_name(demo_server) -> None:
             {"name": "salaries.csv", "mimeType": "text/csv", "buffer": b"id,salary\n1,50000\n"}
         )
         expect(source).to_contain_text("salaries.csv")
-        page.once("dialog", lambda dialog: dialog.accept())
         edit.click()
+        _answer(page, "Discard changes")
         expect(picker).to_have_value("")
         expect(source).to_contain_text("regions.csv")
         expect(source).not_to_contain_text("salaries.csv")
@@ -1700,14 +1672,14 @@ def test_react_lost_live_updates_are_visible_and_recover_without_resubmission(de
         page.goto(f"{demo_server}/pipeline?run_id=demo-run")
         live = page.locator(".run-panel")
         expect(live.get_by_role("alert")).to_contain_text("Last updated")
-        expect(live).not_to_contain_text("No destination effect recorded")
+        expect(live).not_to_contain_text("No change recorded")
         expect(live).to_contain_text("Update unavailable")
         live.get_by_role("button", name="Refresh transfer").click()
         expect(live.get_by_role("button", name="Refreshing…")).to_be_disabled()
         held.pop().fulfill(json=completed)
-        expect(live.get_by_role("heading", name="succeeded")).to_be_visible()
+        expect(live.get_by_role("heading", name="Transfer succeeded")).to_be_visible()
         expect(live.get_by_role("alert")).to_have_count(0)
-        expect(live.locator(".metric").filter(has_text="Impact")).to_contain_text("verified")
+        expect(live.locator(".metric").filter(has_text="Destination")).to_contain_text("Verified")
         assert requests == ["GET", "GET", "GET"]
 
 
@@ -1765,7 +1737,7 @@ def test_react_report_can_retry_on_same_completed_run(demo_server) -> None:
         _react_login(page, demo_server)
         page.goto(f"{demo_server}/admin/diagnostics")
         page.route("**/runs/*/report", lambda r: r.fulfill(status=503), times=2)
-        page.get_by_role("button", name="Start readiness suite").click()
+        page.get_by_role("button", name="Start readiness check").click()
         retry = page.get_by_role("button", name="Retry report")
         expect(retry).to_be_visible(timeout=20000)
         url = page.url
@@ -1884,11 +1856,417 @@ def test_react_deleting_pipeline_updates_open_archive_and_blocks_retry(demo_serv
         page.get_by_role("button", name="Deleted pipeline runs").click()
         history = page.locator(".history-panel")
         expect(history).to_contain_text("No transfers from deleted pipelines.")
-        page.once("dialog", lambda dialog: dialog.accept())
+        page.get_by_role("button", name="More actions for Saved route").click()
         page.get_by_role("button", name="Delete Saved route").click()
+        _answer(page, "Delete pipeline")
         expect(history.get_by_role("button", name="Open")).to_have_count(1)
         expect(retry).to_have_count(0)
         expect(monitor).to_contain_text("its pipeline was deleted")
         page.reload()
         expect(monitor).to_contain_text("its pipeline was deleted")
         expect(retry).to_have_count(0)
+
+
+def _choose_theme(page: Page, theme: str) -> None:
+    # The first toggle switches away from the computer's setting.
+    page.emulate_media(color_scheme="light" if theme == "dark" else "dark")
+    if page.locator("html").get_attribute("data-theme") != theme:
+        page.get_by_role("button", name="Toggle color theme").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", theme)
+
+
+def _mock_pipelines(page: Page, items: list[dict]) -> None:
+    page.route(
+        "**/api/ui/v1/pipelines",
+        lambda route: (
+            route.fulfill(json={"items": items})
+            if route.request.method == "GET"
+            else route.continue_()
+        ),
+    )
+
+
+def _listed_pipeline(index: int, status: str = "", active: bool = False) -> dict:
+    return {
+        "id": f"route-{index}",
+        "name": f"Route {index}",
+        "source_provider": "postgres",
+        "source_namespace": "public",
+        "source_object": "asset_inventory",
+        "source_upload_id": None,
+        "destination_provider": "postgres",
+        "destination_namespace": "public",
+        "destination_object": "copy",
+        "destination_create": True,
+        "write_mode": "append",
+        "source_locator": None,
+        "destination_locator": None,
+        "write_policy": None,
+        "guardrail_actions": [],
+        "updated_at": "2026-01-01T00:00:00Z",
+        "has_active_run": active,
+        "last_run": {
+            "id": f"run-{index}",
+            "status": status,
+            "queued_at": "2026-01-01T00:00:00Z",
+            "finished_at": "2026-01-01T00:01:00Z",
+            "error_summary": "",
+        }
+        if status
+        else None,
+    }
+
+
+def test_react_run_and_edit_stay_visible_in_a_long_list(demo_server) -> None:
+    items = [_listed_pipeline(index) for index in range(1, 26)]
+    items[24]["has_active_run"] = True
+    items[2] = _listed_pipeline(3, "failed")
+    started: list[Route] = []
+    finished = {
+        "id": "new-run",
+        "pipeline_id": "route-25",
+        "status": "failed",
+        "stage": "loading",
+        "data_impact": "rolled_back",
+        "source_rows": "3",
+        "source_rows_measured": True,
+        "loaded_rows": "3",
+        "loaded_rows_measured": True,
+        "error_summary": "The source column “region” is not in the destination table.",
+        "started_at": "2026-01-01T00:00:00Z",
+        "finished_at": "2026-01-01T00:01:05Z",
+        "events": [
+            {
+                "sequence": 1,
+                "level": "error",
+                "message": "Load refused.",
+                "occurred_at": "2026-01-01T00:01:05Z",
+            }
+        ],
+    }
+
+    def start(route: Route) -> None:
+        started.append(route)
+        route.fulfill(json={"run": finished, "replayed": False})
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _react_login(page, demo_server)
+        _mock_pipelines(page, items)
+        page.route(
+            "**/pipelines/route-25/runs?*",
+            lambda route: route.fulfill(json={"items": [], "page": 1, "pages": 1, "total": 0}),
+        )
+        page.route("**/pipelines/route-25/runs", start)
+        page.reload()
+        last = page.get_by_role("row").filter(has_text="Route 25")
+
+        # Cancelling while lists still load must also return focus.
+        catalogs: list[Route] = []
+        page.route("**/catalog/postgres/namespaces", lambda route: catalogs.append(route), times=2)
+        edit = last.get_by_role("button", name="Edit", exact=True)
+        edit.click()
+        heading = page.get_by_role("heading", name="Edit pipeline")
+        expect(heading).to_be_focused()
+        expect(heading).to_be_in_viewport()
+        page.locator("form").get_by_role("button", name="Cancel").click()
+        expect(heading).to_have_count(0)
+        expect(edit).to_be_disabled()
+        for route in catalogs:
+            route.continue_()
+        expect(edit).to_be_focused()
+
+        run = last.get_by_role("button", name="Run", exact=True)
+        run.click()
+        expect(page.get_by_role("dialog", name="“Route 25” is already running")).to_be_visible()
+        _answer(page, "Cancel")
+        expect(run).to_be_focused()
+        assert started == []
+        run.click()
+        _answer(page, "Run again")
+        result = page.get_by_role("heading", name="Transfer failed", exact=True)
+        expect(result).to_be_focused()
+        expect(result).to_be_in_viewport()
+        assert len(started) == 1
+        panel = page.locator(".run-panel")
+        expect(panel).to_contain_text("“region” is not in the destination table")
+        expect(panel.locator(".run-outcome")).to_contain_text("0 rows kept.")
+        expect(panel.locator(".run-outcome")).to_contain_text("after 1 min 5 s.")
+        expect(panel).not_to_contain_text("LIVE TRANSFER")
+        panel.get_by_role("button", name="Close", exact=True).click()
+        expect(run).to_be_focused()
+
+        page.get_by_label("Last result").select_option("failed")
+        rows = page.locator(".saved-routes tbody tr")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text("Route 3")
+        expect(rows).to_contain_text("Failed")
+        page.get_by_label("Last result").select_option("succeeded")
+        page.get_by_role("button", name="Show all pipelines").click()
+        expect(rows).to_have_count(25)
+
+
+def test_react_retry_warns_while_another_transfer_is_active(demo_server) -> None:
+    item = _listed_pipeline(1, "failed", active=True)
+    failed = {
+        "id": "run-1",
+        "pipeline_id": "route-1",
+        "status": "failed",
+        "stage": "loading",
+        "data_impact": "unchanged",
+        "error_summary": "The destination was unavailable.",
+        "retryable": True,
+        "events": [],
+    }
+    retries: list[Route] = []
+
+    def retry(route: Route) -> None:
+        retries.append(route)
+        route.fulfill(json={"run": failed | {"id": "run-2", "status": "queued"}, "replayed": False})
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _react_login(page, demo_server)
+        _mock_pipelines(page, [item, _listed_pipeline(2, "succeeded")])
+        page.route("**/api/ui/v1/runs/run-1*", lambda route: route.fulfill(json={"run": failed}))
+        page.route("**/api/ui/v1/runs/run-1/retry", retry)
+        page.goto(f"{demo_server}/pipeline")
+
+        # A newer run failed while an earlier one is still active, so both filters list it.
+        rows = page.locator(".saved-routes tbody tr")
+        for option in ("active", "failed"):
+            page.get_by_label("Last result").select_option(option)
+            expect(rows).to_have_count(1)
+            expect(rows).to_contain_text("Route 1")
+            expect(rows).to_contain_text("An earlier run is still active")
+
+        rows.get_by_role("button", name="Open last run of Route 1").click()
+        button = page.get_by_role("button", name="Retry with new run")
+        button.click()
+        expect(page.get_by_role("dialog", name="“Route 1” is already running")).to_be_visible()
+        _answer(page, "Cancel")
+        expect(button).to_be_focused()
+        assert retries == []
+        button.click()
+        _answer(page, "Retry anyway")
+        expect(page.get_by_role("heading", name="Transfer queued")).to_be_visible()
+        assert len(retries) == 1
+
+
+@pytest.mark.parametrize("action", ["run", "retry"])
+def test_react_outdated_active_run_check_still_warns(demo_server, action: str) -> None:
+    failed = {
+        "id": "run-1",
+        "pipeline_id": "route-1",
+        "status": "failed",
+        "stage": "loading",
+        "data_impact": "unchanged",
+        "error_summary": "The destination was unavailable.",
+        "retryable": True,
+        "events": [],
+    }
+    idle = [_listed_pipeline(1, "failed")]
+    held: list[Route] = []
+    posts: list[Route] = []
+
+    def submit(route: Route) -> None:
+        posts.append(route)
+        route.fulfill(json={"run": failed | {"id": "run-2", "status": "queued"}, "replayed": False})
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _react_login(page, demo_server)
+        _mock_pipelines(page, idle)
+        page.route("**/api/ui/v1/runs/run-1*", lambda route: route.fulfill(json={"run": failed}))
+        page.route("**/api/ui/v1/runs/run-1/retry", submit)
+        page.route("**/api/ui/v1/pipelines/route-1/runs", submit)
+        page.goto(f"{demo_server}/pipeline")
+        row = page.locator(".saved-routes tbody tr")
+        button = row.get_by_role("button", name="Run", exact=True)
+        if action == "retry":
+            row.get_by_role("button", name="Open last run of Route 1").click()
+            button = page.get_by_role("button", name="Retry with new run")
+        expect(button).to_be_enabled()
+
+        # Hold the check, then let a newer refresh report a transfer started elsewhere.
+        elsewhere = _listed_pipeline(1, "validating", active=True)
+        elsewhere["last_run"]["id"] = "run-elsewhere"
+        _mock_pipelines(page, [elsewhere])
+        page.route("**/api/ui/v1/pipelines", lambda route: held.append(route), times=1)
+        with page.expect_request("**/api/ui/v1/pipelines"):
+            button.click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
+        expect(row).to_contain_text("Validating")
+        assert len(held) == 1
+        held[0].fulfill(json={"items": idle})
+
+        dialog = page.get_by_role("dialog", name="“Route 1” is already running")
+        expect(dialog).to_be_visible()
+        assert posts == []
+        _answer(page, "Cancel")
+        expect(button).to_be_focused()
+        assert posts == []
+        button.click()
+        expect(dialog).to_be_visible()
+        _answer(page, "Run again" if action == "run" else "Retry anyway")
+        expect(page.get_by_role("heading", name="Transfer queued")).to_be_visible()
+        assert len(posts) == 1
+
+
+def test_react_delayed_list_refresh_cannot_replace_a_newer_one(demo_server) -> None:
+    held: list[Route] = []
+    old = [_listed_pipeline(1, "failed", active=True), _listed_pipeline(2)]
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _react_login(page, demo_server)
+        _mock_pipelines(page, old)
+        page.goto(f"{demo_server}/pipeline")
+        rows = page.locator(".saved-routes tbody tr")
+        expect(rows).to_have_count(2)
+
+        # The list reloads by itself while a transfer is active. Hold that request.
+        page.route("**/api/ui/v1/pipelines", lambda route: held.append(route), times=1)
+        for _ in range(100):
+            if held:
+                break
+            page.wait_for_timeout(100)
+        _mock_pipelines(page, [_listed_pipeline(1, "succeeded")])
+        page.get_by_role("button", name="Refresh", exact=True).click()
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text("Succeeded")
+
+        assert len(held) == 1
+        with page.expect_response("**/api/ui/v1/pipelines"):
+            held[0].fulfill(json={"items": old})
+        page.evaluate("() => new Promise(done => requestAnimationFrame(() => setTimeout(done)))")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text("Succeeded")
+
+
+def test_react_renames_a_pipeline_without_reviewing_its_source(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.get_by_role("button", name="New pipeline").click()
+        save = page.get_by_role("button", name="Save pipeline")
+        status = page.locator("#save-status")
+        expect(status).to_have_text("Give the pipeline a name.")
+        page.get_by_label("Pipeline name").fill("Before rename")
+        expect(status).to_have_text("Choose a source.")
+        source, destination = page.locator(".route-card").all()
+        _pick_object(
+            source,
+            "postgres",
+            ("Schema", "Table"),
+            ({"value": "public"}, {"value": "asset_inventory"}),
+        )
+        _pick_object(
+            destination,
+            "postgres",
+            ("Schema", "Table"),
+            ({"value": "public"}, {"value": "__new__"}),
+        )
+        destination.get_by_label("New table name").fill("renamed_copy")
+        expect(status).to_contain_text("Review the source schema")
+        expect(save).to_be_disabled()
+        source.get_by_role("button", name="Review source schema").click()
+        expect(status).to_have_text("Ready to save.")
+        save.click()
+        expect(page.get_by_role("status").filter(has_text="Saved “Before rename”")).to_be_visible()
+
+        row = page.get_by_role("row").filter(has_text="Before rename")
+        expect(row).to_contain_text("Never run")
+        row.get_by_role("button", name="Edit", exact=True).click()
+        expect(status).to_have_text("No changes to save yet.")
+        page.get_by_label("Pipeline name").fill("After rename")
+        expect(status).to_contain_text("Only the name changed")
+        with page.expect_request(lambda request: request.method == "PATCH") as renamed:
+            save.click()
+        assert renamed.value.post_data_json == {"name": "After rename"}
+        expect(page.get_by_role("row").filter(has_text="After rename")).to_be_visible()
+
+
+def test_react_ended_session_returns_after_sign_in_and_keeps_an_unsaved_draft(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.goto(f"{demo_server}/admin/users")
+        expect(page.get_by_role("heading", name="Team", exact=True)).to_be_visible()
+        expect(page).to_have_title("Team · Data Mover")
+        page.context.clear_cookies()
+        page.get_by_role("button", name="Filter", exact=True).click()
+        expect(page.get_by_text("Your session ended.", exact=False)).to_be_visible()
+        page.get_by_label("Email address").fill("admin@example.gov")
+        page.get_by_label("Password", exact=True).fill(SYSTEM_PASSWORD)
+        page.get_by_role("button", name="Sign in").click()
+        expect(page.get_by_role("heading", name="Team", exact=True)).to_be_visible()
+
+        page.goto(f"{demo_server}/pipeline")
+        page.get_by_role("button", name="New pipeline").click()
+        page.get_by_label("Pipeline name").fill("Keep this draft")
+        page.context.clear_cookies()
+        page.locator(".route-card").first.get_by_label("Provider").select_option("postgres")
+        expect(page.get_by_role("link", name="Sign in on a new tab")).to_be_visible()
+        expect(page.get_by_label("Pipeline name")).to_have_value("Keep this draft")
+        with page.context.expect_page() as opened:
+            page.get_by_role("link", name="Sign in on a new tab").click()
+        sign_in = opened.value
+        sign_in.get_by_label("Email address").fill("admin@example.gov")
+        sign_in.get_by_label("Password", exact=True).fill(SYSTEM_PASSWORD)
+        sign_in.get_by_role("button", name="Sign in").click()
+        expect(sign_in.get_by_role("heading", name="Pipelines", exact=True)).to_be_visible()
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        expect(page.get_by_role("link", name="Sign in on a new tab")).to_have_count(0)
+        expect(page.get_by_label("Pipeline name")).to_have_value("Keep this draft")
+
+
+def test_react_sign_in_and_unknown_pages_follow_the_computers_color_setting(demo_server) -> None:
+    background = "() => getComputedStyle(document.body).backgroundColor"
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        colors = []
+        for scheme in ("light", "dark"):
+            page = browser.new_page(color_scheme=scheme)
+            page.goto(f"{demo_server}/login")
+            expect(page.get_by_role("heading", name="Welcome back")).to_be_visible()
+            colors.append(page.evaluate(background))
+            response = page.goto(f"{demo_server}/no-such-page")
+            assert response is not None and response.status == 404
+            expect(page.get_by_role("heading", name="This page doesn’t exist")).to_be_visible()
+            expect(page).to_have_title("Page not found · Data Mover")
+            expect(page.locator(".brand-mark")).to_have_text("DM")
+            assert page.evaluate(background) == colors[-1]
+        assert colors == ["rgb(243, 246, 249)", "rgb(11, 18, 32)"]
+
+        page = browser.new_page(color_scheme="light")
+        _react_login(page, demo_server)
+        html = page.locator("html")
+        for scheme, color in zip(("light", "dark"), colors, strict=True):
+            page.emulate_media(color_scheme=scheme)
+            page.reload()
+            expect(page.get_by_role("heading", name="Pipelines", exact=True)).to_be_visible()
+            assert html.get_attribute("data-theme") is None
+            assert page.evaluate(background) == color
+        page.get_by_role("button", name="Toggle color theme").click()
+        expect(html).to_have_attribute("data-theme", "light")
+        page.reload()
+        expect(page.get_by_role("heading", name="Pipelines", exact=True)).to_be_visible()
+        expect(html).to_have_attribute("data-theme", "light")
+        assert page.evaluate(background) == colors[0]
+
+
+def test_react_audit_shows_routine_events_only_on_request(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.request.get(f"{demo_server}/api/ui/v1/catalog/postgres/namespaces")
+        page.goto(f"{demo_server}/admin/audit")
+        used = page.get_by_role("row").filter(has_text="api_token.used")
+        expect(page.get_by_role("row").filter(has_text="auth.login").first).to_be_visible()
+        expect(used).to_have_count(0)
+        page.get_by_role("checkbox", name="Show routine events").click()
+        expect(page.get_by_role("checkbox", name="Show routine events")).to_be_checked()
+        expect(used.first).to_be_visible()
+        expect(page).to_have_url(f"{demo_server}/admin/audit?routine=1")
+        used.first.get_by_role("button", name="Details").click()
+        page.keyboard.press("Tab")
+        expect(page.locator(".audit-detail pre")).to_be_focused()

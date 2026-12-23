@@ -219,7 +219,7 @@ def _insert_user(connection, *, user_id: str, email: str, include_color_mode: bo
     connection.execute(text(f"INSERT INTO users ({columns}) VALUES ({values})"), parameters)
 
 
-def test_dark_default_migration_preserves_existing_user_choice(tmp_path) -> None:
+def test_color_mode_migrations_preserve_existing_user_choice(tmp_path) -> None:
     database_url = f"sqlite:///{tmp_path / 'color-mode.db'}"
     config = alembic_config(database_url)
     command.upgrade(config, "0011_user_color_mode")
@@ -233,6 +233,14 @@ def test_dark_default_migration_preserves_existing_user_choice(tmp_path) -> None
             include_color_mode=True,
         )
 
+    command.upgrade(config, "0034_repair_uncertain_publish")
+    with engine.begin() as connection:
+        _insert_user(
+            connection,
+            user_id="dark-user",
+            email="dark@example.gov",
+            include_color_mode=False,
+        )
     command.upgrade(config, "head")
 
     with engine.begin() as connection:
@@ -255,10 +263,16 @@ def test_dark_default_migration_preserves_existing_user_choice(tmp_path) -> None
         for column in inspect(engine).get_columns("users")
         if column["name"] == "preferred_color_mode"
     )
-    engine.dispose()
+    assert choices == {"dark-user": "dark", "existing-user": "light", "new-user": "system"}
+    assert str(color_column["default"]).strip("()'\"") == "system"
 
-    assert choices == {"existing-user": "light", "new-user": "dark"}
-    assert str(color_column["default"]).strip("()'\"") == "dark"
+    command.downgrade(config, "0034_repair_uncertain_publish")
+    with engine.connect() as connection:
+        assert (
+            connection.scalar(text("SELECT preferred_color_mode FROM users WHERE id = 'new-user'"))
+            == "dark"
+        )
+    engine.dispose()
 
 
 def test_email_bcc_migration_removes_unused_column(tmp_path) -> None:

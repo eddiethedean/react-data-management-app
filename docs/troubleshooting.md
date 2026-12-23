@@ -52,7 +52,7 @@ for deployment settings and safe log references.
 
 ## Diagnostics
 
-For failed provider readiness, examine the suite in **Recent runs** and fix the failing provider
+For failed provider readiness, examine the suite in **Recent checks** and fix the failing provider
 or deployment setting. For a blocked scratch preview, failed readback, or a resource hold, use the
 [diagnostics runbook](runbooks/diagnostics.md). It covers approved scratch destinations, typed
 fixtures, and verifying cleanup before another attempt.

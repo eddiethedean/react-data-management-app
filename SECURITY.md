@@ -943,7 +943,7 @@ eavesdropping, injection, and replay.
 **Status:** Versioned schema control implemented; production operation is a deployment control.
 
 **Decision:** Alembic manages the database schema. The current head is
-`0034_repair_uncertain_publish`. Run `python -m app migrate` as a release step before starting the app.
+`0035_system_color_mode`. Run `python -m app migrate` as a release step before starting the app.
 Startup requires the database to be at head. Create the initial administrator separately with
 `create-admin`. Use the [schema migration guide](migrations/README.md) for the operator workflow.
 The production core dependency set includes the `psycopg` PostgreSQL driver; deployment still

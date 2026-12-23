@@ -61,18 +61,16 @@ def delete_application_cookie(
 def set_color_mode_cookie(
     response: Response, *, request: Request, settings: Settings, color_mode: str
 ) -> None:
-    """Remember the account color preference across browser sessions."""
+    """Remember a chosen theme across browser sessions, or forget it when none is chosen."""
     if settings.cookie_path not in {"auto", "/"}:
         response.delete_cookie(
             COLOR_MODE_COOKIE, path="/", secure=settings.cookie_secure, httponly=True
         )
+    if color_mode not in {"light", "dark"}:
+        delete_application_cookie(response, request, settings, COLOR_MODE_COOKIE)
+        return
     set_application_cookie(
-        response,
-        request,
-        settings,
-        COLOR_MODE_COOKIE,
-        color_mode if color_mode in {"light", "dark"} else "dark",
-        max_age=31536000,
+        response, request, settings, COLOR_MODE_COOKIE, color_mode, max_age=31536000
     )
 
 

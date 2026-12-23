@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 
 from fastapi import Request
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.application.ports import RequestMetadata
@@ -31,15 +31,21 @@ from app.connectors.locators import (
     postgres_table,
 )
 from app.connectors.registry import capabilities_for, route_allowed, writer_enabled
-from app.domain.pipelines import PipelineDraft, PipelinePolicy, PipelinePolicyError
+from app.domain.pipelines import (
+    PipelineDraft,
+    PipelinePolicy,
+    PipelinePolicyError,
+    normalize_pipeline_name,
+)
 from app.domain.pipelines.guardrails import GuardrailAction
-from app.models import PipelineDefinition, PipelineUpload, User, new_id
+from app.models import PipelineDefinition, PipelineRun, PipelineUpload, User, new_id
 from app.services.audit import record_event
 from app.services.catalogs import (
     CREATE_TABLE_VALUE,
     NEW_TABLE_VALUE_PREFIX,
     require_catalog_provider,
 )
+from app.services.pipeline_state import ACTIVE_STATUSES
 
 _NEW_TABLE_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,62}$")
 _RID_PATTERN = re.compile(r"^ri\.[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+\.dataset\.[A-Za-z0-9._-]+$")
@@ -58,6 +64,90 @@ def list_pipelines(db: Session, user: User) -> list[PipelineDefinition]:
             .order_by(PipelineDefinition.updated_at.desc())
         ).all()
     )
+
+
+def latest_pipeline_runs(db: Session, pipeline_ids: Collection[str]) -> dict[str, PipelineRun]:
+    """Return the newest run of each pipeline that has one."""
+    newest = (
+        select(
+            PipelineRun.id,
+            func.row_number()
+            .over(
+                partition_by=PipelineRun.pipeline_definition_id,
+                order_by=(PipelineRun.created_at.desc(), PipelineRun.id.desc()),
+            )
+            .label("position"),
+        )
+        .where(
+            PipelineRun.pipeline_definition_id.in_(pipeline_ids),
+            PipelineRun.is_diagnostic.is_(False),
+        )
+        .subquery()
+    )
+    runs = db.scalars(
+        select(PipelineRun)
+        .join(newest, newest.c.id == PipelineRun.id)
+        .where(newest.c.position == 1)
+    )
+    return {str(run.pipeline_definition_id): run for run in runs}
+
+
+def pipelines_with_active_runs(db: Session, pipeline_ids: Collection[str]) -> set[str]:
+    return {
+        str(pipeline_id)
+        for pipeline_id in db.scalars(
+            select(PipelineRun.pipeline_definition_id).where(
+                PipelineRun.pipeline_definition_id.in_(pipeline_ids),
+                PipelineRun.is_diagnostic.is_(False),
+                PipelineRun.status.in_(ACTIVE_STATUSES),
+            )
+        )
+    }
+
+
+def rename_pipeline(
+    db: Session,
+    *,
+    user: User,
+    pipeline_id: str,
+    name: str,
+    request: Request | RequestMetadata | None = None,
+) -> PipelineDefinition | None:
+    """Change only the label of a saved pipeline. Its reviewed route stays as it is."""
+    normalized_name = normalize_pipeline_name(name)
+    pipeline = db.scalar(
+        select(PipelineDefinition).where(
+            PipelineDefinition.id == pipeline_id,
+            PipelineDefinition.user_id == user.id,
+            PipelineDefinition.diagnostic_suite_id.is_(None),
+        )
+    )
+    if pipeline is None:
+        return None
+    previous_name = pipeline.name
+    if normalized_name != previous_name:
+        # Queued runs compare updated_at to tell whether the route changed after they
+        # were submitted, so a new label must not move it.
+        db.execute(
+            update(PipelineDefinition)
+            .where(PipelineDefinition.id == pipeline.id)
+            .values(name=normalized_name, updated_at=PipelineDefinition.updated_at)
+        )
+        record_event(
+            db,
+            "pipeline.renamed",
+            request=request,
+            actor=user,
+            target=user,
+            detail={
+                "pipeline_id": pipeline.id,
+                "previous_name": previous_name,
+                "name": normalized_name,
+            },
+        )
+        db.commit()
+        db.refresh(pipeline)
+    return pipeline
 
 
 def save_pipeline(

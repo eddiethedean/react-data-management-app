@@ -867,6 +867,13 @@ async def friendly_http_errors(request: Request, exc: StarletteHTTPException) ->
         response = RedirectResponse(redirect_path(request, login_path), status_code=303)
         clear_auth_cookies(response, request.state.settings, request)
         return response
+    if (
+        exc.status_code == 404
+        and request.method in {"GET", "HEAD"}
+        and _browser_request(request)
+        and not isinstance(request.scope.get("endpoint"), MountedStaticFiles)
+    ):
+        return react_shell_response(request, status_code=404)
     detail = exc.detail if isinstance(exc.detail, str) else "The request could not be completed."
     if exc.status_code >= 500 and (_browser_request(request) or _is_promotion_request(request)):
         detail = (

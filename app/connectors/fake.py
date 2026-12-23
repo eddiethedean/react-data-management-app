@@ -36,7 +36,12 @@ from app.connectors.base import (
     bounded_frame_batches,
 )
 from app.connectors.csv_source import CsvSourceConnector
-from app.connectors.errors import ConnectorError, DiagnosticConnectorError, TransferErrorCode
+from app.connectors.errors import (
+    ConnectorError,
+    DiagnosticConnectorError,
+    TransferErrorCode,
+    unmatched_columns_message,
+)
 from app.connectors.float_validation import validate_postgres_float_batch
 from app.connectors.foundry import MAX_FOUNDRY_SCHEMA_PREVIEW_BYTES
 from app.connectors.locators import (
@@ -494,11 +499,11 @@ class _DemoBackend:
                 )
             )
         target_columns = tuple(target.frame.columns)
-        extra = set(incoming.columns) - set(target_columns)
+        extra = [name for name in incoming.columns if name not in target_columns]
         if extra:
             raise ConnectorError(
                 TransferErrorCode.SCHEMA_DRIFT,
-                "The source contains columns that are not present in the destination table.",
+                unmatched_columns_message(extra),
                 retryable=False,
             )
         frame = incoming
@@ -1039,7 +1044,9 @@ class FakeFoundryConnector:
         branch = str(credentials.get("branch") or "master")
         files = self._backend.foundry_files(self.capabilities.provider, connection_id, rid, branch)
         detail = (
-            f"branch {branch} · {len(files)} files" if files is not None else "dataset not found"
+            f"branch {branch} · {len(files)} {'file' if len(files) == 1 else 'files'}"
+            if files is not None
+            else "dataset not found"
         )
         return ConnectionHealth(
             status="connected",
@@ -1068,7 +1075,7 @@ class FakeFoundryConnector:
             )
         return ConnectionHealth(
             status="connected",
-            message=f"Emulated connection only · branch {branch} · {len(files)} files.",
+            message=f"Emulated connection only · branch {branch} · {len(files)} {'file' if len(files) == 1 else 'files'}.",
             latency_ms=0,
             server_identity="Data Mover Foundry emulator",
         )

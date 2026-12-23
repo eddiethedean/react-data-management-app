@@ -17,6 +17,12 @@ if TYPE_CHECKING:
 
 AUDIT_PAGE_SIZE = 50
 ADMIN_USER_ROLES_CHANGED = "admin.user.roles_changed"
+# Recorded whenever a credential is read or a session renews, so these outnumber every other event.
+ROUTINE_EVENT_TYPES = ("api_token.used", "auth.session.refreshed")
+
+
+def excludes_routine_events():
+    return ~(AuditEvent.event_type.in_(ROUTINE_EVENT_TYPES) & (AuditEvent.outcome == "success"))
 
 
 def client_ip(request: Request | RequestMetadata | None) -> str:
@@ -72,9 +78,17 @@ def record_event(
 
 
 def list_audit_events(
-    db: Session, *, event_type: str = "", outcome: str = "", page: int = 1
+    db: Session,
+    *,
+    event_type: str = "",
+    outcome: str = "",
+    page: int = 1,
+    include_routine: bool = True,
 ) -> tuple[list[AuditEvent], int, int, str, str]:
-    """Return a page of audit events matching optional type/outcome filters."""
+    """Return a page of audit events matching optional type/outcome filters.
+
+    Searching for an event type or reference always covers routine events too.
+    """
     page = max(1, page)
     statement = select(AuditEvent).options(
         joinedload(AuditEvent.actor).load_only(User.email_original),
@@ -101,6 +115,8 @@ def list_audit_events(
             )
         else:
             conditions.append(AuditEvent.event_type.ilike(f"%{et}%"))
+    elif not include_routine:
+        conditions.append(excludes_routine_events())
     if oc:
         conditions.append(AuditEvent.outcome.ilike(f"%{oc}%"))
     if conditions:

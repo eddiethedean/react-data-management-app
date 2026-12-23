@@ -34,7 +34,11 @@ from app.connectors.base import (
     bounded_frame_batches,
 )
 from app.connectors.decimal_validation import validate_decimal_destination_schema
-from app.connectors.errors import ConnectorError, TransferErrorCode
+from app.connectors.errors import (
+    ConnectorError,
+    TransferErrorCode,
+    unmatched_columns_message,
+)
 from app.connectors.float_validation import validate_postgres_float_batch
 from app.connectors.locators import (
     Locator,
@@ -984,6 +988,17 @@ class PostgresConnector(DiagnosticScratchCleaner):
                             f"Destination column {name}": "This required column has no source value or destination default."
                         },
                     )
+            unmatched = [
+                column.name
+                for column in transferable_schema.columns
+                if column.name not in destination_names
+            ]
+            if unmatched and destination_names:
+                raise ConnectorError(
+                    TransferErrorCode.SCHEMA_DRIFT,
+                    unmatched_columns_message(unmatched),
+                    retryable=False,
+                )
             if isinstance(write_policy, PostgresUpsertPolicy):
                 keys = tuple(write_policy.conflict_columns)
                 if not source_names:

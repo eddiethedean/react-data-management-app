@@ -1156,7 +1156,7 @@ class FoundryConnector:
                 )
             api_version = client.dataset_files_api_version
             api_label = f" · Files API v{api_version}" if api_version is not None else ""
-            message = f"Authenticated · branch {branch} · {len(files)} files{api_label}"
+            message = f"Authenticated · branch {branch} · {len(files)} {'file' if len(files) == 1 else 'files'}{api_label}"
             return ConnectionHealth(status="connected", message=message, latency_ms=1)
         finally:
             client.close()
@@ -1189,7 +1189,7 @@ class FoundryConnector:
             api_label = f" · Files API v{api_version}" if api_version is not None else ""
             return ConnectionHealth(
                 status="connected",
-                message=f"Authenticated · branch {branch} · {len(files)} files{api_label}",
+                message=f"Authenticated · branch {branch} · {len(files)} {'file' if len(files) == 1 else 'files'}{api_label}",
                 latency_ms=1,
             )
         finally:

@@ -1201,7 +1201,7 @@ def record_guardrail_review(
     append_event(
         db,
         run,
-        f"Sensitive-data scan completed: {finding_count} finding(s) recorded.",
+        f"Sensitive-data scan completed: {finding_count} {'finding' if finding_count == 1 else 'findings'} recorded.",
         stage="guardrails",
         level="warning" if finding_count else "info",
     )

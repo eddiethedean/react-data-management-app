@@ -51,11 +51,11 @@ The demo uses local provider emulators and synthetic data.
    `Regional inventory import`.
 3. In **Source**, choose **CSV file** as the provider and upload `regions.csv`. Select
    **Review source schema**. You should see two columns and a completed review with no findings.
-4. In **Destination**, choose **PostgreSQL**, select **Load Schema**, then choose `public`.
+4. In **Destination**, choose **PostgreSQL**. The schema list loads by itself. Choose `public`.
    In **Table**, choose **Create a new destination…**. Enter an unused **New table name**, such as
    `demo_regions`. Keep **Write mode** on `append` and leave the optional key fields blank.
 5. Select **Save pipeline**. In **Your pipelines**, find the saved row and select **Run**.
-6. Wait for **succeeded** in the **Live transfer** panel. Confirm that the source is `regions.csv`,
+6. Wait for **Transfer succeeded** in the transfer panel. Confirm that the source is `regions.csv`,
    the destination is your new table, and **Loaded rows** is 2. Expand **Run schema and row counts**
    for the saved schemas and counts.
 
@@ -119,13 +119,15 @@ review the source schema, choose a write mode, and select **Save pipeline**. You
 remote providers once their connections show **Connected**. Others are marked **not connected**. An
 untested Foundry destination can be chosen when it is eligible to create its first dataset.
 
-If a save fails, the reason appears beside **Save pipeline**. Data Mover asks before it discards
-unsaved pipeline changes.
+The save bar stays in view and names the next step while **Save pipeline** is unavailable. If a
+save fails, the reason appears there too. Data Mover asks before it discards unsaved pipeline changes.
+If your session ends while you edit, choose **Sign in on a new tab** and come back. Your changes stay
+on the page.
 
 ### Choose the source
 
-In **Source**, choose the provider and load its catalog. For PostgreSQL, select a schema and
-table. For MSS or MCS-COP, select a dataset and file and check **Source branch**. For Databricks,
+In **Source**, choose the provider. Its catalog loads by itself. Use the refresh button beside a
+list to load it again. For PostgreSQL, select a schema and table. For MSS or MCS-COP, select a dataset and file and check **Source branch**. For Databricks,
 choose the catalog, schema, and table. You can also [upload a CSV](#upload-and-inspect-a-csv).
 
 Select **Review source schema** once the selection is complete. **Schema and sensitive-data
@@ -137,7 +139,7 @@ when you need a compatible type override.
 
 ### Choose the destination
 
-In **Destination**, choose a provider and load its catalog. Select an existing object or
+In **Destination**, choose a provider, then select an existing object or
 **Create a new destination…** where offered. For PostgreSQL, use a schema and a table name. For
 Foundry, use a dataset, branch, and Parquet filename. For Databricks, use a catalog, schema, and
 table. The destination must differ from the selected source.
@@ -181,17 +183,26 @@ text. Date, time, timestamp, and numeric conversion rules are in the [pipeline l
 
 Select **Save pipeline** after reviewing the source and destination. Find the saved pipeline
 under **Your pipelines**. Use **Edit** to change it or **Run** to execute its saved definition.
+To change only the name, edit the name and save. The source does not need another review.
+
+**Last run** shows the newest result for each pipeline. Select it to open that run, or use
+**Last result** to list only pipelines whose last run failed or succeeded, that are running now, or
+that never ran.
+Choose **⋯ → Delete pipeline** to delete a saved pipeline.
+
 Select the pipeline name to see **Recent transfers**. Each run keeps the source and destination
 from its own submission, even after you edit the pipeline. To find your transfers after deleting
-a pipeline, open **Deleted pipeline runs** below the saved routes and choose **Open** beside a run.
+a pipeline, open **Deleted pipeline runs** above the saved routes and choose **Open** beside a run.
 You can't retry a transfer after its pipeline is deleted.
 
 ## Run a transfer
 
-Select **Run** on the saved pipeline. The **Live transfer** panel shows the source and
+Select **Run** on the saved pipeline. If that pipeline is already running, Data Mover asks before it
+starts or retries a second transfer. The transfer panel opens at the top of the page and shows the source and
 destination, current stage, measured row counts, impact, and recorded events. Open **Run schema
 and row counts** for the source and destination schemas, available counts, and observed changes.
-The verification label explains which evidence the provider supplied.
+The verification label explains which evidence the provider supplied. When a run fails, the panel
+starts with the cause and says whether any rows were kept. The run ID is under **Timing and run ID**.
 
 If live updates are interrupted, the transfer may still be writing. Choose **Refresh transfer**
 to check the same run. Wait for current destination and verification details before submitting
@@ -215,7 +226,8 @@ before attempting another write.
 
 ## Appearance and accessibility
 
-Use the header's **Toggle color theme** control. To move directly to the main area by keyboard,
+The app follows your computer's light or dark setting until you use the header's **Toggle color
+theme** control, which saves your choice. Accounts created before this version keep their saved theme. To move directly to the main area by keyboard,
 press Tab on page entry and activate **Skip to main content**.
 
 ## Local seeded demo
@@ -246,13 +258,15 @@ If the response is interrupted, check the refreshed directory before trying agai
 
 In **Audit log**, use **Event type or reference** and the outcome selector, then choose **Filter**.
 Select **Details** to review the event and its reference. Filters and page number are kept in the URL.
+Saved-credential use and session renewals are left out. Select **Show routine events** or search for
+the event type to see them. Failed ones are always listed.
 Account events for the signed-in user are also available under **Account**.
 
 ### Run readiness checks
 
-Select **Start readiness suite** in **Diagnostics**. If a completed suite's support report
-fails to load, choose **Retry report** to fetch it without starting another suite. Review the cost notice before starting a
-suite that can start Databricks compute. For a PostgreSQL scratch transfer, route matrix, resource
+Select **Start readiness check** in **Diagnostics**. If a finished check's support report
+fails to load, choose **Retry report** to fetch it without starting another check. Review the cost
+notice before starting a check that can start Databricks compute. For a PostgreSQL scratch transfer, route matrix, resource
 hold, or support report, follow the [diagnostics runbook](runbooks/diagnostics.md).
 
 ## More help

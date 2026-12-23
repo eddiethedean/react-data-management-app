@@ -17,7 +17,7 @@ class LoginInput:
 @dataclass(frozen=True)
 class LoginResult:
     user_id: str
-    preferred_color_mode: str = "dark"
+    preferred_color_mode: str = "system"
     security_version: int = 1
     access_token: str = ""
     refresh_token: str = ""

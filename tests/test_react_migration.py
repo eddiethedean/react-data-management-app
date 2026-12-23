@@ -13,9 +13,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from app.config import get_settings
+from app.connectors.errors import unmatched_columns_message
 from app.database import SessionLocal
 from app.domain.feedback import DataImpact
-from app.models import PipelineRun, PipelineUpload, User
+from app.models import PipelineDefinition, PipelineRun, PipelineUpload, User
+from app.services.audit import record_event
 from app.services.csv_uploads import MAX_CSV_UPLOAD_BYTES
 from app.services.invitations import create_invitation
 from app.services.pipeline_preflight import PipelineReadinessError
@@ -779,3 +781,150 @@ def test_deleted_pipeline_history_is_owner_scoped_and_paginated(
     assert rows[run["id"]]["destination_endpoint"]["object_label"] == "public.archive_check"
     assert rows[run["id"]]["pipeline_id"] is None
     assert "definition_snapshot_json" not in rows[run["id"]]
+
+
+def test_unknown_page_serves_the_app_with_a_not_found_status(client: TestClient):
+    page = client.get("/no/such/page", headers={"Accept": "text/html"})
+    assert page.status_code == 404
+    assert 'id="root"' in page.text
+    assert page.headers["X-Support-Reference"].startswith("ref-")
+    assert client.get("/no/such/page").json()["detail"] == "Not Found"
+    missing_asset = client.get("/assets/missing.js", headers={"Accept": "text/html"})
+    assert missing_asset.status_code == 404
+    assert 'id="root"' not in missing_asset.text
+
+
+def test_react_shell_has_an_icon_and_follows_the_computer_until_a_theme_is_saved(
+    client: TestClient, api_headers
+):
+    # Signing in does not choose a theme.
+    assert "data_mover_color_mode" not in client.cookies
+    assert client.get(f"{API}/account").json()["user"]["preferred_color_mode"] == "system"
+    page = client.get("/login").text
+    assert 'rel="icon" type="image/svg+xml" href="/assets/brand/favicon.svg"' in page
+    assert client.get("/assets/brand/favicon.svg").status_code == 200
+    assert "data-theme=" not in page
+    assert "(prefers-color-scheme: light)" in page
+
+    saved = client.put(f"{API}/account/theme", headers=api_headers, json={"color_mode": "light"})
+    assert saved.status_code == 200
+    assert 'data-theme="light"' in client.get("/login").text
+
+
+def test_pipeline_list_reports_the_newest_run_and_any_active_run(
+    client: TestClient, api_headers, demo_connections
+):
+    saved = client.post(
+        f"{API}/pipelines",
+        headers=api_headers,
+        json=_saved_csv_route(client, api_headers, "last_run_table"),
+    )
+    assert saved.status_code == 200, saved.text
+    pipeline = saved.json()["pipeline"]
+    assert pipeline["last_run"] is None and pipeline["has_active_run"] is False
+
+    runs = []
+    for _ in range(2):
+        started = client.post(
+            f"{API}/pipelines/{pipeline['id']}/runs",
+            headers=api_headers,
+            json={"idempotency_key": str(uuid4())},
+        )
+        assert started.status_code == 200, started.text
+        runs.append(started.json()["run"]["id"])
+    with SessionLocal() as db:
+        newest = db.get(PipelineRun, runs[1])
+        assert newest is not None
+        newest.status = "failed"
+        newest.error_summary = "The destination refused the rows."
+        db.commit()
+
+    item = client.get(f"{API}/pipelines").json()["items"][0]
+    assert item["last_run"]["id"] == runs[1]
+    assert item["last_run"]["status"] == "failed"
+    assert item["last_run"]["error_summary"] == "The destination refused the rows."
+    # The older run still waits, so starting another would write the same rows again.
+    assert item["has_active_run"] is True
+
+
+def test_rename_changes_only_the_owners_pipeline_name(
+    client: TestClient, api_headers, demo_connections, access_app
+):
+    saved = client.post(
+        f"{API}/pipelines",
+        headers=api_headers,
+        json=_saved_csv_route(client, api_headers, "rename_table"),
+    )
+    before = saved.json()["pipeline"]
+    route = f"{API}/pipelines/{before['id']}"
+    assert client.patch(route, json={"name": "No proof"}).status_code == 403
+    assert client.patch(route, headers=api_headers, json={"name": " a "}).status_code == 422
+    missing = client.patch(
+        f"{API}/pipelines/{uuid4()}", headers=api_headers, json={"name": "Missing"}
+    )
+    assert missing.status_code == 404
+
+    renamed = client.patch(route, headers=api_headers, json={"name": "  Monthly   roster "})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["pipeline"] == before | {"name": "Monthly roster"}
+
+    with SessionLocal() as db:
+        other = User(email="other@example.gov", email_original="other@example.gov")
+        db.add(other)
+        db.flush()
+        pipeline = db.get(PipelineDefinition, before["id"])
+        assert pipeline is not None
+        pipeline.user_id = other.id
+        db.commit()
+    assert client.patch(route, headers=api_headers, json={"name": "Taken"}).status_code == 404
+
+
+def test_audit_and_account_activity_leave_out_routine_events(client: TestClient, api_headers):
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == ADMIN_EMAIL))
+        assert user is not None
+        record_event(db, "api_token.used", actor=user, target=user)
+        record_event(db, "api_token.used", actor=user, target=user, outcome="failure")
+        db.commit()
+
+    def outcomes(items: list[dict]) -> list[str]:
+        return [item["outcome"] for item in items if item["event_type"] == "api_token.used"]
+
+    def audit(**params) -> list[str]:
+        return outcomes(client.get(f"{API}/admin/audit", params=params).json()["items"])
+
+    assert audit() == ["failure"]
+    assert sorted(audit(include_routine=True)) == ["failure", "success"]
+    assert sorted(audit(event_type="api_token")) == ["failure", "success"]
+    assert outcomes(client.get(f"{API}/account/activity").json()["items"]) == ["failure"]
+
+
+def test_mismatched_transfer_names_the_columns_without_a_destination(
+    client: TestClient, api_headers, demo_connections
+):
+    draft = _saved_csv_route(client, api_headers, "unused")
+    draft.update(destination_object="asset_inventory", destination_table_new="")
+    saved = client.post(f"{API}/pipelines", headers=api_headers, json=draft)
+    assert saved.status_code == 200, saved.text
+    started = client.post(
+        f"{API}/pipelines/{saved.json()['pipeline']['id']}/runs",
+        headers=api_headers,
+        json={"idempotency_key": str(uuid4())},
+    )
+    run_id = started.json()["run"]["id"]
+    with SessionLocal() as db:
+        process_one(db, get_settings(), run_id=run_id)
+    run = client.get(f"{API}/runs/{run_id}").json()["run"]
+    assert run["status"] == "failed"
+    assert run["error_summary"] == (
+        "The source columns “id”, “region” are not in the destination table."
+    )
+
+
+def test_unmatched_columns_message_stays_short():
+    assert unmatched_columns_message(["region"]) == (
+        "The source column “region” is not in the destination table."
+    )
+    message = unmatched_columns_message([str(index) * 300 for index in range(8)])
+    assert "and 3 more are not in the destination table." in message
+    assert len(message) < 500

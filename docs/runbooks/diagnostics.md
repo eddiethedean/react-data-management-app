@@ -7,10 +7,10 @@ Only one suite can be active in a deployment at a time.
 ## Check readiness
 
 1. Save and test your own provider connections in **Connections**.
-2. Open **Diagnostics** and choose **Start readiness suite**. The suite checks the application
+2. Open **Diagnostics** and choose **Start readiness check**. The suite checks the application
    database, transfer storage, schema, and provider access. Review the cost notice first. A saved
    Databricks connection that permits startup can start stopped compute and incur charges.
-3. Open the suite by name in **Recent runs** to see its results. Check the outcome of each provider
+3. Open the suite by name in **Recent checks** to see its results. Check the outcome of each provider
    separately and correct missing permissions or settings before running again.
 
 ## Verify the CSV to PostgreSQL smoke transfer
@@ -20,13 +20,13 @@ The approval must point to a dedicated schema on a separate endpoint from the ap
 The role must be able to create, write, inspect, read, and clean up its own scratch table according
 to the approved policy. Use an existing dedicated test schema.
 
-1. In **Diagnostics**, under **Preview one synthetic transfer**, choose an **Approved destination**
+1. In **Diagnostics**, under **Try one transfer with sample data**, choose an **Approved destination**
    and select **Create preview**.
 2. Review the generated table name, fixture, limits, cleanup policy, and permission checks. Choose
-   **Accept preview**, then **Run CSV to PostgreSQL smoke transfer** before the preview expires.
+   **Accept preview**, then **Run CSV to PostgreSQL test transfer** before the preview expires.
    The preview and acceptance steps are read-only. Launch creates a uniquely named scratch table
    from six built-in synthetic rows.
-3. Reopen the suite from **Recent runs**. Wait for the suite to finish and check the child
+3. Reopen the suite from **Recent checks**. Wait for the suite to finish and check the child
    transfer, exact typed readback, and cleanup status independently. Expected and observed row
    counts should both be six, and the values and schema must match.
 4. Resolve any outstanding resource hold before another attempt. Create a fresh preview for a
@@ -43,7 +43,7 @@ destination grants, and only the approved write modes. Foundry destinations also
 synthetic sibling file and any separate parent-folder permission for provisioning. Databricks
 destinations need approved staging and compute.
 
-In **Diagnostics**, find **Plan synthetic routes and write modes**.
+In **Diagnostics**, find **Test routes and write modes with sample data**.
 
 | Coverage | What it checks |
 | --- | --- |
@@ -53,10 +53,10 @@ In **Diagnostics**, find **Plan synthetic routes and write modes**.
 
 1. Select coverage and case scope. Grant Databricks startup or Foundry dataset creation consent
    only for resources approved for this run. Databricks startup may incur charges.
-2. Select **Preview route plan**. Review the generated targets, limits, cleanup, and any blocked
+2. Select **Save test plan**. Review the generated targets, limits, cleanup, and any blocked
    cases. The preview binds choices; provider preflight occurs at launch.
-3. Select **Accept route plan**, then **Run accepted route matrix** before it expires. Open the
-   suite from **Recent runs** to watch the persisted results.
+3. Select **Accept test plan**, then **Start test plan** before it expires. Open the
+   suite from **Recent checks** to watch the persisted results.
 4. Check seed verification, final readback, and cleanup for every selected case. A failed seed
    blocks its write. If publication is uncertain, review the recorded target before any new run.
 

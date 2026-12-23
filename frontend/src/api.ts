@@ -17,7 +17,7 @@ export type User = {
   phone: string;
   status: string;
   roles: string[];
-  preferred_color_mode: 'light' | 'dark';
+  preferred_color_mode: 'light' | 'dark' | 'system';
   email_verified: boolean;
 };
 
@@ -39,6 +39,13 @@ export function setApiSession(value: SessionBootstrap) {
   apiBase = value.api_base || '/api/ui/v1';
 }
 export const apiBasePath = () => apiBase;
+
+let sessionEnded: (() => void) | null = null;
+/** Calls the handler when the server no longer accepts the session. Returns a function that stops it. */
+export function onSessionEnded(handler: () => void) {
+  sessionEnded = handler;
+  return () => { if (sessionEnded === handler) sessionEnded = null; };
+}
 
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
@@ -62,6 +69,8 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     throw new ApiError('The server could not be reached. Check your connection and try again.', 0);
   }
   if (!response.ok) {
+    // Sign-in requests answer 401 for a wrong password, which is not an ended session.
+    if (response.status === 401 && !path.startsWith('/auth/')) sessionEnded?.();
     let message = 'The request could not be completed.';
     try {
       const body = await response.json() as { detail?: unknown; message?: unknown; reference_id?: unknown };
