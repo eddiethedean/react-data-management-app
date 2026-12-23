@@ -72,13 +72,8 @@ The most serious silent data-integrity defects are decimal precision loss, liter
 
 ## Reproduce and inspect
 
-From the repository root:
+The [original characterization suite](https://github.com/eddiethedean/react-data-management-app/blob/3acbc1c86407f5b479356bcb66b129c3fe508626/artifacts/bug-hunt-2026-09-11/reproductions.py) recorded the failures observed during this audit. The maintained regression tests now check the corrected behavior. Run them from the repository root with `make test`.
 
-```bash
-.venv/bin/python -m pytest artifacts/bug-hunt-2026-09-11/reproductions.py -c pyproject.toml -s
-```
-
-- `reproductions.py`: all 17 characterization cases.
 - `validation.txt`: targeted run output.
 - `baseline.txt`: existing suite output.
 - `dedup.json`: successful per-finding GitHub issue/PR searches.

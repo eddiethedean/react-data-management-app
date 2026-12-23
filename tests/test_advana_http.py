@@ -13,18 +13,23 @@ from tests.simulators.advana import (
     ADVANA_WAREHOUSE_ID,
     AdvanaSimulator,
 )
-from tests.simulators.links import FIXTURES
 
 
-def test_semblance_lists_warehouses_from_fixture() -> None:
+def test_semblance_lists_warehouses_with_health() -> None:
     client = AdvanaSimulator().test_client()
     response = client.get(
         "/api/2.0/sql/warehouses",
         headers={"authorization": f"Bearer {ADVANA_TOKEN}"},
     )
     assert response.status_code == 200
-    fixture = json.loads((FIXTURES / "advana_warehouses.json").read_text(encoding="utf-8"))
-    assert response.json()["warehouses"] == fixture["warehouses"]
+    assert response.json()["warehouses"] == [
+        {
+            "id": "warehouse-example",
+            "name": "analytics-sql",
+            "state": "RUNNING",
+            "health": "HEALTHY",
+        }
+    ]
 
 
 def test_semblance_executes_sql_statement_from_fixture() -> None:
@@ -51,23 +56,24 @@ def test_semblance_executes_sql_statement_from_fixture() -> None:
     assert fetched.json()["statement_id"] == ADVANA_STATEMENT_ID
 
 
-def test_semblance_cluster_start_returns_running() -> None:
+def test_semblance_echoes_requested_cluster_in_start_and_get() -> None:
+    cluster_id = "secondary-cluster"
     client = AdvanaSimulator().test_client()
     started = client.post(
         "/api/2.0/clusters/start",
         headers={"authorization": f"Bearer {ADVANA_TOKEN}"},
-        json={"cluster_id": ADVANA_CLUSTER_ID},
+        json={"cluster_id": cluster_id},
     )
     assert started.status_code == 200
-    assert started.json() == {"cluster_id": ADVANA_CLUSTER_ID, "state": "RUNNING"}
+    assert started.json() == {"cluster_id": cluster_id, "state": "RUNNING"}
 
     current = client.get(
         "/api/2.0/clusters/get",
-        params={"cluster_id": ADVANA_CLUSTER_ID},
+        params={"cluster_id": cluster_id},
         headers={"authorization": f"Bearer {ADVANA_TOKEN}"},
     )
     assert current.status_code == 200
-    assert current.json()["cluster_id"] == ADVANA_CLUSTER_ID
+    assert current.json()["cluster_id"] == cluster_id
     assert current.json()["state"] == "RUNNING"
 
 

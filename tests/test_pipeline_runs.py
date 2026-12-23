@@ -37,7 +37,6 @@ from app.models import (
     utcnow,
 )
 from app.services.pipeline_runs import (
-    ALLOWED_TRANSITIONS,
     _run_requires_reconciliation_review,
     append_event,
     cancel_claimed_run,
@@ -56,14 +55,6 @@ from app.services.pipeline_state import RunConflictError
 from app.services.pipelines import save_pipeline
 from app.services.transfer_engine import _guardrail_hmac_key
 from app.worker import _cancel_flag, process_one
-
-
-def test_guarded_transitions_reject_illegal_jumps() -> None:
-    assert "succeeded" not in ALLOWED_TRANSITIONS[PipelineRunStatus.QUEUED.value]
-    assert (
-        PipelineRunStatus.EXTRACTING.value
-        in ALLOWED_TRANSITIONS[PipelineRunStatus.VALIDATING.value]
-    )
 
 
 def test_worker_blocks_later_page_foundry_pii_before_extract_or_destination_writes(
@@ -1465,3 +1456,28 @@ def test_worker_rechecks_cross_admin_diagnostic_hold_before_transfer(
         assert blocked.status == PipelineRunStatus.FAILED.value
         assert blocked.error_code == TransferErrorCode.DESTINATION_CONFLICT.value
         assert blocked.data_impact == DataImpact.UNCHANGED.value
+
+
+def test_worker_does_not_claim_queued_run_when_owner_disabled(access_app, make_user) -> None:
+    owner = make_user("disabled@example.gov")
+    with SessionLocal() as db:
+        user = db.get(User, owner.id)
+        assert user is not None
+        run = PipelineRun(user_id=user.id, definition_snapshot_json="{}")
+        db.add(run)
+        db.commit()
+        user.status = "disabled"
+        user.security_version += 1
+        db.commit()
+        assert not process_one(
+            db,
+            get_settings(),
+            run_id=run.id,
+            credential_resolver=lambda *args, **kwargs: pytest.fail(
+                "Disabled owner requested credentials"
+            ),
+        )
+        db.refresh(run)
+        assert run.status == "queued"
+        assert run.loaded_rows == 0
+        assert run.lease_token is None

@@ -5,10 +5,10 @@ from __future__ import annotations
 import ast
 import threading
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -112,7 +112,20 @@ def test_pipeline_use_case_validates_values_before_store() -> None:
         writer_enabled=lambda provider: provider == "postgres",
         write_modes_for=lambda provider: ("append", "replace"),
     )
-    result = PipelineUseCases(Store(), policy).save(
+    use_cases = PipelineUseCases(Store(), policy)
+    with pytest.raises(ValueError):
+        use_cases.save(
+            actor=ActorContext("user-1"),
+            command=SavePipelineInput(
+                name="Invalid",
+                source_provider="postgres",
+                destination_provider="postgres",
+                write_mode="unsupported",
+                available_providers=frozenset({"postgres"}),
+            ),
+        )
+    assert not saved
+    result = use_cases.save(
         actor=ActorContext("user-1"),
         command=SavePipelineInput(
             name="  Daily   copy ",
@@ -127,26 +140,37 @@ def test_pipeline_use_case_validates_values_before_store() -> None:
 
 
 def test_identity_use_case_delegates_to_an_injected_gateway() -> None:
+    attempts = []
+
     class Gateway:
         def authenticate_password(self, input, actor):
+            attempts.append(actor.request_id)
             assert input.email == "person@example.gov"
             assert actor.request_id == "request-1"
             return LoginResult(user_id="user-1")
 
-    result = LoginUseCase(Gateway()).execute(
+    login = LoginUseCase(Gateway())
+    for invalid in [LoginInput("  ", "password"), LoginInput("person@example.gov", "")]:
+        with pytest.raises(ValueError, match="Unable to sign in"):
+            login.execute(input=invalid, actor=ActorContext("anonymous"))
+    assert not attempts
+    result = login.execute(
         input=LoginInput("person@example.gov", "a-password"),
         actor=ActorContext("anonymous", request_id="request-1"),
     )
     assert result.user_id == "user-1"
+    assert attempts == ["request-1"]
 
 
 def test_pure_run_state_machine_has_no_orm_dependency() -> None:
-    clock_value = datetime.now(UTC).replace(tzinfo=None)
+    clock_value = datetime(2026, 1, 1, 12)
     machine = PurePipelineRunStateMachine(clock=lambda: clock_value)
     run = RunState(status="queued", lease_token="lease")
     machine.transition(run, "validating", lease_token="lease")
     assert run.stage == "authenticate"
     assert run.updated_at is clock_value
+    machine.transition(run, "extracting", lease_token="lease")
+    assert (run.status, run.stage, run.updated_at) == ("extracting", "inspect", clock_value)
 
 
 def test_provider_writer_policy_comes_from_registered_capability() -> None:
@@ -257,35 +281,19 @@ def test_execution_runtime_binds_every_owned_dependency(tmp_path, monkeypatch) -
         composition.close()
 
 
-def test_background_runtime_rejects_partial_session_override() -> None:
+@pytest.mark.parametrize("dependency", ["session_factory", "registry"])
+def test_background_runtime_rejects_partial_dependencies(dependency) -> None:
+    import asyncio
+    from contextlib import nullcontext
+
     from app.config import get_settings
     from app.services.pipeline_tasks import run_background_runtime
 
+    override: dict[str, Any] = {
+        dependency: ConnectorRegistry() if dependency == "registry" else nullcontext
+    }
     with pytest.raises(ValueError, match="complete ExecutionRuntime"):
-        import asyncio
-        from contextlib import nullcontext
-
-        asyncio.run(
-            run_background_runtime(
-                get_settings(), threading.Event(), session_factory=lambda: nullcontext()
-            )
-        )
-
-
-def test_background_runtime_rejects_any_partial_dependency_set() -> None:
-    from app.config import get_settings
-    from app.services.pipeline_tasks import run_background_runtime
-
-    with pytest.raises(ValueError, match="complete ExecutionRuntime"):
-        import asyncio
-
-        asyncio.run(
-            run_background_runtime(
-                get_settings(),
-                threading.Event(),
-                registry=ConnectorRegistry(),
-            )
-        )
+        asyncio.run(run_background_runtime(get_settings(), threading.Event(), **override))
 
 
 def test_background_runtime_rejects_conflicting_settings_with_runtime(tmp_path) -> None:
@@ -351,7 +359,7 @@ def test_owned_registry_injects_its_settings_without_masking_factory_errors(tmp_
     assert calls == 1
 
 
-def test_catalog_factory_converts_request_facts_to_metadata(tmp_path) -> None:
+def test_catalog_factory_converts_request_facts_to_metadata(tmp_path, monkeypatch) -> None:
     from fastapi import Request
 
     from app.infrastructure.catalog_factory import build_user_catalog
@@ -367,20 +375,55 @@ def test_catalog_factory_converts_request_facts_to_metadata(tmp_path) -> None:
         }
     )
     request.state.request_id = "request-123"
-    catalog = build_user_catalog(object(), settings, object(), request)
     from app.application.ports import RequestMetadata
-    from app.infrastructure.security.credentials import SqlAlchemyCredentialResolver
+    from app.infrastructure.catalog_factory import build_user_catalog_with_metadata
+    from app.models import User
+    from app.services import secrets
 
-    resolver = cast(SqlAlchemyCredentialResolver, catalog.credential_resolver)
-    metadata = cast(RequestMetadata, resolver.request)
-    assert metadata.request_id == "request-123"
-    assert metadata.source_ip == "127.0.0.1"
+    observed = []
+    owner = User(id="owner")
+
+    def decrypt(db, settings, *, user, provider, request, purpose):
+        observed.append((user.id, provider, purpose, request))
+        return {"branch": "release"}
+
+    monkeypatch.setattr(secrets, "decrypt_user_credentials_for_run", decrypt)
+    metadata = RequestMetadata(request_id="request-123", source_ip="127.0.0.1")
+    for catalog in [
+        build_user_catalog(object(), settings, owner, request),
+        build_user_catalog_with_metadata(object(), settings, owner, metadata),
+    ]:
+        assert catalog.default_branch("mss") == "release"
+    assert observed == [("owner", "mss", "catalog", metadata)] * 2
+
+
+def _domain_violations(source: str) -> set[str]:
+    forbidden = ("fastapi", "starlette", "sqlalchemy", "app.models", "app.database")
+    modules = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            prefix = node.module or ""
+            modules.add(prefix)
+            modules.update(f"{prefix}.{alias.name}" for alias in node.names)
+    return {
+        module
+        for module in modules
+        if any(module == name or module.startswith(name + ".") for name in forbidden)
+    }
+
+
+def test_import_boundary_handles_aliases_and_dotted_modules() -> None:
+    assert _domain_violations("import fastapi as api, sqlalchemy.orm") == {
+        "fastapi",
+        "sqlalchemy.orm",
+    }
+    assert _domain_violations("from app import models as data") == {"app.models"}
+    assert not _domain_violations("import fastapi_helpers")
 
 
 def test_domain_package_does_not_import_framework_or_persistence_modules() -> None:
     root = Path(__file__).parents[1] / "app" / "domain"
-    forbidden = ("fastapi", "starlette", "sqlalchemy", "app.models", "app.database")
     for path in root.rglob("*.py"):
-        tree = ast.parse(path.read_text())
-        modules = [node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
-        assert not any(module.startswith(forbidden) for module in modules), path
+        assert not _domain_violations(path.read_text()), path

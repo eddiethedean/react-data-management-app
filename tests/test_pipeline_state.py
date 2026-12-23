@@ -46,3 +46,7 @@ def test_state_machine_rejects_stale_leases_and_illegal_transitions() -> None:
         machine.require_lease(run, "stale-lease")
     with pytest.raises(RunConflictError, match="Cannot move"):
         machine.transition(run, PipelineRunStatus.SUCCEEDED.value, lease_token="lease-1")
+    machine.transition(run, PipelineRunStatus.VALIDATING.value, lease_token="lease-1")
+    machine.transition(run, PipelineRunStatus.EXTRACTING.value, lease_token="lease-1")
+    assert run.stage == "inspect"
+    assert run.status == "extracting"

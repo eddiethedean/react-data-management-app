@@ -13,7 +13,16 @@ from app.services.secret_validation import CredentialValidator
 
 def test_secret_catalog_is_case_insensitive_and_immutable() -> None:
     assert SECRET_CATALOG.require("POSTGRES").name == "postgres"
-    assert SECRET_CATALOG.providers == SECRET_PROVIDERS
+    from dataclasses import FrozenInstanceError
+
+    from app.domain.credentials import SecretCatalog
+
+    values = list(SECRET_PROVIDERS)
+    catalog = SecretCatalog(values)
+    values.clear()
+    assert catalog.providers == SECRET_PROVIDERS
+    with pytest.raises(FrozenInstanceError):
+        catalog.require("postgres").name = "changed"  # pyright: ignore[reportAttributeAccessIssue] Exercise frozen dataclass enforcement.
     with pytest.raises(ValueError, match="supported connection provider"):
         SECRET_CATALOG.require("unknown")
 

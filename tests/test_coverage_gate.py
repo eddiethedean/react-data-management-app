@@ -2,26 +2,35 @@ from __future__ import annotations
 
 import json
 
-from scripts.check_test_coverage import MODULE_FLOORS, main
+import pytest
+
+from scripts.check_test_coverage import BRANCH_FLOOR, MODULE_FLOORS, main
 
 
-def test_critical_coverage_gate_rejects_low_or_missing_modules_and_low_branch_coverage(
-    tmp_path,
-) -> None:
+@pytest.mark.parametrize(
+    ("scenario", "failure"),
+    [
+        ("at-floor", ""),
+        ("low", "app/worker.py"),
+        ("missing", "app/worker.py"),
+        ("branches", "branch coverage"),
+        ("empty", "branch coverage"),
+    ],
+)
+def test_coverage_gate_reports_failing_threshold(tmp_path, capsys, scenario, failure) -> None:
     report = tmp_path / "coverage.json"
-    payload = {
-        "files": {
-            name: {"summary": {"percent_covered": minimum}}
-            for name, minimum in MODULE_FLOORS.items()
-        },
-        "totals": {"covered_branches": 70, "num_branches": 100},
+    files = {
+        name: {"summary": {"percent_covered": minimum}} for name, minimum in MODULE_FLOORS.items()
     }
-    report.write_text(json.dumps(payload))
-    assert main(report) == 0
-    payload["totals"]["covered_branches"] = 50
-    report.write_text(json.dumps(payload))
-    assert main(report) == 1
-    payload["totals"]["covered_branches"] = 70
-    del payload["files"]["app/worker.py"]
-    report.write_text(json.dumps(payload))
-    assert main(report) == 1
+    if scenario == "low":
+        files["app/worker.py"]["summary"]["percent_covered"] -= 1
+    elif scenario == "missing":
+        del files["app/worker.py"]
+    covered, total = {"branches": (BRANCH_FLOOR - 1, 100), "empty": (0, 0)}.get(
+        scenario, (BRANCH_FLOOR, 100)
+    )
+    report.write_text(
+        json.dumps({"files": files, "totals": {"covered_branches": covered, "num_branches": total}})
+    )
+    assert main(report) == int(bool(failure))
+    assert capsys.readouterr().err == (f"Coverage below floor: {failure}\n" if failure else "")

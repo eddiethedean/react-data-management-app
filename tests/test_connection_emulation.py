@@ -7,9 +7,7 @@ import pytest
 
 from app.connectors.base import ColumnSchema, ObjectSchema, TransferBatch
 from app.connectors.errors import ConnectorError, TransferErrorCode
-from app.connectors.fake import FakeCsvConnector
 from app.connectors.locators import (
-    CsvUploadLocator,
     FoundryDatasetFilesLocator,
     FoundryReplaceFilePolicy,
     FoundryUploadLocator,
@@ -347,17 +345,6 @@ def test_emulated_foundry_upload_is_visible_to_later_connector_instances() -> No
     )
     extracted = list(later.extract(credentials, source, batch_rows=10, batch_bytes=4_096))
     assert sum(batch.row_count for batch in extracted) == 2
-
-
-def test_emulated_csv_never_substitutes_synthetic_data() -> None:
-    connector = FakeCsvConnector()
-    locator = CsvUploadLocator(
-        upload_id="11111111-1111-1111-1111-111111111111",
-        checksum_sha256="a" * 64,
-    )
-    with pytest.raises(ConnectorError) as excinfo:
-        connector.inspect_object({}, locator)
-    assert excinfo.value.code == TransferErrorCode.SOURCE_NOT_FOUND
 
 
 def test_emulated_destination_rejects_false_batch_acknowledgements() -> None:

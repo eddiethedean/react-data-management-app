@@ -860,6 +860,7 @@ def test_postgres_extract_rejects_values_that_polars_cannot_hold(
 @pytest.mark.parametrize(
     ("precision", "scale", "value"),
     [
+        (29, 9, Decimal("12345678901234567890.123456789")),
         (40, 39, Decimal("1e-39")),
         (50, 10, Decimal("1234567890123456789012345678901234567890.1234567890")),
         (38, 38, Decimal("1e-38")),
@@ -1191,38 +1192,36 @@ def test_postgres_allows_exact_integer_values_in_float_destinations(
     ]
 
 
-def test_postgres_rejects_timetz_into_existing_time(postgres_credentials) -> None:
-    _execute(postgres_credentials, "CREATE TABLE public.timezone_source_for_time (value TIMETZ)")
-    _execute(postgres_credentials, "CREATE TABLE public.time_without_zone_target (value TIME)")
+@pytest.mark.parametrize(
+    ("source_sql", "target_sql", "reason"),
+    [
+        pytest.param(
+            "CREATE TABLE incoming (value TIMETZ)",
+            "CREATE TABLE outgoing (value TIME)",
+            "cannot preserve the source time zone",
+            id="timezone",
+        ),
+        pytest.param(
+            "CREATE TABLE incoming (value NUMERIC)",
+            "CREATE TABLE outgoing (value NUMERIC(10, 2))",
+            "cannot safely store",
+            id="unbounded-decimal",
+        ),
+    ],
+)
+def test_postgres_preflight_rejects_lossy_types(
+    postgres_credentials, source_sql, target_sql, reason
+) -> None:
+    _execute(postgres_credentials, source_sql)
+    _execute(postgres_credentials, target_sql)
     connector = PostgresConnector(connector_settings())
     source_schema = connector.inspect_object(
-        postgres_credentials, postgres_table("public", "timezone_source_for_time")
+        postgres_credentials, postgres_table("public", "incoming")
     )
-
-    with pytest.raises(ConnectorError, match="cannot preserve the source time zone"):
+    with pytest.raises(ConnectorError, match=reason):
         connector.preflight_destination(
             postgres_credentials,
-            postgres_table("public", "time_without_zone_target"),
-            source_schema,
-            PostgresAppendPolicy(),
-        )
-
-
-def test_postgres_rejects_unbounded_numeric_into_bounded_destination(postgres_credentials) -> None:
-    _execute(postgres_credentials, "CREATE TABLE public.numeric_source_for_scale (value NUMERIC)")
-    _execute(
-        postgres_credentials,
-        "CREATE TABLE public.numeric_bounded_target (value NUMERIC(10, 2))",
-    )
-    connector = PostgresConnector(connector_settings())
-    source_schema = connector.inspect_object(
-        postgres_credentials, postgres_table("public", "numeric_source_for_scale")
-    )
-
-    with pytest.raises(ConnectorError, match="cannot safely store"):
-        connector.preflight_destination(
-            postgres_credentials,
-            postgres_table("public", "numeric_bounded_target"),
+            postgres_table("public", "outgoing"),
             source_schema,
             PostgresAppendPolicy(),
         )
@@ -2513,3 +2512,78 @@ def test_postgres_commit_acknowledgement_loss_requires_reconciliation() -> None:
     assert excinfo.value.code == TransferErrorCode.PUBLISH_UNCERTAIN
     assert connection.closed is True
     assert connector._load_conn is None
+
+
+def test_postgres_copy_preserves_null_marker_and_mixed_case_identifier(
+    postgres_credentials,
+) -> None:
+    locator = postgres_table("public", "CamelTable")
+    frame = pl.DataFrame({"id": [1, 2, 3], "value": [r"\N", None, ""]})
+    schema = ObjectSchema(
+        locator=locator,
+        columns=(
+            ColumnSchema(name="id", data_type="Int64"),
+            ColumnSchema(name="value", data_type="String"),
+        ),
+    )
+    manifest = _load(
+        postgres_credentials, locator, PostgresAppendPolicy(), frame, "copy-text", schema
+    )
+    assert manifest.rows == 3
+    inspected = PostgresConnector(connector_settings()).inspect_object(
+        postgres_credentials, locator
+    )
+    assert [column.name for column in inspected.columns] == ["id", "value"]
+    assert _fetchall(postgres_credentials, 'SELECT value FROM "CamelTable" ORDER BY id') == [
+        (r"\N",),
+        (None,),
+        ("",),
+    ]
+
+
+def test_postgres_unique_constraints_are_scoped_to_table(postgres_credentials) -> None:
+    _execute(
+        postgres_credentials,
+        "CREATE TABLE parent(id int, code text, CONSTRAINT shared_name UNIQUE(id))",
+    )
+    _execute(
+        postgres_credentials,
+        "CREATE TABLE child(code int, CONSTRAINT shared_name FOREIGN KEY(code) REFERENCES parent(id))",
+    )
+    inspected = PostgresConnector(connector_settings()).inspect_object(
+        postgres_credentials, postgres_table("public", "parent")
+    )
+    assert inspected.unique_constraints == (("id",),)
+
+
+def test_postgres_extract_preserves_integer_after_inference_window(postgres_credentials) -> None:
+    _execute(postgres_credentials, "CREATE TABLE late(value int)")
+    _execute(postgres_credentials, "INSERT INTO late SELECT NULL FROM generate_series(1,100)")
+    _execute(postgres_credentials, "INSERT INTO late VALUES(42)")
+    (batch,) = PostgresConnector(connector_settings()).extract(
+        postgres_credentials, postgres_table("public", "late"), batch_rows=1000, batch_bytes=100_000
+    )
+    assert batch.frame["value"].dtype.is_integer()
+    assert batch.frame["value"].to_list() == [None] * 100 + [42]
+
+
+def test_postgres_upsert_ignore_counts_repeated_incoming_key_once(postgres_credentials) -> None:
+    _execute(postgres_credentials, "CREATE TABLE dupes(id bigint PRIMARY KEY, value text)")
+    locator = postgres_table("public", "dupes")
+    schema = ObjectSchema(
+        locator=locator,
+        columns=(
+            ColumnSchema(name="id", data_type="Int64"),
+            ColumnSchema(name="value", data_type="String"),
+        ),
+    )
+    manifest = _load(
+        postgres_credentials,
+        locator,
+        PostgresUpsertPolicy(conflict_columns=["id"], action="ignore"),
+        pl.DataFrame({"id": [1, 1], "value": ["a", "a"]}),
+        "ignore-duplicates",
+        schema,
+    )
+    assert manifest.rows == 1
+    assert _fetchall(postgres_credentials, "SELECT id,value FROM dupes") == [(1, "a")]

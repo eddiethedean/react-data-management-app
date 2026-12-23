@@ -34,14 +34,24 @@ DATABRICKS = {
 }
 
 
-@pytest.mark.parametrize("payload", [POSTGRES, FILES, UPLOAD, CSV, DATABRICKS])
+@pytest.mark.parametrize(
+    "payload",
+    [POSTGRES, FILES, {**FILES, "file_paths": ["part-000.parquet"]}, UPLOAD, CSV, DATABRICKS],
+)
 def test_valid_locators_are_accepted(payload: dict[str, Any]) -> None:
-    assert parse_locator(payload).kind == payload["kind"]
+    locator = parse_locator(payload)
+    assert locator.kind == payload["kind"]
+    serialized = locator.model_dump(mode="json", by_alias=True)
+    for field, value in payload.items():
+        assert serialized[field] == value
 
 
 @pytest.mark.parametrize(
     ("payload", "changes", "message"),
     [
+        (POSTGRES, {"schema": "public;drop"}, "unquoted letters"),
+        (FILES, {"dataset_rid": "not-a-rid"}, "valid Foundry dataset RID"),
+        (FILES, {"file_paths": ["../secret.parquet"]}, "relative and URL-safe"),
         (POSTGRES, {"table": 'events"; DROP TABLE users'}, "unquoted letters"),
         (FILES, {"dataset_rid": "../dataset"}, "valid Foundry dataset RID"),
         (FILES, {"file_paths": []}, "at least one dataset file"),

@@ -208,10 +208,15 @@ def test_compute_observation_times_out_at_its_deadline_and_releases_the_fence(
         assert saved.error_code == "compute_start_timeout"
 
 
-def test_failed_start_marks_only_matching_saved_connection_failed(access_app, make_user) -> None:
+@pytest.mark.parametrize("rotated", [False, True])
+def test_failed_start_marks_only_matching_saved_connection_failed(
+    access_app, make_user, rotated
+) -> None:
     owner = make_user("dbx.start-failed@example.gov")
+    other = make_user("other@example.gov")
     settings = _enabled_databricks_settings()
     with SessionLocal() as db:
+        _saved_databricks_credentials(db, settings, other)
         credentials = _saved_databricks_credentials(db, settings, owner)
         attempt, _ = create_compute_attempt(
             db, user=owner, credentials=credentials, settings=settings
@@ -224,6 +229,13 @@ def test_failed_start_marks_only_matching_saved_connection_failed(access_app, ma
         )
         from app.services.databricks_compute import record_start_failure
 
+        if rotated:
+            newer = _saved_databricks_credentials(db, settings, owner, token="replacement-token")
+            assert newer["connection_generation"] != credentials["connection_generation"]
+        previous = {
+            row.user_id: row.runtime_status
+            for row in db.scalars(select(UserSecret).where(UserSecret.provider == "databricks"))
+        }
         record_start_failure(db, attempt_id=attempt_id, error=record_error)
         saved = db.get(DatabricksComputeAttempt, attempt_id)
         secret = db.scalar(
@@ -231,9 +243,18 @@ def test_failed_start_marks_only_matching_saved_connection_failed(access_app, ma
                 UserSecret.user_id == owner.id, UserSecret.provider == "databricks"
             )
         )
-        assert saved is not None and saved.status == "failed"
+        assert saved is not None and saved.status == ("stale" if rotated else "failed")
         assert saved.active_key is None
-        assert secret is not None and secret.runtime_status == "FAILED"
+        assert secret is not None
+        assert secret.runtime_status == (previous[owner.id] if rotated else "FAILED")
+        assert (
+            db.scalar(
+                select(UserSecret.runtime_status).where(
+                    UserSecret.user_id == other.id, UserSecret.provider == "databricks"
+                )
+            )
+            == previous[other.id]
+        )
 
 
 def test_compute_poll_without_status_reader_fails_attempt_safely(access_app, make_user) -> None:
@@ -869,11 +890,11 @@ def _enabled_databricks_settings(*, startup_contract: bool = False):
 
 
 def _saved_databricks_credentials(
-    db, settings, user, *, startup_policy: str = "manual"
+    db, settings, user, *, startup_policy: str = "manual", token: str = "synthetic-api-token"
 ) -> dict[str, str]:
     values = {
         "workspace_url": "https://dbc-12345678.cloud.databricks.com",
-        "token": "synthetic-api-token",
+        "token": token,
         "compute_kind": "warehouse",
         "compute_id": "warehouse-1",
         "http_path": "sql/1.0/warehouses/warehouse-1",

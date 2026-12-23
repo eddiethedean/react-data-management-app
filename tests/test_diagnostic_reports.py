@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timedelta
-from html.parser import HTMLParser
 
 import pytest
 from sqlalchemy import select
@@ -32,31 +31,6 @@ from app.schema import head_revision
 from app.services.diagnostic_reports import safe_http_status, safe_sqlstate
 from app.services.live_diagnostics import format_readiness_report
 from tests.helpers import ADMIN_EMAIL, API, USER_PASSWORD, web_login
-
-
-class _PreviewText(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.inside = False
-        self.parts: list[str] = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "textarea" and dict(attrs).get("id") == "diagnostic-report-fallback":
-            self.inside = True
-
-    def handle_endtag(self, tag):
-        if tag == "textarea":
-            self.inside = False
-
-    def handle_data(self, data):
-        if self.inside:
-            self.parts.append(data)
-
-
-def preview_text(markup: str) -> str:
-    parser = _PreviewText()
-    parser.feed(markup)
-    return "".join(parser.parts)
 
 
 def _run(checks, **updates):

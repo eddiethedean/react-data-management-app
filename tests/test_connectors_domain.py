@@ -29,9 +29,7 @@ from app.connectors.base import (
 from app.connectors.csv_source import CsvSourceConnector
 from app.connectors.errors import ConnectorError
 from app.connectors.locators import (
-    FoundryDatasetFilesLocator,
     Locator,
-    PostgresTableLocator,
     WritePolicy,
     parse_locator,
     parse_snapshot,
@@ -183,24 +181,17 @@ class _ExtractionOnlySource:
         yield from ()
 
 
-def test_registry_rejects_unsupported_connector_roles() -> None:
+@pytest.mark.parametrize(
+    ("factory", "provider"), [(_SourceOnly, "source-only"), (CsvSourceConnector, "csv")]
+)
+def test_registry_rejects_unsupported_connector_roles(factory, provider) -> None:
     registry = ConnectorRegistry()
-    registry.register(_SourceOnly)
-
-    assert isinstance(registry.source_reader_for("source-only"), SourceReader)
+    registry.register(factory)
+    assert isinstance(registry.source_reader_for(provider), SourceReader)
     with pytest.raises(ConnectorError, match="destination writes"):
-        registry.destination_writer_for("source-only")
+        registry.destination_writer_for(provider)
     with pytest.raises(ConnectorError, match="dataset creation"):
-        registry.dataset_provisioner_for("source-only")
-
-
-def test_registry_respects_csv_destination_capability() -> None:
-    registry = ConnectorRegistry()
-    registry.register(CsvSourceConnector)
-
-    assert isinstance(registry.source_reader_for("csv"), SourceReader)
-    with pytest.raises(ConnectorError, match="destination writes"):
-        registry.destination_writer_for("csv")
+        registry.dataset_provisioner_for(provider)
 
 
 def test_registry_accepts_write_only_destination_adapter() -> None:
@@ -235,30 +226,6 @@ def test_registry_accepts_extraction_only_source_adapter() -> None:
     assert isinstance(registry.source_reader_for("extract-only"), SourceReader)
 
 
-def test_postgres_and_foundry_locators_fail_closed() -> None:
-    postgres = parse_locator({"kind": "postgres_table", "schema": "public", "table": "events"})
-    assert isinstance(postgres, PostgresTableLocator)
-    assert postgres.table == "events"
-    with pytest.raises(ValidationError):
-        parse_locator({"kind": "postgres_table", "schema": "public;drop", "table": "events"})
-    with pytest.raises(ValidationError):
-        parse_locator(
-            {"kind": "foundry_dataset_files", "dataset_rid": "not-a-rid", "branch": "master"}
-        )
-    files = FoundryDatasetFilesLocator(
-        dataset_rid="ri.foundry.main.dataset.example",
-        branch="master",
-        file_paths=["part-000.parquet"],
-    )
-    assert files.file_paths == ["part-000.parquet"]
-    with pytest.raises(ValidationError):
-        FoundryDatasetFilesLocator(
-            dataset_rid="ri.foundry.main.dataset.example",
-            branch="master",
-            file_paths=["../secret.parquet"],
-        )
-
-
 def test_unknown_locator_kind_is_rejected() -> None:
     with pytest.raises(ValidationError):
         parse_locator({"kind": "mongodb_collection", "database": "ops", "collection": "events"})
@@ -291,6 +258,9 @@ def test_write_policies_and_snapshots_round_trip() -> None:
         }
     )
     assert snapshot.write_policy.kind == "postgres_upsert"
+    restored = parse_snapshot(snapshot.model_dump_json())
+    assert restored == snapshot
+    assert restored.write_policy == policy
 
 
 def test_redactor_strips_tokens_passwords_and_dsns() -> None:
@@ -317,20 +287,24 @@ def test_redactor_strips_api_key_and_non_postgres_dsn_credentials() -> None:
     assert "mysql-canary" not in text
 
 
-def test_tls_adapter_loads_bundle_and_mocks_internal_ca(monkeypatch, tmp_path) -> None:
-    import app.connectors.tls as tls
+def test_tls_context_verifies_hosts_and_rejects_invalid_bundles(tmp_path) -> None:
+    import ssl
 
-    monkeypatch.setattr(tls, "apply_internal_ca_fix", lambda: True)
-    assert tls.apply_internal_ca_fix() is True
-    missing = tmp_path / "missing.pem"
-    with pytest.raises(tls.TlsBootstrapError):
-        ssl_context_for_bundle(str(missing))
-    ssl_context_for_bundle.cache_clear()
+    from app.connectors.tls import TlsBootstrapError
+
     default = ssl_context_for_bundle("")
-    assert default is not None
+    assert default.check_hostname
+    assert default.verify_mode == ssl.CERT_REQUIRED
+    bundle = tmp_path / "ca.pem"
+    with pytest.raises(TlsBootstrapError, match="not a readable file"):
+        ssl_context_for_bundle(str(bundle))
+    bundle.write_text("not a certificate")
+    with pytest.raises(TlsBootstrapError, match="could not be loaded"):
+        ssl_context_for_bundle(str(bundle))
 
 
-def test_apply_internal_ca_fix_is_optional(monkeypatch) -> None:
+@pytest.mark.parametrize("state", ["absent", "missing-hook", "installed"])
+def test_apply_internal_ca_fix_is_optional(monkeypatch, state) -> None:
     import sys
     from types import ModuleType
 
@@ -340,10 +314,11 @@ def test_apply_internal_ca_fix_is_optional(monkeypatch) -> None:
     def add_nipr_ca() -> None:
         called["n"] += 1
 
-    fake.__dict__["add_nipr_ca"] = add_nipr_ca
-    monkeypatch.setitem(sys.modules, "socom_ca_fix", fake)
-    assert apply_internal_ca_fix() is True
-    assert called["n"] == 1
+    if state == "installed":
+        fake.__dict__["add_nipr_ca"] = add_nipr_ca
+    monkeypatch.setitem(sys.modules, "socom_ca_fix", None if state == "absent" else fake)
+    assert apply_internal_ca_fix() is (state == "installed")
+    assert called["n"] == int(state == "installed")
 
 
 def test_real_mode_allows_sqlite_for_session_scoped_workbench(tmp_path) -> None:

@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, LiteralString, cast
 from unittest.mock import Mock
 
 import polars as pl
 import pytest
+from sqlalchemy import text
 
-from app.config import Settings
+from app import worker
+from app.config import Settings, get_settings
 from app.connectors.base import (
     AbortResult,
     BatchWriteResult,
@@ -39,9 +43,10 @@ from app.connectors.locators import (
 )
 from app.connectors.postgres import PostgresConnector
 from app.connectors.postgres import connect as connect_postgres
+from app.database import SessionLocal
 from app.domain.feedback import DataImpact
 from app.domain.pipelines.guardrails import GuardrailAction
-from app.models import PipelineRun
+from app.models import PipelineDefinition, PipelineRun
 from app.services import transfer_engine
 from app.services.pipeline_preflight import project_guardrail_schema, read_only_pipeline_preflight
 from tests.postgres_support import connector_settings
@@ -398,13 +403,17 @@ def test_kept_findings_are_resolved_without_a_transform() -> None:
     assert project_guardrail_schema(schema, [kept]).columns == schema.columns
 
 
-def test_demo_stage_pause_uses_injected_sleeper() -> None:
+@pytest.mark.parametrize(
+    ("demo", "environment", "expected"),
+    [(True, "development", [0.7]), (True, "test", []), (False, "production", [])],
+)
+def test_demo_stage_pause_uses_injected_sleeper(demo, environment, expected) -> None:
     calls: list[float] = []
-    settings = _settings(is_demo_mode=True, app_env="development")
+    settings = _settings(is_demo_mode=demo, app_env=environment)
 
     transfer_engine._demo_stage_pause(settings, sleeper=calls.append)
 
-    assert calls == [0.7]
+    assert calls == expected
 
 
 def test_destination_cleanup_does_not_log_exception_values(caplog) -> None:
@@ -420,12 +429,15 @@ def test_destination_cleanup_does_not_log_exception_values(caplog) -> None:
     assert "RuntimeError" in caplog.text
 
 
-def test_failed_destination_abort_marks_cancelled_run_uncertain(monkeypatch) -> None:
+@pytest.mark.parametrize(("loaded", "result"), [(3, False), (0, AbortResult.UNCERTAIN)])
+def test_failed_destination_abort_marks_cancelled_run_uncertain(
+    monkeypatch, loaded, result
+) -> None:
     captured: dict[str, object] = {}
 
     class UncertainDestination:
         def abort(self, session):
-            return False
+            return result
 
     monkeypatch.setattr(
         transfer_engine.pipeline_runs,
@@ -434,30 +446,7 @@ def test_failed_destination_abort_marks_cancelled_run_uncertain(monkeypatch) -> 
     )
     transfer_engine._cancel_after_abort(
         object(),
-        cast(PipelineRun, SimpleNamespace(loaded_rows=3)),
-        lease_token="lease",
-        destination=UncertainDestination(),
-        session=object(),
-    )
-
-    assert str(captured["data_impact"]) == "uncertain"
-
-
-def test_uncertain_cleanup_is_not_reported_unchanged_when_no_rows_acknowledged(monkeypatch) -> None:
-    captured: dict[str, object] = {}
-
-    class UncertainDestination:
-        def abort(self, session):
-            return AbortResult.UNCERTAIN
-
-    monkeypatch.setattr(
-        transfer_engine.pipeline_runs,
-        "cancel_claimed_run",
-        lambda *args, **kwargs: captured.update(kwargs),
-    )
-    transfer_engine._cancel_after_abort(
-        object(),
-        cast(PipelineRun, SimpleNamespace(loaded_rows=0)),
+        cast(PipelineRun, SimpleNamespace(loaded_rows=loaded)),
         lease_token="lease",
         destination=UncertainDestination(),
         session=object(),
@@ -1653,3 +1642,154 @@ def test_read_only_preflight_returns_destination_failure_for_review(code, detail
     assert "PostgreSQL destination public.events" in rejected.value.field_errors
     catalog.preflight_source.assert_not_called()
     catalog.preflight_destination.assert_called_once()
+
+
+def test_final_batch_allows_lease_renewal_and_honors_cancellation(access_app, make_user) -> None:
+    owner = make_user("cancellation@example.gov")
+    snapshot = _snapshot_with_policy(PostgresAppendPolicy())
+    with SessionLocal() as db:
+        pipeline = PipelineDefinition(
+            user_id=owner.id,
+            name=snapshot.name,
+            source_provider="mss",
+            source_dataset="ri.foundry.main.dataset.example",
+            destination_provider="postgres",
+            write_mode="append",
+        )
+        run = PipelineRun(
+            pipeline=pipeline, user_id=owner.id, definition_snapshot_json=snapshot.model_dump_json()
+        )
+        db.add(run)
+        db.commit()
+        claimed = transfer_engine.pipeline_runs.claim_run(
+            db, worker_id="worker", lease_seconds=120, run_id=run.id
+        )
+        assert claimed is not None
+        run, token = claimed
+
+        class CancellingDestination(_Destination):
+            cancelled = False
+
+            def write_batch(
+                self, load_session: LoadSession, batch: TransferBatch
+            ) -> BatchWriteResult:
+                with SessionLocal() as heartbeat:
+                    heartbeat.execute(text("PRAGMA busy_timeout=200"))
+                    assert transfer_engine.pipeline_runs.renew_lease(
+                        heartbeat, run_id=run.id, lease_token=token, lease_seconds=120
+                    )
+                self.cancelled = True
+                return super().write_batch(load_session, batch)
+
+        destination = CancellingDestination()
+        transfer_engine.execute_transfer(
+            db,
+            run=run,
+            lease_token=token,
+            snapshot=snapshot,
+            source_credentials={},
+            destination_credentials={},
+            settings=get_settings(),
+            cancel_requested=lambda: destination.cancelled,
+            source_resolver=lambda _: _Source(),
+            destination_resolver=lambda _: destination,
+            route_policy=lambda *_: True,
+            writer_policy=lambda _: True,
+        )
+        db.refresh(run)
+        assert destination.cancelled and destination.aborted
+        assert not destination.committed
+        assert run.status == "cancelled"
+        assert run.lease_token is None
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("source_sql", "target_sql", "value", "error"),
+    [
+        pytest.param(
+            "CREATE TABLE incoming (value timestamp)",
+            "CREATE TABLE events (value timestamp)",
+            datetime(2026, 10, 22, 12, 30, 45),
+            None,
+            id="native-timestamp",
+        ),
+        pytest.param(
+            "CREATE TABLE incoming (value timestamptz)",
+            "CREATE TABLE events (value timestamp)",
+            "2026-09-17 08:00:00-04",
+            TransferErrorCode.SCHEMA_DRIFT,
+            id="timezone-loss",
+        ),
+        pytest.param(
+            "CREATE TABLE incoming (value bigint)",
+            "CREATE TABLE events (value real)",
+            1_000_000_001,
+            TransferErrorCode.SCHEMA_DRIFT,
+            id="real-rounding",
+        ),
+        pytest.param(
+            "CREATE TABLE incoming (value bigint)",
+            "CREATE TABLE events (value double precision)",
+            9_007_199_254_740_993,
+            TransferErrorCode.SCHEMA_DRIFT,
+            id="double-rounding",
+        ),
+        pytest.param(
+            "CREATE TABLE incoming (value text)",
+            "CREATE TABLE events (value integer)",
+            "SYNTHETIC_PRIVATE_CELL",
+            TransferErrorCode.SCHEMA_DRIFT,
+            id="invalid-copy",
+        ),
+    ],
+)
+def test_postgres_worker_preserves_values_or_rejects_transfer(
+    access_app,
+    make_user,
+    postgres_credentials,
+    monkeypatch,
+    caplog,
+    source_sql,
+    target_sql,
+    value,
+    error,
+) -> None:
+    owner = make_user("transfer@example.gov")
+    settings = connector_settings()
+    with connect_postgres(postgres_credentials, settings) as conn:
+        conn.execute(source_sql)
+        conn.execute(target_sql)
+        conn.execute("INSERT INTO incoming VALUES (%s)", (value,))
+
+    snapshot = _snapshot_with_policy(PostgresAppendPolicy()).model_copy(
+        update={"source_provider": "postgres", "source": postgres_table("public", "incoming")}
+    )
+    monkeypatch.setattr(worker, "source_reader_for", lambda _: PostgresConnector(settings))
+    monkeypatch.setattr(worker, "destination_writer_for", lambda _: PostgresConnector(settings))
+    with SessionLocal() as db:
+        run = PipelineRun(user_id=owner.id, definition_snapshot_json=snapshot.model_dump_json())
+        db.add(run)
+        db.commit()
+        assert worker.process_one(
+            db,
+            get_settings(),
+            run_id=run.id,
+            credential_resolver=lambda *args, **kwargs: postgres_credentials,
+        )
+        db.refresh(run)
+        assert run.error_code == error, run.error_summary
+        if error is None:
+            assert run.status == "succeeded"
+            assert run.loaded_rows == 1
+        else:
+            assert run.status == "failed"
+            assert json.loads(run.verification_json or "{}").get("verification_level") != "exact"
+            if value == "SYNTHETIC_PRIVATE_CELL":
+                assert "22P02" in (run.error_summary or "")
+            assert str(value) not in caplog.text
+            assert str(value) not in (run.error_summary or "")
+    with connect_postgres(postgres_credentials, settings) as conn:
+        assert conn.execute("SELECT value FROM events").fetchall() == (
+            [(value,)] if error is None else []
+        )

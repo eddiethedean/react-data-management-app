@@ -340,7 +340,10 @@ def test_sequential_legacy_supervisor_generations_restart(monkeypatch) -> None:
     monkeypatch.setattr("app.connectors.registry.legacy_registry", lambda: registry)
     monkeypatch.setattr("app.connectors.registry.legacy_registry_settings", lambda: settings)
 
+    generations = []
+
     def stop(runtime):
+        generations.append(runtime)
         runtime.begin_shutdown()
         return False
 
@@ -348,6 +351,11 @@ def test_sequential_legacy_supervisor_generations_restart(monkeypatch) -> None:
     try:
         asyncio.run(pipeline_tasks.run_background_runtime(settings, threading.Event()))
         asyncio.run(pipeline_tasks.run_background_runtime(settings, threading.Event()))
+        first, second = generations
+        assert first is not second
+        assert all(
+            not runtime.is_accepting() and runtime.lifetime.is_idle() for runtime in generations
+        )
         assert pipeline_tasks._LEGACY_RUNTIME is None
     finally:
         engine.dispose()
@@ -514,6 +522,10 @@ def test_legacy_owner_transitions_before_startup(monkeypatch) -> None:
     try:
         asyncio.run(scenario())
         pipeline_tasks.install_legacy_runtime(replacement)
+        assert old_runtime.try_admit_pipeline_operation() is None
+        with replacement.operation_scope():
+            assert not replacement.lifetime.is_idle()
+        assert replacement.lifetime.is_idle()
         assert pipeline_tasks._LEGACY_RUNTIME is replacement
     finally:
         pipeline_tasks.release_legacy_runtime(replacement)
@@ -799,3 +811,28 @@ def test_waiting_diagnostic_does_not_block_other_supervisor_work(monkeypatch) ->
     asyncio.run(scenario())
     assert diagnostic_finished.is_set()
     assert runtime.lifetime.is_idle()
+
+
+def test_background_janitor_releases_admission_after_pruning_history(
+    access_app, make_user, tmp_path
+) -> None:
+    from datetime import timedelta
+
+    from app.models import LiveDiagnosticRun, utcnow
+
+    user = make_user("janitor@example.gov")
+    settings = get_settings().model_copy(
+        update={"pipeline_spool_root": str(tmp_path), "diagnostic_run_retention_days": 1}
+    )
+    runtime = ExecutionRuntime(settings, SessionLocal, current_registry())
+    with SessionLocal() as db:
+        expired = LiveDiagnosticRun(
+            user_id=user.id, status="completed", finished_at=utcnow() - timedelta(days=2)
+        )
+        db.add(expired)
+        db.commit()
+        expired_id = expired.id
+    pipeline_tasks.run_pipeline_janitor_background(runtime)
+    assert runtime.lifetime.is_idle()
+    with SessionLocal() as db:
+        assert db.get(LiveDiagnosticRun, expired_id) is None

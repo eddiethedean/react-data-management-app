@@ -94,9 +94,14 @@ printf '%s\n' "$DEMO_TEST_DISCOVERED_URL"
     return result.stdout, calls, discovery_calls_path.exists()
 
 
-def test_demo_launcher_uses_discovered_workbench_url_for_bound_port(tmp_path: Path) -> None:
+@pytest.mark.parametrize("helper_on_path", [True, False])
+def test_demo_launcher_uses_discovered_workbench_url_for_bound_port(
+    tmp_path: Path, helper_on_path
+) -> None:
     base = "https://workbench.example.mil/s/session-token/p/port-8765/"
-    stdout, calls, discovery_called = _run_demo_with_discovery(tmp_path, base)
+    stdout, calls, discovery_called = _run_demo_with_discovery(
+        tmp_path, base, helper_on_path=helper_on_path
+    )
 
     expected = base.rstrip("/")
     assert discovery_called is True
@@ -115,21 +120,6 @@ def test_demo_launcher_uses_discovered_workbench_url_for_bound_port(tmp_path: Pa
     assert calls[-1]["workbench_public_base_url"] == expected
     assert calls[-1]["data_mover_mode"] == "demo"
     assert calls[-1]["databricks_enabled"] == "true"
-
-
-def test_demo_launcher_uses_rserver_url_outside_path(tmp_path: Path) -> None:
-    base = "https://workbench.example.mil/s/session-token/p/port-8765/"
-    stdout, calls, discovery_called = _run_demo_with_discovery(
-        tmp_path,
-        base,
-        helper_on_path=False,
-    )
-
-    expected = base.rstrip("/")
-    assert discovery_called is True
-    assert f"Data Mover demo (open this Workbench URL): {expected}/login" in stdout
-    assert calls[-1]["argv"][-1] == "--discover"
-    assert calls[-1]["workbench_public_base_url"] == expected
 
 
 def test_demo_launcher_discards_stale_mount_after_rediscovery(tmp_path: Path) -> None:

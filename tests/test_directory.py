@@ -65,66 +65,41 @@ def test_success_returns_record(settings):
     assert record.display_name == "User Example"
 
 
-def test_not_found_is_advisory_when_lookup_is_optional(settings):
-    transport = _json_transport(status_code=404, payload={})
-    assert (
-        _run(validate_directory_email("missing@example.gov", settings, transport=transport)) is None
-    )
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [(404, {}), (200, {"email": "other@example.gov"})],
+    ids=["missing", "mismatch"],
+)
+def test_directory_eligibility_depends_on_lookup_policy(settings, required, status, payload):
+    settings = settings.model_copy(update={"directory_lookup_required": required})
+    transport = _json_transport(status_code=status, payload=payload)
+    check = validate_directory_email("user@example.gov", settings, transport=transport)
+    if required:
+        with pytest.raises(DirectoryEligibilityError):
+            _run(check)
+    else:
+        assert _run(check) is None
 
 
-def test_not_found_raises_eligibility_when_lookup_is_required(settings, monkeypatch):
-    monkeypatch.setenv("DIRECTORY_LOOKUP_REQUIRED", "true")
-    get_settings.cache_clear()
-    settings = get_settings()
-    transport = _json_transport(status_code=404, payload={})
-    with pytest.raises(DirectoryEligibilityError):
-        _run(validate_directory_email("missing@example.gov", settings, transport=transport))
-
-
-def test_fail_open_on_http_error(settings, monkeypatch):
-    monkeypatch.setenv("DIRECTORY_LOOKUP_REQUIRED", "false")
-    get_settings.cache_clear()
-    settings = get_settings()
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        raise httpx2.ConnectError("down", request=request)
-
-    result = _run(
-        validate_directory_email(
-            "user@example.gov", settings, transport=httpx2.MockTransport(handler)
-        )
-    )
-    assert result is None
-
-
-def test_fail_closed_on_http_error(settings, monkeypatch):
-    monkeypatch.setenv("DIRECTORY_LOOKUP_REQUIRED", "true")
-    get_settings.cache_clear()
-    settings = get_settings()
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize("failure", ["connect", "invalid-json"])
+def test_directory_unavailable_depends_on_lookup_policy(settings, required, failure):
+    settings = settings.model_copy(update={"directory_lookup_required": required})
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        raise httpx2.ConnectError("down", request=request)
+        if failure == "connect":
+            raise httpx2.ConnectError("down", request=request)
+        return httpx2.Response(200, content=b"not-json", request=request)
 
-    with pytest.raises(DirectoryUnavailableError):
-        _run(
-            validate_directory_email(
-                "user@example.gov", settings, transport=httpx2.MockTransport(handler)
-            )
-        )
-
-
-def test_email_mismatch_is_advisory_when_lookup_is_optional(settings):
-    transport = _json_transport(payload={"email": "other@example.gov"})
-    assert _run(validate_directory_email("user@example.gov", settings, transport=transport)) is None
-
-
-def test_email_mismatch_raises_eligibility_when_lookup_is_required(settings, monkeypatch):
-    monkeypatch.setenv("DIRECTORY_LOOKUP_REQUIRED", "true")
-    get_settings.cache_clear()
-    settings = get_settings()
-    transport = _json_transport(payload={"email": "other@example.gov"})
-    with pytest.raises(DirectoryEligibilityError):
-        _run(validate_directory_email("user@example.gov", settings, transport=transport))
+    check = validate_directory_email(
+        "user@example.gov", settings, transport=httpx2.MockTransport(handler)
+    )
+    if required:
+        with pytest.raises(DirectoryUnavailableError):
+            _run(check)
+    else:
+        assert _run(check) is None
 
 
 def test_nested_json_and_extended_name_are_supported(settings):
@@ -146,19 +121,3 @@ def test_nested_json_and_extended_name_are_supported(settings):
     )
     assert record is not None
     assert record.display_name == "Casey Mover"
-
-
-def test_invalid_json_fail_closed(settings, monkeypatch):
-    monkeypatch.setenv("DIRECTORY_LOOKUP_REQUIRED", "true")
-    get_settings.cache_clear()
-    settings = get_settings()
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(200, content=b"not-json", request=request)
-
-    with pytest.raises(DirectoryUnavailableError):
-        _run(
-            validate_directory_email(
-                "user@example.gov", settings, transport=httpx2.MockTransport(handler)
-            )
-        )

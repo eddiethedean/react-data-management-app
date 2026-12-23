@@ -162,59 +162,57 @@ def test_diagnostic_heartbeat_cannot_revive_lost_ownership(access_app, lost) -> 
         assert run is not None and run.lease_expires_at == deadline
 
 
-def test_legacy_gap_status_is_displayed_separately_from_failures() -> None:
-    from app.services.live_diagnostics import (
-        diagnostic_check_counts,
-        diagnostic_checks_for_display,
-        diagnostic_run_status,
-        format_readiness_report,
-    )
-
-    gap_run = LiveDiagnosticRun(
-        id="diagnostic-gap-run",
-        user_id="diagnostic-admin",
-        app_version=APP_VERSION,
-        status="completed_with_failures",
-        mode="live",
-        checks_json=json.dumps(
+@pytest.mark.parametrize(
+    ("checks", "expected"),
+    [
+        pytest.param(
             [
                 {"key": "postgres.connection", "status": "missing"},
                 {"key": "postgres.catalog", "status": "blocked"},
-            ]
+            ],
+            "completed_with_gaps",
+            id="missing",
         ),
-    )
-    failed_run = LiveDiagnosticRun(
-        id="diagnostic-failed-run",
-        user_id="diagnostic-admin",
-        app_version=APP_VERSION,
-        status="completed_with_failures",
-        mode="live",
-        checks_json=json.dumps(
-            [{"key": "mss.connection", "status": "failed", "code": "permission_denied"}]
+        pytest.param(
+            [{"key": "mss.connection", "status": "failed", "code": "permission_denied"}],
+            "completed_with_failures",
+            id="denied",
         ),
-    )
-    deadline_run = LiveDiagnosticRun(
-        id="diagnostic-deadline-run",
-        user_id="diagnostic-admin",
-        app_version=APP_VERSION,
-        status="completed_with_failures",
-        mode="live",
-        checks_json=json.dumps(
+        pytest.param(
             [
                 {
                     "key": "postgres.catalog",
                     "status": "skipped",
                     "code": "diagnostic_deadline_expired",
                 }
-            ]
+            ],
+            "completed_with_failures",
+            id="deadline",
         ),
-    )
+    ],
+)
+def test_diagnostic_report_agrees_with_run_status(checks, expected) -> None:
+    from app.services.live_diagnostics import diagnostic_run_status, format_readiness_report
 
-    assert diagnostic_run_status(gap_run) == "completed_with_gaps"
-    assert "Run status: completed_with_gaps" in format_readiness_report(gap_run)
-    assert diagnostic_run_status(failed_run) == "completed_with_failures"
-    assert diagnostic_run_status(deadline_run) == "completed_with_failures"
-    assert "Run status: completed_with_failures" in format_readiness_report(deadline_run)
+    run = LiveDiagnosticRun(
+        id="diagnostic-run",
+        user_id="diagnostic-admin",
+        app_version=APP_VERSION,
+        status="completed_with_failures",
+        mode="live",
+        checks_json=json.dumps(checks),
+    )
+    assert diagnostic_run_status(run) == expected
+    assert f"Run status: {expected}" in format_readiness_report(run)
+
+
+def test_legacy_missing_dataset_is_a_gap_in_display_counts_and_report() -> None:
+    from app.services.live_diagnostics import (
+        diagnostic_check_counts,
+        diagnostic_checks_for_display,
+        diagnostic_run_status,
+        format_readiness_report,
+    )
 
     legacy_missing_foundry = LiveDiagnosticRun(
         id="diagnostic-foundry-gap-run",
@@ -698,7 +696,19 @@ def test_postgres_catalog_guard_runs_before_provider_call(
             assert all(check["status"] != "pending" for check in checks)
 
 
-def test_diagnostics_requests_authorized_databricks_compute_start(make_user, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("enabled", "policy", "outcome", "state", "expected"),
+    [
+        (True, "allow_start", "start_submitted", "RUNNING", "compute_ready"),
+        (True, "manual", None, None, "compute_start_not_authorized"),
+        (True, "allow_start", "start_uncertain", "PENDING", "compute_start_uncertain"),
+        (False, "allow_start", None, None, "sql_operations_disabled"),
+    ],
+    ids=["ready", "manual", "uncertain", "disabled"],
+)
+def test_diagnostics_compute_start_policy(
+    make_user, monkeypatch, enabled, policy, outcome, state, expected
+) -> None:
     from collections import UserDict
     from datetime import timedelta
     from types import SimpleNamespace
@@ -708,7 +718,6 @@ def test_diagnostics_requests_authorized_databricks_compute_start(make_user, mon
     from app.services import live_diagnostics as diagnostics
 
     user = make_user("diagnostic-compute-admin@example.gov", roles=("administrator",))
-    revision = utcnow()
     run = LiveDiagnosticRun(
         id="diagnostic-start-request",
         user_id=user.id,
@@ -717,132 +726,63 @@ def test_diagnostics_requests_authorized_databricks_compute_start(make_user, mon
         lease_expires_at=utcnow() + timedelta(minutes=5),
         deadline_at=utcnow() + timedelta(minutes=10),
     )
-    db = cast(
-        Session,
-        SimpleNamespace(scalar=lambda _statement: run, get=lambda *_args: run, commit=lambda: None),
-    )
     settings = get_settings().model_copy(
-        update={"pipeline_databricks_startup_contract_verified": True}
-    )
-    calls: list[dict[str, object]] = []
-    monkeypatch.setattr(diagnostics, "_active_administrator", lambda _db, _user_id: user)
-    monkeypatch.setattr(diagnostics, "_renew_diagnostic_lease", lambda *_args: None)
-    monkeypatch.setattr(diagnostics, "_credential_identity", lambda *_args: ("secret-1", revision))
-    monkeypatch.setattr(
-        diagnostics,
-        "decrypt_user_credentials_for_run_with_revision",
-        lambda *_args, **_kwargs: (
-            {
-                "startup_policy": "allow_start",
-                "connection_generation": revision.isoformat(timespec="microseconds"),
-            },
-            "secret-1",
-            revision,
-        ),
-    )
-    monkeypatch.setattr(
-        databricks_compute,
-        "request_compute_start",
-        lambda *_args, **kwargs: (
-            kwargs["before_start"](),
-            calls.append(kwargs),
-            {"outcome": "start_submitted"},
-        )[-1],
-    )
-    monkeypatch.setattr(
-        diagnostics,
-        "_diagnostic_connection_tester_for",
-        lambda _provider: SimpleNamespace(
-            compute_status=lambda _credentials: UserDict({"state": "RUNNING"})
-        ),
-    )
-
-    assert (
-        diagnostics._request_diagnostic_compute_start(
-            db,
-            run=run,
-            user=user,
-            settings=settings,
-            expected_identity=("secret-1", revision),
-        )
-        == "compute_ready"
-    )
-    assert calls and calls[0]["require_opt_in"] is True
-
-    calls.clear()
-    monkeypatch.setattr(
-        diagnostics,
-        "decrypt_user_credentials_for_run_with_revision",
-        lambda *_args, **_kwargs: ({"startup_policy": "manual"}, "secret-1", revision),
-    )
-    assert (
-        diagnostics._request_diagnostic_compute_start(
-            db,
-            run=run,
-            user=user,
-            settings=settings,
-            expected_identity=("secret-1", revision),
-        )
-        == "compute_start_not_authorized"
-    )
-    assert not calls
-
-    settings = settings.model_copy(
         update={
+            "pipeline_enable_databricks": True,
+            "pipeline_allowed_https_hosts": "dbc-12345678.cloud.databricks.com",
             "pipeline_databricks_startup_contract_verified": True,
             "pipeline_databricks_startup_timeout_seconds": 1,
         }
     )
-    monkeypatch.setattr(
-        diagnostics,
-        "decrypt_user_credentials_for_run_with_revision",
-        lambda *_args, **_kwargs: (
-            {
-                "startup_policy": "allow_start",
-                "connection_generation": revision.isoformat(timespec="microseconds"),
-            },
-            "secret-1",
-            revision,
-        ),
-    )
-    monkeypatch.setattr(
-        databricks_compute,
-        "request_compute_start",
-        lambda *_args, **_kwargs: {"outcome": "start_uncertain"},
-    )
+    calls = []
+
+    def start(*args, **kwargs):
+        kwargs["before_start"]()
+        calls.append(kwargs["require_opt_in"])
+        return {"outcome": outcome}
+
+    monkeypatch.setattr(databricks_compute, "request_compute_start", start)
     monkeypatch.setattr(
         diagnostics,
         "_diagnostic_connection_tester_for",
         lambda _provider: SimpleNamespace(
-            compute_status=lambda _credentials: UserDict({"state": "PENDING"})
+            compute_status=lambda _credentials: UserDict({"state": state})
         ),
     )
-    clock_values = iter((10.0, 10.0, 12.0, 12.0))
-    monkeypatch.setattr(diagnostics.time, "monotonic", lambda: next(clock_values))
-    monkeypatch.setattr(diagnostics.time, "sleep", lambda _seconds: None)
-    assert (
-        diagnostics._request_diagnostic_compute_start(
+    ticks = iter((10.0, 10.0, 12.0, 12.0))
+    monkeypatch.setattr(
+        diagnostics,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda seconds: None),
+    )
+    with SessionLocal() as db:
+        db.add(run)
+        db.commit()
+        secret = store_user_credentials(
+            db,
+            settings,
+            user=user,
+            provider="databricks",
+            credentials={
+                "workspace_url": "https://dbc-12345678.cloud.databricks.com",
+                "token": "synthetic-api-token",
+                "compute_kind": "warehouse",
+                "compute_id": "warehouse-1",
+                "http_path": "sql/1.0/warehouses/warehouse-1",
+                "startup_policy": policy,
+            },
+        )
+        result = diagnostics._request_diagnostic_compute_start(
             db,
             run=run,
             user=user,
-            settings=settings,
-            expected_identity=("secret-1", revision),
+            settings=settings.model_copy(
+                update={"pipeline_databricks_startup_contract_verified": enabled}
+            ),
+            expected_identity=(secret.id, secret.updated_at),
         )
-        == "compute_start_uncertain"
-    )
-
-    settings = settings.model_copy(update={"pipeline_databricks_startup_contract_verified": False})
-    assert (
-        diagnostics._request_diagnostic_compute_start(
-            db,
-            run=run,
-            user=user,
-            settings=settings,
-            expected_identity=("secret-1", revision),
-        )
-        == "sql_operations_disabled"
-    )
-    assert not calls
+        assert result == expected
+        assert calls == ([True] if outcome else [])
 
 
 def test_submission_key_is_idempotent_and_admission_is_deployment_wide(make_user) -> None:

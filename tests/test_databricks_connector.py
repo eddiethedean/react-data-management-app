@@ -1042,46 +1042,25 @@ def test_sensitive_column_tags_are_projected_to_fixed_markers(monkeypatch) -> No
     assert "sensitive" not in str(schema)
 
 
-def test_writer_rejects_missing_coordinator_conflicting_target_and_schema_drift(
-    monkeypatch,
-) -> None:
+@pytest.mark.parametrize(
+    ("policy", "error"),
+    [
+        (DatabricksCreatePolicy(), TransferErrorCode.DESTINATION_CONFLICT),
+        (DatabricksAppendPolicy(), TransferErrorCode.SCHEMA_DRIFT),
+    ],
+)
+def test_writer_rejects_conflicting_target_and_schema_drift(monkeypatch, policy, error) -> None:
     locator = _table_locator()
     schema = ObjectSchema(locator=locator, columns=(ColumnSchema("id", "Int64"),))
-    missing, credentials = _sql_connector(_SQLHarness(), monkeypatch)
-    with pytest.raises(ConnectorError) as coordinator_required:
-        missing.prepare_destination(
-            credentials,
-            locator,
-            schema,
-            DatabricksCreatePolicy(),
-            run_id="44444444-4444-4444-8444-444444444444",
-        )
-    assert coordinator_required.value.code is TransferErrorCode.PERMISSION_DENIED
-
-    conflict, credentials = _sql_connector(_SQLHarness(exists=True), monkeypatch)
+    connector, credentials = _sql_connector(_SQLHarness(exists=True), monkeypatch)
     credentials["_publication_event"] = lambda _event, **_details: None
-    with pytest.raises(ConnectorError) as target_exists:
-        conflict.prepare_destination(
-            credentials,
-            locator,
-            schema,
-            DatabricksCreatePolicy(),
-            run_id="55555555-5555-4555-8555-555555555555",
+    if isinstance(policy, DatabricksAppendPolicy):
+        locator = connector.inspect_object(credentials, locator).locator
+    with pytest.raises(ConnectorError) as failure:
+        connector.prepare_destination(
+            credentials, locator, schema, policy, run_id="55555555-5555-4555-8555-555555555555"
         )
-    assert target_exists.value.code is TransferErrorCode.DESTINATION_CONFLICT
-
-    mismatch, credentials = _sql_connector(_SQLHarness(exists=True), monkeypatch)
-    credentials["_publication_event"] = lambda _event, **_details: None
-    target = mismatch.inspect_object(credentials, locator).locator
-    with pytest.raises(ConnectorError) as append_schema:
-        mismatch.prepare_destination(
-            credentials,
-            target,
-            schema,
-            DatabricksAppendPolicy(),
-            run_id="66666666-6666-4666-8666-666666666666",
-        )
-    assert append_schema.value.code is TransferErrorCode.SCHEMA_DRIFT
+    assert failure.value.code is error
 
 
 def test_publication_timeout_records_uncertain_result_and_history_reconciliation(

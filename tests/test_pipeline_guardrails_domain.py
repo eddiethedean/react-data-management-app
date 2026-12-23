@@ -74,6 +74,7 @@ def test_review_parsing_keeps_distinct_column_identifiers() -> None:
         )
     )
     assert [finding["column"] for finding in findings] == ["ssn", " ssn "]
+    assert [finding["count"] for finding in findings] == [1, 2]
 
 
 def test_source_keys_and_action_values_are_bound_to_current_source() -> None:
@@ -88,14 +89,20 @@ def test_source_keys_and_action_values_are_bound_to_current_source() -> None:
         GuardrailAction(detector="ssn", column="ssn", action="hash")
     ]
     assert parse_guardrail_action_values([encoded], expected_source_key="another-source") == []
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ["not-json"],
+        [json.dumps(["unknown", "ssn", "hash"])],
+        [json.dumps(["ssn", "ssn", "hash"]), json.dumps(["ssn", "ssn", "remove"])],
+    ],
+    ids=["malformed", "unknown-detector", "conflict"],
+)
+def test_invalid_review_actions_are_rejected(values) -> None:
     with pytest.raises(ValueError):
-        parse_guardrail_action_values(["not-json"])
-    with pytest.raises(ValueError):
-        parse_guardrail_action_values([json.dumps(["unknown", "ssn", "hash"])])
-    with pytest.raises(ValueError):
-        parse_guardrail_action_values(
-            [json.dumps(["ssn", "ssn", "hash"]), json.dumps(["ssn", "ssn", "remove"])]
-        )
+        parse_guardrail_action_values(values)
 
 
 def test_source_bound_scan_results_validate_and_deduplicate_findings() -> None:
@@ -114,12 +121,20 @@ def test_source_bound_scan_results_validate_and_deduplicate_findings() -> None:
     assert parsed == [{"detector": "ssn", "source": "Content scan", "column": "ssn", "count": 2}]
     assert parse_guardrail_scan_result(payload, expected_source_key="other") == []
     assert not guardrail_scan_matches_source("invalid", key)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "invalid",
+        json.dumps([{"detector": "pii", "column": "ssn", "count": 1}]),
+        json.dumps([{"detector": "ssn", "column": "ssn", "count": 0}]),
+    ],
+    ids=["malformed", "unknown-detector", "zero-count"],
+)
+def test_invalid_scan_results_are_rejected(value) -> None:
     with pytest.raises(ValueError):
-        parse_guardrail_scan_result("invalid")
-    with pytest.raises(ValueError):
-        parse_guardrail_scan_result(json.dumps([{"detector": "pii", "column": "ssn", "count": 1}]))
-    with pytest.raises(ValueError):
-        parse_guardrail_scan_result(json.dumps([{"detector": "ssn", "column": "ssn", "count": 0}]))
+        parse_guardrail_scan_result(value)
 
 
 def test_marker_matching_and_ssn_detection_handle_supported_forms_only() -> None:
@@ -155,55 +170,43 @@ def test_scan_frame_counts_matches_without_returning_ignored_columns() -> None:
 
 
 @pytest.mark.parametrize(
-    "value",
+    ("value", "expected"),
     [
-        12345678,
-        12345678.0,
-        Decimal("12345678.00"),
-        Decimal("1.2345678E+7"),
-        "12345678.00",
-        "1.2345678E+7",
-        "12345678.",
-        "12345678.e0",
-        ".12345678e8",
-        "+.12345678E+8",
+        (12345678, True),
+        (12345678.0, True),
+        (Decimal("12345678.00"), True),
+        (Decimal("1.2345678E+7"), True),
+        ("12345678.00", True),
+        ("1.2345678E+7", True),
+        ("12345678.", True),
+        ("12345678.e0", True),
+        (".12345678e8", True),
+        ("+.12345678E+8", True),
+        ("１２３４５６７８.00", True),
+        ("١٢٣٤٥٦٧٨.00", True),
+        (12345678.5, False),
+        (Decimal("12345678.01"), False),
+        ("123456789.01", False),
+        (".12345678901e9", False),
+        ("-12345678.e0", False),
+        ("-123456789.00", False),
+        ("1E+999999999999999999999", False),
+        (-123456789, False),
+        (1234567890, False),
+        (float("nan"), False),
+        (float("inf"), False),
+        (float("-inf"), False),
+        (Decimal("NaN"), False),
+        (Decimal("sNaN"), False),
+        (Decimal("Infinity"), False),
+        (Decimal("1E+1000"), False),
+        (Decimal("666123456.00"), False),
+        (Decimal("123004567.00"), False),
+        (Decimal("123450000.00"), False),
     ],
 )
-def test_ssn_detection_restores_leading_zero_for_integral_numbers(value) -> None:
-    assert contains_supported_ssn(value)
-
-
-@pytest.mark.parametrize("value", ["１２３４５６７８.00", "١٢٣٤٥٦٧٨.00"])
-def test_ssn_detection_restores_leading_zero_for_unicode_numeric_text(value: str) -> None:
-    assert contains_supported_ssn(value)
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        12345678.5,
-        Decimal("12345678.01"),
-        "123456789.01",
-        ".12345678901e9",
-        "-12345678.e0",
-        "-123456789.00",
-        "1E+999999999999999999999",
-        -123456789,
-        1234567890,
-        float("nan"),
-        float("inf"),
-        float("-inf"),
-        Decimal("NaN"),
-        Decimal("sNaN"),
-        Decimal("Infinity"),
-        Decimal("1E+1000"),
-        Decimal("666123456.00"),
-        Decimal("123004567.00"),
-        Decimal("123450000.00"),
-    ],
-)
-def test_ssn_detection_rejects_invalid_numeric_values(value) -> None:
-    assert not contains_supported_ssn(value)
+def test_numeric_ssn_detection_requires_valid_integral_digits(value, expected) -> None:
+    assert contains_supported_ssn(value) is expected
 
 
 def test_scan_frame_detects_leading_zero_ssns_in_float_and_decimal_columns() -> None:
@@ -247,3 +250,17 @@ def test_only_content_findings_can_be_kept_as_not_sensitive() -> None:
 def test_action_lookup_keys_detector_and_column() -> None:
     action = GuardrailAction(detector="foundry_metadata", column="email", action="remove")
     assert action_lookup([action]) == {("foundry_metadata", "email"): "remove"}
+
+
+def test_api_guardrail_identity_uses_selected_locator_over_stale_form_values() -> None:
+    from app.api import _expected_guardrail_source_key
+    from app.domain.locators import postgres_table
+
+    key = _expected_guardrail_source_key(
+        "postgres", postgres_table("public", "events"), namespace="old", object_name="other"
+    )
+    assert key == guardrail_source_key("postgres", "public", "events")
+    assert key != guardrail_source_key("postgres", "old", "other")
+    assert _expected_guardrail_source_key(
+        "csv", None, upload_id="new"
+    ) != _expected_guardrail_source_key("csv", None, upload_id="old")

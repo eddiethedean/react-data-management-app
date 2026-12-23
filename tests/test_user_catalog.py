@@ -69,69 +69,83 @@ def test_databricks_catalog_rejects_replacement_during_credential_resolution(
         browser.list_namespaces.assert_not_called()
 
 
-def test_real_catalog_decrypts_owner_credentials_for_connector(monkeypatch) -> None:
-    db = Mock()
-    db.scalar.side_effect = [None, None]
-    credentials = {"host": "postgres.internal", "username": "owner"}
-    decrypt = Mock(return_value=credentials)
-    connector = Mock()
-    connector.list_namespaces.return_value = [
-        RemoteNamespace(name="public", display_name="public", kind="schema")
-    ]
-    monkeypatch.setattr(secrets, "decrypt_user_credentials_for_run", decrypt)
-    monkeypatch.setattr(catalogs, "catalog_browser_for", lambda provider: connector)
-    user = cast(User, SimpleNamespace(id="user-1"))
-    settings = cast(Settings, SimpleNamespace(is_demo_mode=False, pipeline_catalog_ttl_seconds=300))
+@pytest.mark.parametrize(
+    ("provider", "mode", "bundle", "namespace"),
+    [
+        ("postgres", "real", {"host": "postgres.internal", "username": "owner"}, "public"),
+        (
+            "mss",
+            "demo",
+            {"endpoint": "https://mss.demo.invalid", "token": "demo-token", "branch": "release"},
+            "operations",
+        ),
+    ],
+)
+def test_catalog_resolves_owner_once_and_caches_namespaces(
+    make_user, provider, mode, bundle, namespace
+) -> None:
+    from app.config import get_settings
 
-    access = catalogs.UserCatalog(db, settings, user)
-    items = access.list_namespaces("postgres")
-
-    assert items[0].name == "public"
-    decrypt.assert_called_once_with(
-        db,
-        settings,
-        user=user,
-        provider="postgres",
-        request=None,
-        purpose="catalog",
+    user = make_user("owner@example.gov")
+    settings = get_settings().model_copy(
+        update={"data_mover_mode": mode, "pipeline_catalog_ttl_seconds": 300}
     )
-    connector.list_namespaces.assert_called_once_with(credentials)
-    db.add.assert_called_once()
-    db.commit.assert_called_once()
+    resolutions = []
+    requests = []
+
+    def resolve(*, user_id, provider, purpose):
+        resolutions.append((user_id, provider, purpose))
+        return bundle
+
+    class Browser:
+        capabilities = ProviderCapabilities(
+            provider=provider,
+            label="Test",
+            technology="test",
+            mark="T",
+            source=True,
+            destination=False,
+            object_model="table",
+            write_modes=(),
+            namespaces_label="Schema",
+            objects_label="Table",
+        )
+
+        def list_objects(self, credentials, namespace, cursor=None):
+            pytest.fail("Listing namespaces should not fetch objects")
+
+        def list_namespaces(self, credentials):
+            requests.append(credentials)
+            return [RemoteNamespace(name=namespace, display_name=namespace, kind="schema")]
+
+    with SessionLocal() as db:
+        catalog = catalogs.UserCatalog(
+            db, settings, user, browser_resolver=lambda _: Browser(), credential_resolver=resolve
+        )
+        assert [item.name for item in catalog.list_namespaces(provider)] == [namespace]
+        if provider == "mss":
+            assert catalog.default_branch(provider) == "release"
+    with SessionLocal() as db:
+        cached = catalogs.UserCatalog(
+            db, settings, user, browser_resolver=lambda _: Browser(), credential_resolver=resolve
+        )
+        assert [item.name for item in cached.list_namespaces(provider)] == [namespace]
+    assert resolutions == [(user.id, provider, "catalog")]
+    assert requests == [bundle]
 
 
-def test_demo_catalog_passes_saved_credentials_to_the_emulator(monkeypatch) -> None:
-    db = Mock()
-    db.scalar.side_effect = [None, None]
-    db.scalars.return_value.all.return_value = []
-    credentials = {
-        "endpoint": "https://mss.demo.invalid",
-        "token": "demo-token",
-        "branch": "release",
-    }
-    decrypt = Mock(return_value=credentials)
-    connector = Mock()
-    connector.list_namespaces.return_value = []
-    monkeypatch.setattr(secrets, "decrypt_user_credentials_for_run", decrypt)
-    monkeypatch.setattr(catalogs, "catalog_browser_for", lambda provider: connector)
-    user = cast(User, SimpleNamespace(id="user-1"))
-    settings = cast(Settings, SimpleNamespace(is_demo_mode=True, pipeline_catalog_ttl_seconds=300))
+def test_demo_catalog_cache_reset_is_committed(make_user) -> None:
+    from app.config import get_settings
 
-    access = catalogs.UserCatalog(db, settings, user)
-    access.list_namespaces("mss")
-
-    connector.list_namespaces.assert_called_once_with(credentials)
-    assert access.default_branch("mss") == "release"
-    decrypt.assert_called_once()
-
-
-def test_demo_catalog_cache_reset_is_committed() -> None:
-    db = Mock()
-    db.execute.return_value.rowcount = 2
-
-    assert catalogs.clear_demo_catalog_cache(db) == 2
-    db.execute.assert_called_once()
-    db.commit.assert_called_once()
+    user = make_user("owner@example.gov")
+    with SessionLocal() as db:
+        cache = SqlAlchemyCatalogCache(db, get_settings(), user)
+        cache.put("postgres", "public", {"items": []})
+        cache.put("mss", "operations", {"items": []})
+        assert catalogs.clear_demo_catalog_cache(db) == 2
+    with SessionLocal() as db:
+        assert db.scalar(select(PipelineCatalogCache)) is None
+        assert catalogs.clear_demo_catalog_cache(db) == 0
 
 
 def test_catalog_rejects_disabled_optional_metadata_before_decrypting() -> None:
@@ -163,68 +177,22 @@ def test_catalog_rejects_disabled_optional_metadata_before_decrypting() -> None:
     db.scalar.assert_not_called()
 
 
-def test_catalog_rejects_invalid_locator_before_resolving_credentials() -> None:
-    db = Mock()
-    inspector = Mock()
-    inspector.capabilities = ProviderCapabilities(
-        provider="provider",
-        label="Provider",
-        technology="test",
-        mark="TST",
-        source=True,
-        destination=False,
-        object_model="object",
-        write_modes=(),
-        namespaces_label="Namespace",
-        objects_label="Object",
-        schema_inspection=True,
-        exact_row_counts=True,
-    )
-    credentials = Mock()
+@pytest.mark.parametrize("mutated", [True, False], ids=["mutated", "invalid"])
+def test_catalog_rejects_unsafe_locator_before_resolving_dependencies(mutated) -> None:
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unsafe locator reached a provider dependency")
+
     access = catalogs.UserCatalog(
-        db,
+        Mock(),
         cast(Settings, SimpleNamespace(is_demo_mode=False, pipeline_catalog_ttl_seconds=300)),
         cast(User, SimpleNamespace(id="user-1")),
-        schema_resolver=lambda _provider: inspector,
-        credential_resolver=credentials,
-    )
-
-    with pytest.raises(ValueError):
-        access.inspect_object("provider", cast(Any, "not-a-locator"))
-    credentials.assert_not_called()
-    inspector.inspect_object.assert_not_called()
-
-
-def test_catalog_revalidates_mutated_locator_before_resolving_connector() -> None:
-    db = Mock()
-    inspector = Mock()
-    inspector.capabilities = ProviderCapabilities(
-        provider="provider",
-        label="Provider",
-        technology="test",
-        mark="TST",
-        source=True,
-        destination=False,
-        object_model="object",
-        write_modes=(),
-        namespaces_label="Namespace",
-        objects_label="Object",
-        schema_inspection=True,
-        exact_row_counts=True,
-    )
-    resolver = Mock(return_value=inspector)
-    access = catalogs.UserCatalog(
-        db,
-        cast(Settings, SimpleNamespace(is_demo_mode=False, pipeline_catalog_ttl_seconds=300)),
-        cast(User, SimpleNamespace(id="user-1")),
-        schema_resolver=resolver,
+        schema_resolver=unexpected,
+        credential_resolver=unexpected,
     )
     locator = postgres_table("public", "events")
     locator.table = "invalid table name"
-
     with pytest.raises(ValueError):
-        access.inspect_object("provider", locator)
-    resolver.assert_not_called()
+        access.inspect_object("provider", locator if mutated else cast(Any, "not-a-locator"))
 
 
 def test_catalog_cache_is_scoped_expiring_and_invalidated_by_real_credentials(

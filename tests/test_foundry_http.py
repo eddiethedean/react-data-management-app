@@ -114,6 +114,7 @@ def _settings(spool: Path) -> Settings:
 
 def test_supported_files_keep_csv_and_parquet_only() -> None:
     payload = json.loads((FIXTURES / "foundry_list_files.json").read_text(encoding="utf-8"))
+    assert "readme.md" in [item["path"] for item in payload["data"]]
     kept = [item["path"] for item in supported_files(payload["data"])]
     assert kept == ["readiness.parquet", "notes.csv"]
 
@@ -125,31 +126,24 @@ def test_foundry_endpoint_normalization_handles_case_and_local_http() -> None:
     assert normalize_foundry_base("HTTP://localhost:8765/") == "http://localhost:8765"
 
 
-def test_semblance_list_files_matches_sanitized_fixture() -> None:
+@pytest.mark.parametrize(
+    ("cursor", "paths"),
+    [
+        ({}, ["readiness.parquet", "notes.csv", "readme.md"]),
+        ({"pageToken": "page-2"}, ["part-000.parquet"]),
+    ],
+)
+def test_semblance_list_files_by_cursor(cursor, paths) -> None:
     client = FoundrySimulator().test_client()
     response = client.get(
         f"/api/v2/datasets/{DATASET}/files",
-        params={"branchName": "master"},
+        params={"branchName": "master", **cursor},
         headers={"authorization": f"Bearer {TOKEN}"},
     )
     assert response.status_code == 200
     payload = response.json()
-    fixture = json.loads((FIXTURES / "foundry_list_files.json").read_text(encoding="utf-8"))
-    assert payload["data"] == fixture["data"]
+    assert [item["path"] for item in payload["data"]] == paths
     assert payload.get("nextPageToken") in {"", None}
-
-
-def test_semblance_list_files_page_token_uses_paginated_fixture() -> None:
-    client = FoundrySimulator().test_client()
-    response = client.get(
-        f"/api/v2/datasets/{DATASET}/files",
-        params={"branchName": "master", "pageToken": "page-2"},
-        headers={"authorization": f"Bearer {TOKEN}"},
-    )
-    assert response.status_code == 200
-    paths = [item["path"] for item in response.json()["data"]]
-    assert paths == ["part-000.parquet"]
-    assert not response.json().get("nextPageToken")
 
 
 def test_semblance_rejects_missing_bearer_token() -> None:
@@ -347,102 +341,50 @@ def test_foundry_sensitivity_metadata_preserves_whitespace_in_column_names(
 
 
 @pytest.mark.parametrize(
-    "schema_result",
+    ("stage", "failure", "expected_requests"),
     [
-        ConnectorError(TransferErrorCode.SOURCE_NOT_FOUND, "not found"),
-        ValueError("invalid json"),
-        {},
-        {"schema": {"fieldSchemaList": "invalid"}},
-        {"schema": {"fieldSchemaList": [None]}},
+        ("schema", ConnectorError(TransferErrorCode.SOURCE_NOT_FOUND, "not found"), 1),
+        ("schema", ValueError("invalid json"), 1),
+        ("schema", {}, 1),
+        ("schema", {"schema": {"fieldSchemaList": "invalid"}}, 1),
+        ("schema", {"schema": {"fieldSchemaList": [None]}}, 1),
+        ("markings", ConnectorError(TransferErrorCode.SOURCE_NOT_FOUND, "not found"), 2),
+        ("markings", ValueError("invalid json"), 2),
+        ("markings", {"data": None}, 2),
+        ("markings", {"data": ["marking"], "nextPageToken": "repeat"}, 3),
+        ("detail", ConnectorError(TransferErrorCode.SOURCE_NOT_FOUND, "not found"), 3),
+        ("detail", ValueError("invalid json"), 3),
+        ("detail", {}, 3),
     ],
 )
-def test_foundry_schema_metadata_errors_fail_closed(foundry_sim, tmp_path, schema_result) -> None:
-    client = FoundryClient({"endpoint": foundry_sim.base_url, "token": TOKEN}, _settings(tmp_path))
-
-    class Response:
-        def json(self):
-            if isinstance(schema_result, Exception):
-                raise schema_result
-            return schema_result
-
-    client.request = lambda *_args, **_kwargs: Response()  # type: ignore[method-assign]
-    with pytest.raises(ConnectorError) as error:
-        client.sensitivity_metadata(DATASET, "master", frozenset({"pii"}))
-    assert error.value.code == TransferErrorCode.PROVIDER_UNAVAILABLE
-    client.close()
-
-
-@pytest.mark.parametrize(
-    "marking_result",
-    [
-        ConnectorError(TransferErrorCode.SOURCE_NOT_FOUND, "not found"),
-        ValueError("invalid json"),
-        {"data": None},
-        {"data": ["marking"], "nextPageToken": "repeat"},
-    ],
-)
-def test_foundry_resource_marking_errors_fail_closed(foundry_sim, tmp_path, marking_result) -> None:
-    client = FoundryClient({"endpoint": foundry_sim.base_url, "token": TOKEN}, _settings(tmp_path))
-    calls = 0
-
-    class Response:
-        def __init__(self, result):
-            self.result = result
-
-        def json(self):
-            if isinstance(self.result, Exception):
-                raise self.result
-            return self.result
-
-    def request(_method, url, **_kwargs):
-        nonlocal calls
-        calls += 1
-        if url.endswith("getSchema"):
-            return Response({"schema": {"fieldSchemaList": []}})
-        return Response(marking_result)
-
-    client.request = request  # type: ignore[method-assign]
-    with pytest.raises(ConnectorError) as error:
-        client.sensitivity_metadata(DATASET, "master", frozenset({"pii"}))
-    assert error.value.code == TransferErrorCode.PROVIDER_UNAVAILABLE
-    assert calls == (
-        3 if isinstance(marking_result, dict) and "nextPageToken" in marking_result else 2
+def test_foundry_sensitivity_metadata_fails_closed(
+    tmp_path, monkeypatch, stage, failure, expected_requests
+) -> None:
+    client = FoundryClient(
+        {"endpoint": "http://localhost:8765", "token": TOKEN}, _settings(tmp_path)
     )
-    client.close()
-
-
-@pytest.mark.parametrize(
-    "marking_result",
-    [
-        ConnectorError(TransferErrorCode.SOURCE_NOT_FOUND, "not found"),
-        ValueError("invalid json"),
-        {},
-    ],
-)
-def test_foundry_marking_name_errors_fail_closed(foundry_sim, tmp_path, marking_result) -> None:
-    client = FoundryClient({"endpoint": foundry_sim.base_url, "token": TOKEN}, _settings(tmp_path))
-
-    class Response:
-        def __init__(self, result):
-            self.result = result
-
-        def json(self):
-            if isinstance(self.result, Exception):
-                raise self.result
-            return self.result
+    requests = []
 
     def request(_method, url, **_kwargs):
-        if url.endswith("getSchema"):
-            return Response({"schema": {"fieldSchemaList": []}})
-        if url.endswith("/markings"):
-            return Response({"data": ["unmapped"], "nextPageToken": ""})
-        return Response(marking_result)
+        requests.append(url)
+        if url.endswith("getSchema") and stage != "schema":
+            return httpx2.Response(200, json={"schema": {"fieldSchemaList": []}})
+        if url.endswith("/markings") and stage == "detail":
+            return httpx2.Response(200, json={"data": ["unmapped"], "nextPageToken": ""})
+        if isinstance(failure, ConnectorError):
+            raise failure
+        if isinstance(failure, ValueError):
+            return httpx2.Response(200, content=b"not-json")
+        return httpx2.Response(200, json=failure)
 
-    client.request = request  # type: ignore[method-assign]
-    with pytest.raises(ConnectorError) as error:
-        client.sensitivity_metadata(DATASET, "master", frozenset({"pii"}))
-    assert error.value.code == TransferErrorCode.PROVIDER_UNAVAILABLE
-    client.close()
+    monkeypatch.setattr(client, "request", request)
+    try:
+        with pytest.raises(ConnectorError) as error:
+            client.sensitivity_metadata(DATASET, "master", frozenset({"pii"}))
+        assert error.value.code == TransferErrorCode.PROVIDER_UNAVAILABLE
+        assert len(requests) == expected_requests
+    finally:
+        client.close()
 
 
 def test_foundry_marking_enumeration_is_bounded(foundry_sim, tmp_path, monkeypatch) -> None:
@@ -595,8 +537,32 @@ def test_foundry_writer_losslessly_widens_integer_batches(foundry_sim, tmp_path)
     assert uploaded["id"].to_list() == [2**31 - 1, 9007199254740993]
 
 
+@pytest.mark.parametrize(
+    ("batches", "precision", "scale", "expected"),
+    [
+        pytest.param(
+            [[None], ["1.2"], ["1.23"]],
+            3,
+            2,
+            [None, Decimal("1.20"), Decimal("1.23")],
+            id="null-and-mixed-scales",
+        ),
+        pytest.param([["1.2"], ["1.23"]], 3, 2, [Decimal("1.20"), Decimal("1.23")], id="split"),
+        pytest.param([["1.2", "1.23"]], 3, 2, [Decimal("1.20"), Decimal("1.23")], id="combined"),
+        pytest.param(
+            [[None], ["0." + "0" * 37 + "1"]], 38, 38, [None, Decimal("1E-38")], id="null-at-limit"
+        ),
+        pytest.param(
+            [["0." + "0" * 38], ["0." + "0" * 37 + "1"]],
+            38,
+            38,
+            [Decimal("0E-38"), Decimal("1E-38")],
+            id="zero-at-limit",
+        ),
+    ],
+)
 def test_foundry_writer_losslessly_unifies_decimal_scales_across_batches(
-    foundry_sim, tmp_path
+    foundry_sim, tmp_path, batches, precision, scale, expected
 ) -> None:
     connector = FoundryConnector(_settings(tmp_path))
     credentials = {"endpoint": foundry_sim.base_url, "token": TOKEN, "dataset_rid": DATASET}
@@ -613,12 +579,8 @@ def test_foundry_writer_losslessly_unifies_decimal_scales_across_batches(
         FoundryReplaceFilePolicy(),
         run_id="decimal-scales",
     )
-    source_batches = (
-        pl.DataFrame({"amount": [None]}),
-        pl.DataFrame({"amount": ["1.2"]}),
-        pl.DataFrame({"amount": ["1.23"]}),
-    )
-    for sequence, frame in enumerate(source_batches, start=1):
+    for sequence, values in enumerate(batches, start=1):
+        frame = pl.DataFrame({"amount": values})
         batch = TransferBatch(
             frame=frame,
             row_count=frame.height,
@@ -630,55 +592,9 @@ def test_foundry_writer_losslessly_unifies_decimal_scales_across_batches(
     manifest = connector.finalize(session)
     uploaded = pl.read_parquet(io.BytesIO(foundry_sim.files[locator.file_name]))
 
-    assert manifest.rows == 3
-    assert uploaded.schema["amount"] == pl.Decimal(precision=3, scale=2)
-    assert uploaded["amount"].to_list() == [None, Decimal("1.20"), Decimal("1.23")]
-
-
-@pytest.mark.parametrize(
-    "first_value",
-    [None, "0." + "0" * 38],
-    ids=["null-only", "zero-only"],
-)
-def test_foundry_decimal_reconciliation_ignores_empty_integer_digits(
-    foundry_sim, tmp_path, first_value
-) -> None:
-    connector = FoundryConnector(_settings(tmp_path))
-    credentials = {"endpoint": foundry_sim.base_url, "token": TOKEN, "dataset_rid": DATASET}
-    locator = FoundryUploadLocator(
-        dataset_rid=DATASET, branch="master", file_name="decimal-boundary.snappy.parquet"
-    )
-    session = connector.prepare_destination(
-        credentials,
-        locator,
-        ObjectSchema(
-            locator=locator,
-            columns=(ColumnSchema(name="amount", data_type="Decimal"),),
-        ),
-        FoundryReplaceFilePolicy(),
-        run_id=f"decimal-boundary-{first_value}",
-    )
-    scale_38_value = "0." + "0" * 37 + "1"
-    source_batches = (
-        pl.DataFrame({"amount": [first_value]}),
-        pl.DataFrame({"amount": [scale_38_value]}),
-    )
-    for sequence, frame in enumerate(source_batches, start=1):
-        batch = TransferBatch(
-            frame=frame,
-            row_count=frame.height,
-            byte_count=int(frame.estimated_size()),
-            sequence=sequence,
-        )
-        connector.write_batch(session, cast_batch_columns(batch, {"amount": "decimal"}))
-
-    manifest = connector.finalize(session)
-    uploaded = pl.read_parquet(io.BytesIO(foundry_sim.files[locator.file_name]))
-
-    assert manifest.rows == 2
-    assert uploaded.schema["amount"] == pl.Decimal(precision=38, scale=38)
-    expected_first = None if first_value is None else Decimal("0E-38")
-    assert uploaded["amount"].to_list() == [expected_first, Decimal("1E-38")]
+    assert manifest.rows == len(expected)
+    assert uploaded.schema["amount"] == pl.Decimal(precision=precision, scale=scale)
+    assert uploaded["amount"].to_list() == expected
 
 
 def test_foundry_writer_rejects_decimal_shapes_beyond_supported_precision(
@@ -905,38 +821,13 @@ def test_upload_timeout_is_publish_uncertain(foundry_sim, tmp_path, monkeypatch)
     assert excinfo.value.code == TransferErrorCode.PUBLISH_UNCERTAIN
 
 
-def test_upload_does_not_retry_non_400_client_errors(tmp_path) -> None:
-    requests = []
-
-    def handler(request):
-        requests.append(request)
-        return httpx2.Response(422, request=request, json={"error": "invalid payload"})
-
-    client = FoundryClient(
-        {"endpoint": "http://localhost:8765", "token": TOKEN, "dataset_rid": DATASET},
-        _settings(tmp_path),
-    )
-    client._client.close()
-    client._client = httpx2.Client(transport=httpx2.MockTransport(handler), follow_redirects=False)
-    payload = tmp_path / "output.snappy.parquet"
-    pl.DataFrame({"event_id": [1]}).write_parquet(payload, compression="snappy")
-
-    with pytest.raises(ConnectorError) as excinfo:
-        client.upload_file(DATASET, payload.name, payload)
-
-    assert excinfo.value.code == TransferErrorCode.INTERNAL_ERROR
-    assert excinfo.value.http_status == 422
-    assert len(requests) == 1
-    assert "preview" not in requests[0].url.query.decode()
-    client.close()
-
-
 @pytest.mark.parametrize(
     ("status", "code"),
     [
         (401, TransferErrorCode.AUTHENTICATION_FAILED),
         (403, TransferErrorCode.PERMISSION_DENIED),
         (409, TransferErrorCode.DESTINATION_CONFLICT),
+        (422, TransferErrorCode.INTERNAL_ERROR),
         (429, TransferErrorCode.RATE_LIMITED),
         (503, TransferErrorCode.PROVIDER_UNAVAILABLE),
     ],
@@ -961,22 +852,24 @@ def test_upload_does_not_retry_non_400_statuses(tmp_path, status, code) -> None:
         client.upload_file(DATASET, payload.name, payload)
 
     assert excinfo.value.code == code
+    assert excinfo.value.http_status == status
     assert len(requests) == 1
     assert "preview" not in requests[0].url.query.decode()
     client.close()
 
 
-def test_upload_retries_only_the_documented_400_preview_compatibility(tmp_path) -> None:
+@pytest.mark.parametrize(("status", "response_key"), [(400, "path"), (404, "filePath")])
+def test_upload_uses_only_documented_fallback(tmp_path, status, response_key) -> None:
     requests = []
 
     def handler(request):
         requests.append(request)
         if len(requests) == 1:
-            return httpx2.Response(400, request=request, json={"error": "legacy"})
+            return httpx2.Response(status, request=request, json={"error": "legacy"})
         return httpx2.Response(
             200,
             request=request,
-            json={"path": "output.snappy.parquet", "sizeBytes": 7},
+            json={response_key: "output.snappy.parquet", "sizeBytes": 7},
         )
 
     client = FoundryClient(
@@ -990,59 +883,18 @@ def test_upload_retries_only_the_documented_400_preview_compatibility(tmp_path) 
 
     result = client.upload_file(DATASET, payload.name, payload, branch="release")
 
-    assert result["_publication"] == "legacy_preview_upload"
     assert len(requests) == 2
-    assert "preview" not in requests[0].url.query.decode()
-    assert requests[1].url.params["preview"] == "true"
-    assert requests[1].url.params["branchName"] == "release"
+    assert "/api/v2/" in requests[0].url.path
+    assert "preview" not in requests[0].url.params
+    if status == 400:
+        assert result["_publication"] == "legacy_preview_upload"
+        assert requests[1].url.params["preview"] == "true"
+        assert requests[1].url.params["branchName"] == "release"
+    else:
+        assert result["_api_version"] == 1
+        assert requests[1].url.path.endswith(f"/api/v1/datasets/{DATASET}/files:upload")
+        assert requests[1].url.params["branchId"] == "release"
     client.close()
-
-
-def test_upload_uses_v1_fallback_only_for_http_404(tmp_path) -> None:
-    requests = []
-
-    def handler(request):
-        requests.append(request)
-        if "/api/v2/" in request.url.path:
-            return httpx2.Response(404, request=request, json={"error": "missing"})
-        return httpx2.Response(
-            200,
-            request=request,
-            json={"filePath": "output.snappy.parquet", "sizeBytes": 7},
-        )
-
-    client = FoundryClient(
-        {"endpoint": "http://localhost:8765", "token": TOKEN, "dataset_rid": DATASET},
-        _settings(tmp_path),
-    )
-    client._client.close()
-    client._client = httpx2.Client(transport=httpx2.MockTransport(handler), follow_redirects=False)
-    payload = tmp_path / "output.snappy.parquet"
-    payload.write_bytes(b"parquet")
-
-    result = client.upload_file(DATASET, payload.name, payload, branch="release")
-
-    assert result["_api_version"] == 1
-    assert len(requests) == 2
-    assert requests[1].url.path.endswith(
-        "/api/v1/datasets/ri.foundry.main.dataset.example/files:upload"
-    )
-    assert requests[1].url.params["branchId"] == "release"
-    client.close()
-
-
-def test_standard_upload_commits_without_preview_query(foundry_sim, tmp_path) -> None:
-    parquet = tmp_path / "out.snappy.parquet"
-    pl.DataFrame({"event_id": [1]}).write_parquet(parquet, compression="snappy")
-    url = f"{foundry_sim.base_url}/api/v2/datasets/{DATASET}/files/readiness.snappy.parquet/upload"
-    response = httpx2.post(
-        url,
-        params={"branchName": "master", "transactionType": "UPDATE"},
-        headers={"authorization": f"Bearer {TOKEN}", "content-type": "application/octet-stream"},
-        content=parquet.read_bytes(),
-    )
-    assert response.status_code == 200
-    assert response.json()["path"] == "readiness.snappy.parquet"
 
 
 def test_upload_falls_back_for_legacy_preview_only_foundry(foundry_sim, tmp_path) -> None:

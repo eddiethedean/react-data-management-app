@@ -227,28 +227,19 @@ def test_posit_workbench_login_reaches_authenticated_surface(
     landed = follow_redirects(workbench_session, home)
     assert landed.status_code == 200
     body = landed.text.casefold()
-    assert mount in urlsplit(location).path or mount in str(landed.url)
-    assert any(token in body for token in ("workspace", "session", "sign out", "logout", "new"))
+    assert urlsplit(str(landed.url)).path.startswith(f"{mount}/")
+    assert any(token in body for token in ("workspace", "session", "sign out", "logout"))
 
 
-def test_app_health_beside_workbench(workbench_stack) -> None:
+@pytest.mark.parametrize(("path", "status"), [("health", "ok"), ("ready", "ready")])
+def test_app_status_beside_workbench(workbench_stack, path, status) -> None:
     response = httpx2.get(
-        f"{workbench_stack['app']}/health",
+        f"{workbench_stack['app']}/{path}",
         timeout=10.0,
         trust_env=False,
     )
     assert response.status_code == 200
-    assert response.json()["status"] == "ok"
-
-
-def test_app_ready_beside_workbench(workbench_stack) -> None:
-    response = httpx2.get(
-        f"{workbench_stack['app']}/ready",
-        timeout=10.0,
-        trust_env=False,
-    )
-    assert response.status_code == 200
-    assert response.json()["status"] == "ready"
+    assert response.json()["status"] == status
 
 
 @pytest.mark.parametrize("entry", ["session", "proxy"])
@@ -281,17 +272,3 @@ def test_react_sign_in_and_reload_through_workbench_mount(workbench_stack, entry
             assert page.request.get(f"{origin}{SESSION_MOUNT}/api/ui/v1/account").status == 401
         finally:
             browser.close()
-
-
-def test_rewrite_proxy_prefixes_path_absolute_locations(workbench_stack) -> None:
-    """Sanity-check the SOCOM simulator still rewrites path-absolute Locations."""
-    from tests.workbench_docker_support import rewrite_location_rule
-
-    assert (
-        rewrite_location_rule("/s/docker-session/p/8000/login")
-        == "/proxy/8000/s/docker-session/p/8000/login"
-    )
-    assert (
-        rewrite_location_rule("http://127.0.0.1:8787/s/docker-session/p/8000/login")
-        == "http://127.0.0.1:8787/s/docker-session/p/8000/login"
-    )

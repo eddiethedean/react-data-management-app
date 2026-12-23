@@ -57,7 +57,9 @@ class FrogAssetTests(unittest.TestCase):
         glyphs = []
         for size in (16, 32, 48, 512):
             root = ET.fromstring(fixed_svg(SOURCE / "favicon.svg", "dark", size))
+            self.assertEqual((root.get("width"), root.get("height")), (str(size), str(size)))
             glyphs.append([e.get("d") for e in root.findall(f".//{{{NS}}}path")])
+        self.assertTrue(glyphs[0] and all(glyphs[0]))
         self.assertTrue(all(g == glyphs[0] for g in glyphs))
 
     def test_svg_export_inventory_and_determinism(self) -> None:

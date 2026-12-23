@@ -3,18 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
-
-import pytest
 
 from app.config import get_settings
-from app.connectors.base import (
-    CatalogPage,
-    RemoteNamespace,
-    RemoteObject,
-)
-from app.connectors.databricks import DatabricksConnector
-from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.connectors.locators import (
     DatabricksCreatePolicy,
     DatabricksTableLocator,
@@ -29,7 +19,6 @@ from app.services import transfer_engine
 
 WORKSPACE = "https://dbc-ui.cloud.databricks.com"
 WORKSPACE_ID = databricks_workspace_id(WORKSPACE)
-NAMESPACE = json.dumps([WORKSPACE_ID, "main", "analytics"], separators=(",", ":"))
 
 
 def test_delta_publication_refreshes_only_the_owners_affected_catalog(
@@ -67,36 +56,3 @@ def test_delta_publication_refreshes_only_the_owners_affected_catalog(
         assert cache.get("databricks", "another-schema") == stale_listing
         assert cache.get("postgres", namespace) == stale_listing
         assert other_cache.get("databricks", namespace) == stale_listing
-
-
-class _UnavailableMetadata:
-    capabilities = replace(DatabricksConnector.capabilities, writer_enabled=True)
-
-    def list_namespaces(self, credentials):
-        return [RemoteNamespace(NAMESPACE, "main · analytics")]
-
-    def list_objects(self, credentials, namespace, cursor=None):
-        return CatalogPage(
-            items=(
-                RemoteObject(
-                    "orders",
-                    "orders",
-                    DatabricksTableLocator(
-                        workspace_id=WORKSPACE_ID,
-                        catalog="main",
-                        schema="analytics",
-                        table="orders",
-                    ),
-                ),
-            )
-        )
-
-    def inspect_object(self, credentials, locator):
-        raise ConnectorError(
-            TransferErrorCode.METADATA_INCOMPLETE,
-            "Databricks metadata coverage could not be verified.",
-            retryable=False,
-        )
-
-    def count_rows(self, credentials, locator):
-        pytest.fail("An unverified source must not be counted or scanned")

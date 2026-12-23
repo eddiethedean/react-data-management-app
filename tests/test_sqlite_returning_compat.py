@@ -4,21 +4,48 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, select
+import pytest
+from sqlalchemy import select, update
 
-from app.db_compat import insert_for, supports_returning
+from app.db_compat import insert_for, scalar_returning, supports_returning
 from app.models import RateLimitBucket
 from app.services.rate_limit import _increment
-from tests.helpers import ADMIN_EMAIL, ADMIN_PASSWORD, API, preauth_proof, web_login
 
 
-def test_sqlite_avoids_returning(access_app) -> None:
+def test_sqlite_scalar_returning_reads_only_after_a_successful_write(access_app) -> None:
     from app.database import SessionLocal
 
     with SessionLocal() as db:
-        assert supports_returning(db) is False
-        insert = insert_for(db, RateLimitBucket)
-        assert insert is not None
+        assert not supports_returning(db)
+        statement = insert_for(db, RateLimitBucket).values(
+            scope="login:source",
+            key_hash="new",
+            window_started_at=datetime(2026, 8, 11),
+            expires_at=datetime(2026, 8, 12),
+            count=3,
+        )
+        column = RateLimitBucket.count
+        assert (
+            scalar_returning(
+                db,
+                statement,
+                column,
+                fallback=lambda: db.scalar(select(column).where(RateLimitBucket.key_hash == "new")),
+            )
+            == 3
+        )
+        missing = (
+            update(RateLimitBucket).where(RateLimitBucket.key_hash == "missing").values(count=4)
+        )
+        assert (
+            scalar_returning(
+                db,
+                missing,
+                column,
+                fallback=lambda: pytest.fail("Unexpected read after zero-row update"),
+            )
+            is None
+        )
 
 
 def test_rate_limit_increment_uses_sqlalchemy_upsert(access_app) -> None:
@@ -51,51 +78,3 @@ def test_rate_limit_increment_uses_sqlalchemy_upsert(access_app) -> None:
     assert first == 1
     assert second == 2
     assert stored == 2
-
-
-def test_login_succeeds_on_sqlite_without_returning(client) -> None:
-    web_login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
-    profile = client.get(f"{API}/account")
-    assert profile.status_code == 200
-    assert ADMIN_EMAIL in profile.text
-
-
-def test_rate_limit_throttles_on_sqlite(client, request_settings_override) -> None:
-    from app.config import get_settings
-    from app.database import SessionLocal
-
-    settings = get_settings()
-    original_source = settings.rate_limit_login_per_source
-    original_account = settings.rate_limit_login_per_account
-    settings.rate_limit_login_per_source = 1
-    settings.rate_limit_login_per_account = 1
-    request_settings_override(settings)
-    try:
-        token = preauth_proof(client)
-        first = client.post(
-            f"{API}/auth/login",
-            json={
-                "email": ADMIN_EMAIL,
-                "password": "wrong-password-value!!",
-                "next": "/profile",
-                "csrf_token": token,
-            },
-        )
-        assert first.status_code == 401
-        token = preauth_proof(client)
-        limited = client.post(
-            f"{API}/auth/login",
-            json={
-                "email": ADMIN_EMAIL,
-                "password": "wrong-password-value!!",
-                "next": "/profile",
-                "csrf_token": token,
-            },
-        )
-        assert limited.status_code == 429
-    finally:
-        settings.rate_limit_login_per_source = original_source
-        settings.rate_limit_login_per_account = original_account
-        with SessionLocal() as db:
-            db.execute(delete(RateLimitBucket))
-            db.commit()

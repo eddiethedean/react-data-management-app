@@ -73,16 +73,8 @@ No live Databricks/Foundry acceptance, live deployment UI exercise, or productio
 
 ## Reproduce and inspect evidence
 
-From the repository root:
+The [original characterization suite](https://github.com/eddiethedean/react-data-management-app/blob/3acbc1c86407f5b479356bcb66b129c3fe508626/artifacts/bug-hunt/2026-10-22/reproduce.py) recorded the failures observed during this audit. The maintained regression tests now check the corrected behavior. Run them from the repository root with `make test`.
 
-```sh
-.venv/bin/python -m pytest -n 4 --dist loadfile --tb=short
-.venv/bin/python -m pytest artifacts/bug-hunt/2026-10-22/reproduce.py -c pyproject.toml -s --tb=short
-```
-
-The audit tests intentionally characterize the defects: **passing means the defect was reproduced**, not fixed. They are outside the normal `tests/` discovery directory and should be inverted/adapted when converted into regression tests.
-
-- [Executable characterization suite](reproduce.py)
 - [Baseline output: 972 passed in 72.20 seconds](baseline.log)
 - [Audit output: 9 passed in 6.91 seconds](reproductions.log)
 - [Published snippet verification: 8 passed in 5.90 seconds](published-snippets.log)

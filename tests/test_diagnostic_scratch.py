@@ -13,7 +13,6 @@ from app.models import LiveDiagnosticPreview, LiveDiagnosticRun, UserSecret, utc
 from app.services import diagnostic_scratch as scratch
 from app.services.diagnostic_scratch import (
     ScratchApproval,
-    _application_database_fingerprint,
     _preflight_ready,
     allocate_destination,
     approval_for_endpoint,
@@ -72,17 +71,27 @@ def _preview(
 def test_postgres_new_scratch_target_uses_replace_pipeline_mode() -> None:
     target = {"kind": "postgres_table", "schema": "scratch", "table": "dm_diag_abcd"}
     source = {"fixture_id": "ld3-synthetic-v1", "version": "1"}
-    require_preview_matches_pipeline(
-        _preview("postgres", target, source),
-        approval=_approval("postgres", {"schema": "scratch"}),
-        user_id="admin",
-        source_provider="csv",
-        source_locator=source,
-        destination_provider="postgres",
-        destination_locator=PostgresTableLocator.model_validate(target),
-        write_mode="replace",
-        destination_create=True,
-    )
+    preview = _preview("postgres", target, source)
+    locator = PostgresTableLocator.model_validate(target)
+
+    def check(destination, mode="replace"):
+        require_preview_matches_pipeline(
+            preview,
+            approval=_approval("postgres", {"schema": "scratch"}),
+            user_id="admin",
+            source_provider="csv",
+            source_locator=source,
+            destination_provider="postgres",
+            destination_locator=destination,
+            write_mode=mode,
+            destination_create=True,
+        )
+
+    check(locator)
+    with pytest.raises(ValueError, match="write mode"):
+        check(locator, "append")
+    with pytest.raises(ValueError, match="destination differs"):
+        check(locator.model_copy(update={"table": "dm_diag_other"}))
 
 
 def test_databricks_target_comparison_ignores_review_metadata() -> None:
@@ -102,34 +111,58 @@ def test_databricks_target_comparison_ignores_review_metadata() -> None:
             "schema_fingerprint": "2" * 64,
         }
     )
-    require_preview_matches_pipeline(
-        _preview("databricks", target, source),
-        approval=_approval(
-            "databricks",
-            {
-                "workspace_id": workspace_id,
-                "catalog": "scratch",
-                "schema": "diagnostics",
-                "compute_kind": "warehouse",
-                "compute_id": "warehouse-1",
-            },
-        ),
-        user_id="admin",
-        source_provider="csv",
-        source_locator=source,
-        destination_provider="databricks",
-        destination_locator=locator,
-        write_mode="create",
-        destination_create=True,
-    )
+    preview = _preview("databricks", target, source)
+
+    def check(destination, mode="create"):
+        require_preview_matches_pipeline(
+            preview,
+            approval=_approval(
+                "databricks",
+                {
+                    "workspace_id": workspace_id,
+                    "catalog": "scratch",
+                    "schema": "diagnostics",
+                    "compute_kind": "warehouse",
+                    "compute_id": "warehouse-1",
+                },
+            ),
+            user_id="admin",
+            source_provider="csv",
+            source_locator=source,
+            destination_provider="databricks",
+            destination_locator=destination,
+            write_mode=mode,
+            destination_create=True,
+        )
+
+    check(locator)
+    with pytest.raises(ValueError, match="write mode"):
+        check(locator, "append")
+    with pytest.raises(ValueError, match="destination differs"):
+        check(locator.model_copy(update={"table": "dm_diag_other"}))
 
 
-def test_application_postgres_endpoint_is_excluded() -> None:
-    settings = Settings(  # pyright: ignore[reportCallIssue]
-        _env_file=None,  # pyright: ignore[reportCallIssue]
-        database_url="postgresql+psycopg://app:secret@db.example.gov:5432/data_mover",
+def test_application_postgres_endpoint_is_excluded(access_app, make_user) -> None:
+    user = make_user("scratch@example.gov", roles=("administrator",))
+    credentials = _postgres_credentials()
+    approval = _postgres_approval(credentials)
+    settings = _settings_for_approval(
+        approval, database_url="postgresql+psycopg://app@SCRATCH-db.example.gov:5432/diagnostics"
     )
-    assert _application_database_fingerprint(settings) is not None
+    with SessionLocal() as db, pytest.raises(ValueError, match="application database"):
+        create_scratch_preview(
+            db,
+            user_id=user.id,
+            settings=settings,
+            approval_id=approval.approval_id,
+            submission_key=str(uuid.uuid4()),
+            scenario_id="csv-smoke-v1",
+            destination_credentials=credentials,
+            destination_secret_id="secret",
+            destination_revision="revision",
+            source_provider="csv",
+            source_locator={"fixture_id": "ld3-synthetic-v1", "version": "1"},
+        )
 
 
 def test_preflight_requires_provider_specific_positive_evidence() -> None:
@@ -411,6 +444,24 @@ def test_scratch_manifest_and_endpoint_fingerprints_are_strict() -> None:
     with pytest.raises(ValueError, match="does not expose"):
         endpoint_fingerprint("databricks", {"workspace_url": "not a workspace"})
 
+    preview = LiveDiagnosticPreview(
+        provider="postgres",
+        bindings_json=json.dumps(
+            {"endpoint_fingerprint": approval.endpoint_fingerprint, "source_provider": "csv"}
+        ),
+    )
+    validate_preview_credentials(
+        preview, destination_credentials={**credentials, "password": "rotated"}
+    )
+    with pytest.raises(ValueError, match="destination connection"):
+        validate_preview_credentials(
+            preview, destination_credentials={**credentials, "database": "other"}
+        )
+
+
+def test_scratch_approvals_reject_invalid_or_duplicate_manifests() -> None:
+    approval = _postgres_approval(_postgres_credentials())
+    settings = _settings_for_approval(approval)
     settings.diagnostic_scratch_approvals = "{}"
     assert scratch_approvals(settings) == []
     settings.diagnostic_scratch_approvals = json.dumps(
