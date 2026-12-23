@@ -23,7 +23,7 @@ from app.models import (
     User,
     utcnow,
 )
-from app.services.diagnostic_guards import SmokeSettlementLeaseLost
+from app.services.diagnostic_guards import DiagnosticCleanupUnavailable, SmokeSettlementLeaseLost
 from app.services.diagnostic_reports import safe_http_status, safe_sqlstate
 from app.services.diagnostic_scratch import (
     cleanup_tracked_resource,
@@ -355,7 +355,7 @@ def settle_smoke(
                 expected_approval_digest=preview.approval_digest,
                 settlement_guard=guard,
             )
-    except SmokeSettlementLeaseLost:
+    except (DiagnosticCleanupUnavailable, SmokeSettlementLeaseLost):
         db.rollback()
         raise
     except Exception as exc:

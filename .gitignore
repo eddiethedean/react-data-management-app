@@ -16,6 +16,7 @@ transfer_code/cred.py
 docs/archive/transfer_code/cred.py
 *.db
 *.sqlite3
+.*.diagnostic-cleanup-*.lock
 *.egg-info/
 dist/
 build/

@@ -124,7 +124,10 @@ python -m app confirm-diagnostic-cleanup --resource-id "$RESOURCE_ID" --cleanup-
 ```
 
 The command records the confirmation and releases that resource's hold in the application
-database. Provider-side cleanup is a separate step. The audit entry
+database. It rejects confirmation while an automatic cleanup attempt holds the resource lock.
+If an attempt was interrupted and the lock was released, the resource can still show
+`cleaning`. After verifying its provider state and completing any required cleanup, run the
+same confirmation command. The audit entry
 `diagnostic.resource.cleanup_confirmed` includes the diagnostic suite and resource IDs, owner,
 previous state, and the operator's effective OS account and UID.
 

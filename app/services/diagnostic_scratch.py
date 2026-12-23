@@ -36,6 +36,11 @@ from app.domain.locators import (
     databricks_workspace_id,
 )
 from app.models import LiveDiagnosticPreview
+from app.services.diagnostic_guards import (
+    DiagnosticCleanupUnavailable,
+    SmokeSettlementLeaseLost,
+    diagnostic_cleanup_lock,
+)
 
 
 def _now():
@@ -818,6 +823,40 @@ def cleanup_tracked_resource(
     settlement_guard: Callable[[bool], None] | None = None,
 ):
     """Run a provider's identity-conditional cleanup under current authorization."""
+    with diagnostic_cleanup_lock(db, resource_id, automatic=True) as require_lock:
+
+        def fence(lock: bool = False) -> None:
+            if settlement_guard is not None:
+                settlement_guard(lock)
+            require_lock()
+
+        return _cleanup_tracked_resource(
+            db,
+            resource_id=resource_id,
+            user_id=user_id,
+            settings=settings,
+            destination_credentials=destination_credentials,
+            destination_secret_id=destination_secret_id,
+            destination_revision=destination_revision,
+            expected_approval_digest=expected_approval_digest,
+            fence=fence,
+            settling_suite=settlement_guard is not None,
+        )
+
+
+def _cleanup_tracked_resource(
+    db: Session,
+    *,
+    resource_id: str,
+    user_id: str,
+    settings: Settings,
+    destination_credentials: dict[str, str],
+    destination_secret_id: str,
+    destination_revision: str,
+    expected_approval_digest: str,
+    fence: Callable[[bool], None],
+    settling_suite: bool,
+):
     from sqlalchemy import select
 
     from app.connectors.base import DiagnosticScratchCleaner
@@ -829,13 +868,8 @@ def cleanup_tracked_resource(
         User,
         UserSecret,
     )
-    from app.services.diagnostic_guards import SmokeSettlementLeaseLost
 
-    def fence(lock: bool = False) -> None:
-        if settlement_guard is not None:
-            settlement_guard(lock)
-
-    fence()
+    fence(False)
 
     resource = db.scalar(
         select(LiveDiagnosticResource)
@@ -848,7 +882,7 @@ def cleanup_tracked_resource(
     if (
         resource.check_key == "diagnostic.transfer.csv_postgres_smoke"
         or resource.check_key.startswith("matrix.")
-    ) and settlement_guard is None:
+    ) and not settling_suite:
         suite = db.get(LiveDiagnosticRun, resource.run_id)
         if suite is not None and suite.status in {"queued", "running", "waiting_child"}:
             raise ValueError("Wait until the smoke diagnostic finishes before requesting cleanup.")
@@ -941,7 +975,7 @@ def cleanup_tracked_resource(
         validate_preview_credentials(
             current_preview, destination_credentials=destination_credentials
         )
-        fence()
+        fence(False)
         observed_identity = cleaner.identify_diagnostic_target(destination_credentials, locator)
         fence(True)
         if observed_identity is None:
@@ -969,13 +1003,13 @@ def cleanup_tracked_resource(
         validate_preview_credentials(
             current_preview, destination_credentials=destination_credentials
         )
-        fence()
+        fence(False)
         deleted = cleaner.delete_diagnostic_target(
             destination_credentials,
             locator,
             expected_identity=resource.remote_identity,
         )
-        fence()
+        fence(False)
         after_identity = cleaner.identify_diagnostic_target(destination_credentials, locator)
         fence(True)
         if deleted is not True or after_identity is not None:
@@ -984,7 +1018,7 @@ def cleanup_tracked_resource(
         else:
             resource.state = "removed"
             resource.cleanup_status = "removed"
-    except SmokeSettlementLeaseLost:
+    except (DiagnosticCleanupUnavailable, SmokeSettlementLeaseLost):
         db.rollback()
         raise
     except Exception:

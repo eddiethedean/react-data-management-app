@@ -52,8 +52,10 @@ from app.services.catalogs import UserCatalog
 from app.services.databricks_publication import databricks_target_key
 from app.services.diagnostic_guards import (
     DiagnosticAdministratorUnavailable,
+    DiagnosticCleanupUnavailable,
     DiagnosticCredentialsStale,
     SmokeSettlementLeaseLost,
+    diagnostic_cleanup_lock,
 )
 from app.services.diagnostic_reports import (
     REPORT_CODES,
@@ -1778,7 +1780,7 @@ def reconcile_diagnostic_children(db: Session, settings: Settings | None = None)
                             # All phase writes are committed inside their fences; release
                             # any read/row locks before joining the heartbeat thread.
                             db.rollback()
-                except SmokeSettlementLeaseLost:
+                except (DiagnosticCleanupUnavailable, SmokeSettlementLeaseLost):
                     db.rollback()
                     continue
                 db.refresh(run)
@@ -1947,13 +1949,24 @@ def resolve_diagnostic_resource(
     db: Session, *, resource_id: str, user_id: str
 ) -> LiveDiagnosticResource:
     """Clear a target hold after its owner reconciles the provider resource."""
-    resource, _, previous_state = _confirm_diagnostic_cleanup(
-        db, resource_id=resource_id, user_id=user_id
-    )
-    if previous_state is not None:
-        db.commit()
-        db.refresh(resource)
-    return resource
+    # Check visibility before revealing whether this resource is locked.
+    if (
+        db.scalar(
+            select(LiveDiagnosticResource.id)
+            .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
+            .where(LiveDiagnosticResource.id == resource_id, LiveDiagnosticRun.user_id == user_id)
+        )
+        is None
+    ):
+        raise LookupError("Diagnostic resource not found.")
+    with diagnostic_cleanup_lock(db, resource_id):
+        resource, _, previous_state = _confirm_diagnostic_cleanup(
+            db, resource_id=resource_id, user_id=user_id
+        )
+        if previous_state is not None:
+            db.commit()
+            db.refresh(resource)
+        return resource
 
 
 def confirm_diagnostic_cleanup_as_operator(
@@ -1962,28 +1975,29 @@ def confirm_diagnostic_cleanup_as_operator(
     """Record manual scratch cleanup confirmation from the deployment CLI."""
     from app.services.audit import record_event
 
-    resource, suite, previous_state = _confirm_diagnostic_cleanup(
-        db, resource_id=resource_id, user_id=None
-    )
-    if previous_state is None:
-        return False
-    record_event(
-        db,
-        "diagnostic.resource.cleanup_confirmed",
-        target=suite.user,
-        detail={
-            "run_id": suite.id,
-            "resource_id": resource.id,
-            "check_key": resource.check_key,
-            "provider": resource.provider,
-            "previous_state": previous_state,
-            "source": "operator_command",
-            "cleanup_confirmed": True,
-            "operator_uid": operator_uid,
-            "operator_account": operator_account,
-        },
-    )
-    db.commit()
+    with diagnostic_cleanup_lock(db, resource_id):
+        resource, suite, previous_state = _confirm_diagnostic_cleanup(
+            db, resource_id=resource_id, user_id=None
+        )
+        if previous_state is None:
+            return False
+        record_event(
+            db,
+            "diagnostic.resource.cleanup_confirmed",
+            target=suite.user,
+            detail={
+                "run_id": suite.id,
+                "resource_id": resource.id,
+                "check_key": resource.check_key,
+                "provider": resource.provider,
+                "previous_state": previous_state,
+                "source": "operator_command",
+                "cleanup_confirmed": True,
+                "operator_uid": operator_uid,
+                "operator_account": operator_account,
+            },
+        )
+        db.commit()
     return True
 
 
