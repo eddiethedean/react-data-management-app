@@ -335,8 +335,11 @@ It runs Ruff lint and format checks, basedpyright, documentation path/section-an
 the React build, Databricks test-tool setup, application
 pytest with xdist and 80% aggregate coverage, the critical-module and branch floors from
 [`scripts/check_test_coverage.py`](../scripts/check_test_coverage.py), dependency-isolated demo-app
-tests, and two desktop Chromium workflows. CI exercises Python 3.11, 3.12 and 3.13; it builds
-the bundled React assets. See the [workflow](../.github/workflows/ci.yml).
+tests, and the desktop Chromium suite. For each of Python 3.11, 3.12 and 3.13, CI runs
+`make check-app` (application coverage and demo tests) alongside `make check-browser`
+(static checks and Chromium). Both jobs build the React assets. Each Chromium worker seeds a
+database once and gives each test a private copy and server. See the
+[workflow](../.github/workflows/ci.yml).
 
 An additional opt-in local analyzer is `uv run --locked --extra dev make skylos`
 (pinned Skylos analysis with upload disabled). It is separate from the default quality gate.
