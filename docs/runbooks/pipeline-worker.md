@@ -213,8 +213,9 @@ For a diagnostic transfer, wait until the parent suite finishes before recording
 The listing includes the suite ID, check, and outstanding cleanup holds. After recording the
 review, look up the same run ID to see any remaining cleanup holds. Follow the diagnostic
 [cleanup and reconciliation procedure](diagnostics.md#resolve-cleanup-and-reconciliation) to verify
-the scratch resource and complete the separate cleanup confirmation. A new diagnostic run requires
-a fresh accepted preview.
+the scratch resource and complete the separate cleanup confirmation. When the owner is unavailable,
+use the [audited operator cleanup command](diagnostics.md#confirm-manual-cleanup-as-a-deployment-operator).
+A new diagnostic run requires a fresh accepted preview.
 
 ## Logs
 

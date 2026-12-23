@@ -85,6 +85,7 @@ Run `python -m app --help` for commands. The Python package and installed CLI ar
 | Check the database schema | `python -m app schema-status` |
 | List PostgreSQL and Foundry transfers awaiting review | `python -m app list-reconciliation-runs` |
 | Record an inspected destination | `python -m app record-reconciliation --run-id RUN_ID --destination-checked` |
+| Confirm manual diagnostic scratch cleanup | `python -m app confirm-diagnostic-cleanup --resource-id RESOURCE_ID --cleanup-confirmed` |
 | Create an administrator | `python -m app create-admin --email admin@example.gov` |
 | Build and start the local app | `make serve` |
 | Start the seeded demo | `make demo` |

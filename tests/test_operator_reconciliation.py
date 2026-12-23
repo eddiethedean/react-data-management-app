@@ -2,7 +2,10 @@
 
 import json
 import os
+import pwd
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from sqlalchemy import select
@@ -24,6 +27,7 @@ from app.models import (
 )
 from app.services.destination_identity import destination_connection_identity
 from app.services.live_diagnostics import (
+    confirm_diagnostic_cleanup_as_operator,
     diagnostic_resource_identity_for,
     diagnostic_target_identity_for,
     require_diagnostic_target_available,
@@ -42,6 +46,7 @@ from app.services.pipelines import save_pipeline
 from tests.helpers import ADMIN_EMAIL, csrf_headers, web_login
 
 _AUDIT_EVENT = "pipeline.run.reconciliation_reviewed"
+_CLEANUP_AUDIT_EVENT = "diagnostic.resource.cleanup_confirmed"
 
 
 def _run_cli(monkeypatch, *args: str) -> None:
@@ -279,22 +284,6 @@ def test_operator_diagnostic_review_keeps_cleanup_hold_until_separately_resolved
             idempotency_token="operator-review",
             dispatch_state="uncertain",
         )
-        db.add(child)
-        db.commit()
-        suite_id, run_id, child_id = suite.id, run.id, child.id
-        with pytest.raises(ValueError, match="unresolved transfer outcome"):
-            require_destination_reconciled(db, **run_guard)
-
-    capsys.readouterr()
-    with pytest.raises(SystemExit, match="Wait until the diagnostic suite finishes"):
-        _run_cli(monkeypatch, "record-reconciliation", "--run-id", run_id, "--destination-checked")
-    with SessionLocal() as db:
-        run = db.get(PipelineRun, run_id)
-        suite = db.get(LiveDiagnosticRun, suite_id)
-        assert run is not None and run.reconciliation_reviewed_at is None and suite is not None
-        assert db.scalar(select(AuditEvent).where(AuditEvent.event_type == _AUDIT_EVENT)) is None
-        suite.status = "completed_with_failures"
-        suite.active_slot = None
         resource = LiveDiagnosticResource(
             run_id=suite.id,
             check_key="matrix.operator-review",
@@ -305,12 +294,54 @@ def test_operator_diagnostic_review_keeps_cleanup_hold_until_separately_resolved
             state="reconciliation_required",
             cleanup_status="needs_reconciliation",
         )
-        db.add(resource)
+        sibling = LiveDiagnosticResource(
+            run_id=suite.id,
+            check_key="matrix.other-diagnostic",
+            provider=provider,
+            resource_kind="pipeline_destination",
+            resource_intent="unrelated diagnostic destination",
+            resource_identity="other-target-identity",
+            state="reconciliation_required",
+            cleanup_status="needs_reconciliation",
+        )
+        db.add_all([child, resource, sibling])
         db.commit()
-        resource_id = resource.id
+        suite_id, run_id, child_id = suite.id, run.id, child.id
+        resource_id, sibling_id = resource.id, sibling.id
+        with pytest.raises(ValueError, match="unresolved transfer outcome"):
+            require_destination_reconciled(db, **run_guard)
+
+    capsys.readouterr()
+    cleanup = ("confirm-diagnostic-cleanup", "--resource-id", resource_id)
+    with pytest.raises(SystemExit) as missing_attestation:
+        _run_cli(monkeypatch, *cleanup)
+    assert missing_attestation.value.code == 2
+    assert "--cleanup-confirmed" in capsys.readouterr().err
+    with pytest.raises(SystemExit, match="Wait until the diagnostic suite finishes"):
+        _run_cli(monkeypatch, *cleanup, "--cleanup-confirmed")
+    with pytest.raises(SystemExit, match="Wait until the diagnostic suite finishes"):
+        _run_cli(monkeypatch, "record-reconciliation", "--run-id", run_id, "--destination-checked")
+    with SessionLocal() as db:
+        run = db.get(PipelineRun, run_id)
+        suite = db.get(LiveDiagnosticRun, suite_id)
+        assert run is not None and run.reconciliation_reviewed_at is None and suite is not None
+        assert db.scalar(select(AuditEvent).where(AuditEvent.event_type == _AUDIT_EVENT)) is None
+        suite.status = "completed_with_failures"
+        suite.active_slot = None
+        db.commit()
         with pytest.raises(ValueError, match="Review the linked pipeline run"):
             resolve_diagnostic_resource(db, resource_id=resource_id, user_id=owner.id)
         db.rollback()
+
+    with pytest.raises(SystemExit, match="Review the linked pipeline run"):
+        _run_cli(monkeypatch, *cleanup, "--cleanup-confirmed")
+    with SessionLocal() as db:
+        resource = db.get(LiveDiagnosticResource, resource_id)
+        assert resource is not None and resource.state == "reconciliation_required"
+        assert (
+            db.scalar(select(AuditEvent).where(AuditEvent.event_type == _CLEANUP_AUDIT_EVENT))
+            is None
+        )
 
     _run_cli(monkeypatch, "list-reconciliation-runs", "--provider", provider)
     listed = json.loads(capsys.readouterr().out)
@@ -356,15 +387,121 @@ def test_operator_diagnostic_review_keeps_cleanup_hold_until_separately_resolved
         assert details["diagnostic_run"] is True
         assert details["diagnostic_suite_id"] == suite_id
         assert details["diagnostic_check_key"] == "matrix.operator-review.seed"
-        # A separate cleanup confirmation still requires the diagnostic owner.
+        # The browser path still requires the diagnostic owner.
         with pytest.raises(LookupError, match="Diagnostic resource not found"):
             resolve_diagnostic_resource(db, resource_id=resource_id, user_id=other.id)
-        resolved = resolve_diagnostic_resource(db, resource_id=resource_id, user_id=owner.id)
-        assert resolved.state == "resolved"
-        assert child.dispatch_state == "resolved"
+
+    _run_cli(monkeypatch, *cleanup, "--cleanup-confirmed")
+    assert "Hold released" in capsys.readouterr().out
+    _run_cli(monkeypatch, *cleanup, "--cleanup-confirmed")
+    assert "No cleanup hold is pending" in capsys.readouterr().out
+    with SessionLocal() as db:
+        resource = db.get(LiveDiagnosticResource, resource_id)
+        sibling = db.get(LiveDiagnosticResource, sibling_id)
+        child = db.get(LiveDiagnosticChild, child_id)
+        assert resource is not None and resource.state == "resolved"
+        assert resource.cleanup_status == "removed"
+        assert child is not None and child.dispatch_state == "resolved"
+        assert sibling is not None and sibling.state == "reconciliation_required"
         require_diagnostic_target_available(db, **resource_guard)
+        audit = db.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == _CLEANUP_AUDIT_EVENT)
+        ).one()
+        assert audit.actor_user_id is None and audit.target_user_id == owner.id
+        try:
+            operator_account = pwd.getpwuid(os.geteuid()).pw_name
+        except KeyError:
+            operator_account = None
+        assert json.loads(audit.detail) == {
+            "run_id": suite_id,
+            "resource_id": resource_id,
+            "check_key": "matrix.operator-review",
+            "provider": provider,
+            "previous_state": "reconciliation_required",
+            "source": "operator_command",
+            "cleanup_confirmed": True,
+            "operator_uid": os.geteuid(),
+            "operator_account": operator_account,
+            "user_id": owner.id,
+        }
     _run_cli(monkeypatch, "list-reconciliation-runs", "--run-id", run_id)
     assert json.loads(capsys.readouterr().out) == []
+
+
+def test_operator_cleanup_waits_for_a_transfer_even_if_child_link_was_not_recorded(
+    access_app, make_user
+) -> None:
+    user = make_user("unlinked-cleanup@example.gov")
+    with SessionLocal() as db:
+        suite = LiveDiagnosticRun(user_id=user.id, status="completed_with_failures")
+        db.add(suite)
+        db.flush()
+        child = LiveDiagnosticChild(
+            user_id=user.id,
+            run_id=suite.id,
+            check_key="matrix.interrupted.seed",
+            idempotency_token="cleanup-unlinked",
+            dispatch_state="uncertain",
+        )
+        run = PipelineRun(
+            user_id=user.id,
+            idempotency_token=child.idempotency_token,
+            definition_snapshot_json="{}",
+            status="loading",
+        )
+        resource = LiveDiagnosticResource(
+            run_id=suite.id,
+            provider="postgres",
+            check_key="matrix.interrupted",
+            resource_kind="pipeline_destination",
+            resource_intent="diagnostic destination write",
+            state="reconciliation_required",
+        )
+        db.add_all([child, run, resource])
+        db.commit()
+        with pytest.raises(ValueError, match="Wait until the linked pipeline run finishes"):
+            confirm_diagnostic_cleanup_as_operator(
+                db, resource_id=resource.id, operator_uid=123, operator_account="operator"
+            )
+        assert resource.state == "reconciliation_required"
+        assert child.dispatch_state == "uncertain"
+
+
+def test_concurrent_operator_cleanup_records_one_audit_entry(access_app, make_user) -> None:
+    owner = make_user("concurrent-cleanup@example.gov")
+    with SessionLocal() as db:
+        suite = LiveDiagnosticRun(user_id=owner.id, status="completed_with_failures")
+        db.add(suite)
+        db.flush()
+        resource = LiveDiagnosticResource(
+            run_id=suite.id,
+            provider="postgres",
+            check_key="matrix.concurrent-cleanup",
+            resource_kind="pipeline_destination",
+            resource_intent="diagnostic destination write",
+            state="manual_cleanup",
+        )
+        db.add(resource)
+        db.commit()
+        resource_id = resource.id
+
+    ready = Barrier(2)
+
+    def confirm(uid: int) -> bool:
+        with SessionLocal() as db:
+            ready.wait()
+            return confirm_diagnostic_cleanup_as_operator(
+                db, resource_id=resource_id, operator_uid=uid, operator_account=None
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert sorted(executor.map(confirm, (123, 456))) == [False, True]
+    with SessionLocal() as db:
+        audit = db.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == _CLEANUP_AUDIT_EVENT)
+        ).one()
+        assert audit.target_user_id == owner.id
+        assert json.loads(audit.detail)["operator_uid"] in {123, 456}
 
 
 def test_operator_can_review_a_diagnostic_run_after_its_suite_was_pruned(
