@@ -1,7 +1,8 @@
 # Prefer the repository virtualenv when one exists.
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python)
+PYTEST_WORKERS ?= auto
 
-.PHONY: check format format-check lint typecheck test test-file docs-check skylos demo demo-check browser-check databricks-tools databricks-check databricks-docker-test migrate install serve frontend-build frontend-dev create-admin schema-status workbench-up workbench-down workbench-test workbench-logs connect-smoke
+.PHONY: check check-app check-browser format format-check lint typecheck test test-file docs-check skylos demo demo-check browser-check databricks-tools databricks-check databricks-docker-test migrate install serve frontend-build frontend-dev create-admin schema-status workbench-up workbench-down workbench-test workbench-logs connect-smoke
 
 install:
 	uv sync --locked --extra dev
@@ -47,7 +48,7 @@ typecheck:
 	$(PYTHON) -m basedpyright
 
 test: databricks-tools
-	DATABRICKS_TEST_TOOLS_REQUIRED=1 $(PYTHON) -m pytest -n auto --cov=app --cov-report=term-missing --cov-report=json:test-results/coverage.json --cov-fail-under=$(COV_FAIL_UNDER)
+	DATABRICKS_TEST_TOOLS_REQUIRED=1 $(PYTHON) -m pytest -n $(PYTEST_WORKERS) --cov=app --cov-report=term-missing --cov-report=json:test-results/coverage.json --cov-fail-under=$(COV_FAIL_UNDER)
 	$(PYTHON) scripts/check_test_coverage.py test-results/coverage.json
 
 test-file:
@@ -61,9 +62,13 @@ docs-check:
 skylos:
 	uvx --from skylos==5.8.0 skylos . -a --no-upload
 
-check: frontend-build lint format-check typecheck docs-check
+check: check-browser check-app
+
+check-app: frontend-build
 	$(MAKE) test
 	$(MAKE) demo-check
+
+check-browser: frontend-build lint format-check typecheck docs-check
 	$(MAKE) browser-check
 
 browser-check:

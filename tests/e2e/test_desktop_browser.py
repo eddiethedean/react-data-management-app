@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from pathlib import Path
+from shutil import copyfile
 from urllib.parse import parse_qs, urlparse
 
 import httpx2
@@ -26,12 +28,31 @@ from tests.test_integration_system import (
 pytestmark = pytest.mark.desktop_browser
 
 
+@pytest.fixture(scope="session")
+def demo_database_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Seed once per worker. The CLI processes exit before tests copy the database."""
+    template = tmp_path_factory.mktemp("browser-template")
+    env = _system_environment(template, _free_port())
+    env["ADMIN_BOOTSTRAP_PASSWORD"] = SYSTEM_PASSWORD
+    _run_cli(env, "migrate")
+    _run_cli(
+        env,
+        "create-admin",
+        "--email",
+        "admin@example.gov",
+        "--password-env",
+        "ADMIN_BOOTSTRAP_PASSWORD",
+    )
+    _run_cli(env, "seed-demo-connections", "--email", "admin@example.gov")
+    return template / "system.db"
+
+
 @pytest.fixture()
-def demo_server(tmp_path):
+def demo_server(tmp_path, demo_database_template):
+    copyfile(demo_database_template, tmp_path / "system.db")
     port = _free_port()
     base = f"http://127.0.0.1:{port}"
     env = _system_environment(tmp_path, port)
-    env["ADMIN_BOOTSTRAP_PASSWORD"] = SYSTEM_PASSWORD
     env["PIPELINE_BACKGROUND_POLL_SECONDS"] = "0.5"
     env["PIPELINE_SPOOL_ROOT"] = str(tmp_path / "spool")
     from app.services.demo import DEMO_CONNECTION_CREDENTIALS
@@ -53,16 +74,6 @@ def demo_server(tmp_path):
         ]
     )
     (tmp_path / "spool").mkdir()
-    _run_cli(env, "migrate")
-    _run_cli(
-        env,
-        "create-admin",
-        "--email",
-        "admin@example.gov",
-        "--password-env",
-        "ADMIN_BOOTSTRAP_PASSWORD",
-    )
-    _run_cli(env, "seed-demo-connections", "--email", "admin@example.gov")
     log_path = tmp_path / "server.log"
     with log_path.open("w") as log:
         server = subprocess.Popen(
