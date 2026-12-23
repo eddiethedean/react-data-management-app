@@ -49,9 +49,11 @@ from app.services.pipeline_state import (
     STAGE_FOR_STATUS,
     TERMINAL_STATUSES,
     WORKER_OWNED_STATUSES,
+    ActiveRunError,
     PipelineRunStateMachine,
     RunConflictError,
 )
+from app.services.pipelines import pipelines_with_active_runs
 from app.services.submission_admission import require_new_submission
 
 _STATE_MACHINE = PipelineRunStateMachine()
@@ -67,6 +69,7 @@ __all__ = [
     "STAGE_FOR_STATUS",
     "TERMINAL_STATUSES",
     "WORKER_OWNED_STATUSES",
+    "ActiveRunError",
     "RunConflictError",
     "enqueue_run",
     "janitor",
@@ -189,6 +192,7 @@ def enqueue_run_result(
     route_policy: Callable[[str, str], bool] | None = None,
     writer_policy: Callable[[str], bool] | None = None,
     browser_submission: bool = False,
+    allow_concurrent: bool = True,
 ) -> EnqueuedRun:
     # For diagnostic dispatches, lock suite -> child -> definition. Cancellation
     # locks the suite row too, so enqueue either commits before cancellation (and
@@ -337,6 +341,10 @@ def enqueue_run_result(
             )
     if diagnostic_child is None:
         require_new_submission(db)
+    # The pipeline row lock (PostgreSQL) and the writer reservation taken just above
+    # (SQLite) make a second submission wait here until the first one commits.
+    if not allow_concurrent and pipelines_with_active_runs(db, [locked_pipeline.id]):
+        raise ActiveRunError()
     from app.services.live_diagnostics import (
         diagnostic_resource_identity,
         diagnostic_target_identity,

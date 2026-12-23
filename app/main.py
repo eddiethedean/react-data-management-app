@@ -45,6 +45,7 @@ from app.operational_errors import collect_operational_errors, persist_operation
 from app.scheduled_events import midnight_event_scheduler
 from app.schema import assert_schema_current
 from app.services.auth import ensure_default_roles
+from app.services.pipeline_state import ActiveRunError
 from app.services.secrets import ConnectionNotConfiguredError
 from app.services.submission_admission import SubmissionsPaused
 from app.ui.react_shell import MountedStaticFiles, react_shell_response, should_serve_react
@@ -842,13 +843,14 @@ def _request_error(
     status_code: int,
     headers: Mapping[str, str] | None = None,
     reference_id: str | None = None,
+    code: str | None = None,
 ) -> Response:
     reference_id = reference_id or getattr(request.state, "support_reference", "")
     if _browser_request(request):
         text_body = f"{message} Reference: {reference_id}." if reference_id else message
         return PlainTextResponse(text_body, status_code=status_code, headers=headers)
     return JSONResponse(
-        {"detail": message, "reference_id": reference_id},
+        {"detail": message, "reference_id": reference_id} | ({"code": code} if code else {}),
         status_code=status_code,
         headers=headers,
     )
@@ -886,6 +888,14 @@ async def friendly_http_errors(request: Request, exc: StarletteHTTPException) ->
 
 async def submissions_paused_error(request: Request, exc: SubmissionsPaused) -> Response:
     return await friendly_http_errors(request, HTTPException(status_code=409, detail=str(exc)))
+
+
+async def active_run_error(request: Request, exc: ActiveRunError) -> Response:
+    request.state.operational_error_facts = {
+        "exception_type": type(exc).__name__,
+        "error_code": exc.code,
+    }
+    return _request_error(request, str(exc), status_code=409, code=exc.code)
 
 
 async def connection_not_configured_error(
@@ -1016,6 +1026,7 @@ def _build_app(configuration: Settings, app_lifespan) -> FastAPI:
     instance.middleware("http")(security_and_session_middleware)
     instance.add_exception_handler(StarletteHTTPException, cast(Any, friendly_http_errors))
     instance.add_exception_handler(SubmissionsPaused, cast(Any, submissions_paused_error))
+    instance.add_exception_handler(ActiveRunError, cast(Any, active_run_error))
     instance.add_exception_handler(
         ConnectionNotConfiguredError, cast(Any, connection_not_configured_error)
     )
