@@ -450,6 +450,97 @@ def test_react_swap_requires_choosing_an_eligible_destination(demo_server) -> No
         assert pipeline["destination_object"] == "chosen_target.snappy.parquet"
 
 
+def test_react_swap_clears_a_source_missing_from_the_catalog(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        base_api = f"{demo_server}/api/ui/v1"
+        headers = {"X-CSRF-Token": page.request.get(f"{base_api}/session").json()["csrf_token"]}
+        namespaces = page.request.get(f"{base_api}/catalog/mss/namespaces").json()["items"]
+        created = page.request.post(
+            f"{base_api}/pipelines",
+            headers=headers,
+            data={
+                "name": "Missing source",
+                "source_provider": "mss",
+                "source_namespace": namespaces[0]["name"],
+                "source_object": "missing.parquet",
+                "destination_provider": "postgres",
+                "destination_namespace": "public",
+                "destination_object": "asset_inventory",
+                "write_mode": "append",
+            },
+        )
+        assert created.ok, created.text()
+        page.reload()
+        page.get_by_role("row").filter(has_text="Missing source").get_by_role(
+            "button", name="Edit"
+        ).click()
+        source, destination = page.locator(".route-card").all()
+        page.get_by_role("button", name="Swap source and destination").click()
+        source.get_by_role("button", name="Review source schema").click()
+        expect(source.get_by_role("button", name="Review source again")).to_be_visible()
+        save = page.get_by_role("button", name="Save pipeline")
+        target = destination.get_by_role("combobox", name="File")
+        expect(target).to_have_value("")
+        expect(save).to_be_disabled()
+
+        target.select_option("mission_orders.parquet")
+        with page.expect_response(
+            lambda response: (
+                response.url == f"{base_api}/pipelines" and response.request.method == "POST"
+            )
+        ) as saved:
+            save.click()
+        assert saved.value.ok, saved.value.text()
+        assert saved.value.json()["pipeline"]["destination_object"] == "mission_orders.parquet"
+
+
+@pytest.mark.parametrize("file_name", ["Orders.PARQUET", "archive/orders.parquet"])
+def test_react_foundry_file_the_server_would_rename_is_not_a_destination(
+    demo_server, file_name: str
+) -> None:
+    def add_file(route: Route) -> None:
+        response = route.fetch()
+        body = response.json()
+        example = next(item for item in body["items"] if item["name"] == "mission_orders.parquet")
+        locator = {**example["locator"], "file_paths": [file_name]}
+        body["items"].append(
+            {**example, "name": file_name, "display_name": file_name, "locator": locator}
+        )
+        route.fulfill(response=response, json=body)
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.route("**/api/ui/v1/catalog/mss/objects?*", add_file)
+        page.get_by_role("button", name="New pipeline").click()
+        page.get_by_label("Pipeline name").fill("Foundry file name")
+        source, destination = page.locator(".route-card").all()
+        _pick_object(
+            source,
+            "mss",
+            "Load Dataset",
+            ("Dataset", "File"),
+            ({"index": 1}, {"value": file_name}),
+        )
+        _pick_object(
+            destination,
+            "postgres",
+            "Load Schema",
+            ("Schema", "Table"),
+            ({"value": "public"}, {"value": "asset_inventory"}),
+        )
+        page.get_by_role("button", name="Swap source and destination").click()
+        source.get_by_role("button", name="Review source schema").click()
+        expect(source.get_by_role("button", name="Review source again")).to_be_visible()
+        target = destination.get_by_role("combobox", name="File")
+        expect(target).to_have_value("")
+        expect(target.locator('option[value="mission_orders.parquet"]')).to_have_count(1)
+        expect(target.locator(f'option[value="{file_name}"]')).to_have_count(0)
+        expect(page.get_by_role("button", name="Save pipeline")).to_be_disabled()
+
+
 def test_react_first_dataset_makes_an_untested_provider_a_source(demo_server) -> None:
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(viewport={"width": 1440, "height": 1000})

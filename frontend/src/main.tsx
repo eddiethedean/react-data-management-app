@@ -288,8 +288,10 @@ function providerReady(provider: any, side: RouteSide) {
   return side === 'destination' && provider.dataset_creation && provider.connection_status === 'untested';
 }
 
+// Matches FoundryUploadLocator: the server renames or rejects any other existing file.
 function canBeDestination(provider: string, object: string) {
-  return !['mss', 'mcscop'].includes(provider) || String(object).toLowerCase().endsWith('.parquet');
+  return !['mss', 'mcscop'].includes(provider)
+    || (/^[A-Za-z0-9._-]{1,240}$/.test(object) && object.endsWith('.parquet') && !object.includes('..'));
 }
 
 function writeModesFor(provider: any, object: string): string[] {
@@ -824,11 +826,13 @@ function PipelinePage() {
     if (!canSwap) return;
     invalidateSelection('source');
     invalidateSelection('destination');
-    // Saved destinations use write locators, so take the new source from the catalog.
+    // Saved locators can be stale or write-only, so take both ends from the loaded catalog.
     const source = destinationObjects.find(item => item.name === draft.destination_object);
-    const target = canBeDestination(draft.source_provider, draft.source_object) ? draft.source_object : '';
-    const nextModes = writeModesFor(swappedDestination, target);
+    // A saved source may be gone, and the picker could not show it as the target.
+    const target = sourceObjects.find(item => item.name === draft.source_object && canBeDestination(draft.source_provider, item.name));
+    const nextModes = writeModesFor(swappedDestination, target?.name || '');
     const sourceBranch = source ? draft.destination_branch : '';
+    const targetBranch = target ? draft.source_branch : '';
     setDraft((prev: any) => ({
       ...prev, ...emptySourceSelection, ...emptyDestinationKeys,
       write_mode: nextModes.includes(prev.write_mode) ? prev.write_mode : nextModes[0],
@@ -836,8 +840,8 @@ function PipelinePage() {
       source_object: source?.name || '', source_branch: sourceBranch,
       source_locator: source?.locator && sourceBranch ? { ...source.locator, branch: sourceBranch } : source?.locator || null,
       destination_provider: prev.source_provider, destination_namespace: prev.source_namespace,
-      destination_object: target, destination_locator: target ? prev.source_locator : null,
-      destination_branch: prev.source_branch, destination_table_new: '',
+      destination_object: target?.name || '', destination_branch: targetBranch, destination_table_new: '',
+      destination_locator: target?.locator && targetBranch ? { ...target.locator, branch: targetBranch } : target?.locator || null,
     }));
     setSourceNamespaces(destinationNamespaces); setSourceObjects(destinationObjects); setDestinationNamespaces(sourceNamespaces); setDestinationObjects(sourceObjects);
   }
