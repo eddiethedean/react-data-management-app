@@ -239,3 +239,7 @@
 .diagnostic-focus-heading { scroll-margin-top: 92px; }
 .diagnostic-skipped { margin: 16px 0; color: var(--muted); font-size: .8rem; }
 .diagnostic-skipped > summary { cursor: pointer; font-weight: 650; }
+
+.save-feedback { scroll-margin-block: 92px 24px; }
+.save-feedback:focus { outline: none; }
+.save-feedback .notice { margin-bottom: 0; }

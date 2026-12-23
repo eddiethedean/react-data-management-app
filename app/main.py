@@ -45,6 +45,7 @@ from app.operational_errors import collect_operational_errors, persist_operation
 from app.scheduled_events import midnight_event_scheduler
 from app.schema import assert_schema_current
 from app.services.auth import ensure_default_roles
+from app.services.secrets import ConnectionNotConfiguredError
 from app.services.submission_admission import SubmissionsPaused
 from app.ui.react_shell import MountedStaticFiles, react_shell_response, should_serve_react
 
@@ -880,6 +881,19 @@ async def submissions_paused_error(request: Request, exc: SubmissionsPaused) -> 
     return await friendly_http_errors(request, HTTPException(status_code=409, detail=str(exc)))
 
 
+async def connection_not_configured_error(
+    request: Request, exc: ConnectionNotConfiguredError
+) -> Response:
+    del exc
+    return await friendly_http_errors(
+        request,
+        HTTPException(
+            status_code=409,
+            detail="This connection is not set up. Add its credentials in Connections, then try again.",
+        ),
+    )
+
+
 async def friendly_validation_errors(request: Request, exc: RequestValidationError):
     errors = exc.errors()
     # These are Pydantic error codes, never the submitted input or raw message.
@@ -995,6 +1009,9 @@ def _build_app(configuration: Settings, app_lifespan) -> FastAPI:
     instance.middleware("http")(security_and_session_middleware)
     instance.add_exception_handler(StarletteHTTPException, cast(Any, friendly_http_errors))
     instance.add_exception_handler(SubmissionsPaused, cast(Any, submissions_paused_error))
+    instance.add_exception_handler(
+        ConnectionNotConfiguredError, cast(Any, connection_not_configured_error)
+    )
     instance.add_exception_handler(RequestValidationError, cast(Any, friendly_validation_errors))
     instance.add_exception_handler(Exception, cast(Any, friendly_unexpected_errors))
     instance.add_middleware(RuntimeOwnershipMiddleware)

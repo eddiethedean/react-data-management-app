@@ -20,7 +20,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field, StringConstraints, TypeAdapter
+from pydantic import BaseModel, Field, StringConstraints, TypeAdapter, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -907,6 +907,25 @@ def _run_dto(
     }
 
 
+def _operation_error_detail(exc: Exception) -> str:
+    """Return a readable message without Pydantic's input echo or documentation links."""
+    if isinstance(exc, ConnectorError):
+        return exc.summary
+    if isinstance(exc, ValidationError):
+        messages = []
+        for error in exc.errors(include_url=False, include_input=False):
+            cause = error.get("ctx", {}).get("error")
+            field = str(error["loc"][-1]).replace("_", " ") if error["loc"] else ""
+            if isinstance(cause, ValueError):
+                messages.append(str(cause))
+            elif field:
+                messages.append(f"{field[:1].upper()}{field[1:]}: {error['msg']}.")
+            else:
+                messages.append(f"{error['msg']}.")
+        return " ".join(dict.fromkeys(messages))
+    return str(exc)
+
+
 def _connection_dto(db: Session, user: User, settings) -> list[dict[str, Any]]:
     result = []
     for specification, secret in list_user_secrets(db, user, settings):
@@ -1691,7 +1710,7 @@ async def create_foundry_dataset_api(
             ),
         )
     except (ConnectorError, ValueError) as exc:
-        detail = exc.summary if isinstance(exc, ConnectorError) else str(exc)
+        detail = _operation_error_detail(exc)
         raise HTTPException(status_code=422, detail=detail) from exc
     return {
         "id": created.id,
@@ -1704,7 +1723,11 @@ async def create_foundry_dataset_api(
 
 
 @router.get("/providers")
-def providers(settings: SettingsDep):
+def providers(auth: Auth, db: DbSession, settings: SettingsDep):
+    connection_statuses = {
+        specification.name: secret.validation_status if secret else "not_configured"
+        for specification, secret in list_user_secrets(db, auth.user, settings)
+    }
     values = []
     for spec in provider_specifications():
         caps = spec.capabilities
@@ -1723,6 +1746,9 @@ def providers(settings: SettingsDep):
                 "schema_inspection": caps.schema_inspection,
                 "dataset_creation": caps.dataset_creation,
                 "limitations": list(caps.limitations),
+                "connection_status": "not_required"
+                if caps.provider == "csv"
+                else connection_statuses.get(caps.provider, "not_configured"),
             }
         )
     return {"items": values}
@@ -2013,7 +2039,7 @@ async def save_pipeline_api(body: PipelineSaveInput, request: Request, auth: Aut
             ),
         )
     except (ConnectorError, ValueError, PermissionError) as exc:
-        detail = exc.summary if isinstance(exc, ConnectorError) else str(exc)
+        detail = _operation_error_detail(exc)
         raise HTTPException(status_code=422, detail=detail) from exc
     saved = db.get(PipelineDefinition, summary.id)
     if saved is None or saved.user_id != auth.user.id:
@@ -2169,7 +2195,7 @@ async def _submit_pipeline_run(
             ) from exc
         if isinstance(exc, RunConflictError):
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        detail = exc.summary if isinstance(exc, ConnectorError) else str(exc)
+        detail = _operation_error_detail(exc)
         raise HTTPException(status_code=409 if parent else 422, detail=detail) from exc
     if result.created:
         schedule_pipeline_run(

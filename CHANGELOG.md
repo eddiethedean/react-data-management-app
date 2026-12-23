@@ -9,6 +9,14 @@
 
 ### Fixed
 
+- Choose a write mode the new destination supports when swapping a pipeline's source and destination.
+  Ask for a destination again if the old source is missing or cannot be written to, and allow a swap
+  only when both connections are ready for their new roles.
+- Offer an existing Foundry file as a destination only if it can be saved under its exact name.
+- Show pipeline save errors beside the Save button, without raw validation output.
+- Mark providers that are not connected in the pipeline form, and explain a missing connection
+  instead of returning a server error.
+- Ask before discarding unsaved pipeline changes.
 - Stop treating ordinary seven- and eight-digit numbers as SSNs, and let a person keep a flagged
   column after reviewing it as not sensitive.
 - Load Databricks staging tables with many rows per statement instead of one request per row.
