@@ -2093,9 +2093,26 @@ def pipeline_run_history(
     )
     if pipeline is None or pipeline.diagnostic_suite_id:
         raise HTTPException(status_code=404, detail="Pipeline not found.")
+    return _run_history_page(db, auth.user.id, pipeline.id, page, limit)
+
+
+@router.get("/history/deleted-pipelines", response_model=PipelineRunHistoryResponse)
+def deleted_pipeline_runs(
+    auth: Auth,
+    db: DbSession,
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=25, ge=1, le=100),
+):
+    # The definition foreign key is cleared on deletion. Diagnostic runs have their own UI.
+    return _run_history_page(db, auth.user.id, None, page, limit)
+
+
+def _run_history_page(
+    db: Session, user_id: str, pipeline_id: str | None, page: int, limit: int
+) -> dict[str, Any]:
     conditions = (
-        PipelineRun.user_id == auth.user.id,
-        PipelineRun.pipeline_definition_id == pipeline.id,
+        PipelineRun.user_id == user_id,
+        PipelineRun.pipeline_definition_id == pipeline_id,
         PipelineRun.is_diagnostic.is_(False),
     )
     total = int(db.scalar(select(func.count()).select_from(PipelineRun).where(*conditions)) or 0)
@@ -2110,8 +2127,16 @@ def pipeline_run_history(
             .limit(limit)
         ).all()
     )
+    items = []
+    for run in runs:
+        item = _run_dto(run, [])
+        if pipeline_id is None:
+            snapshot = _safe_json_object(run.definition_snapshot_json)
+            if snapshot:
+                item["destination_endpoint"] = _run_endpoint(snapshot, "destination", db, user_id)
+        items.append(item)
     return {
-        "items": [_run_dto(run, []) for run in runs],
+        "items": items,
         "page": selected_page,
         "pages": pages,
         "total": total,

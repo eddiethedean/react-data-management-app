@@ -18,6 +18,8 @@ Open the Data Mover URL provided by your organization. Sign in with an approved 
 **Continue with organization sign-in** if your deployment uses it. If registration is available,
 select **Request an account**, follow the email instructions, and wait for an administrator to
 approve your request. If you have an invitation, follow its link to set up your account.
+If the link is incomplete, open the full link in your email. For a missing password reset link,
+request a new one from the sign-in page.
 
 On password sign-in, **Show password** lets you check the value you typed. If the page stays on
 **Loading Data Mover**, enable JavaScript and reload. Contact your deployment administrator if the
@@ -165,7 +167,8 @@ to a shared destination.
 ## Upload and inspect a CSV
 
 Choose **CSV file** in **Source**, select a file, then choose **Review source schema**. The app
-stores the upload for your account. CSV is source-only.
+stores the upload for your account. CSV is source-only. When you edit a saved pipeline, check the
+filename below the file picker. Choose another file only to replace that upload.
 
 Use a UTF-8 `.csv` file up to 5 MiB. Include a header with up to 200 unique, non-empty column
 names and use a consistent column count. Comma, semicolon, tab, and pipe delimiters are supported.
@@ -179,7 +182,9 @@ text. Date, time, timestamp, and numeric conversion rules are in the [pipeline l
 Select **Save pipeline** after reviewing the source and destination. Find the saved pipeline
 under **Your pipelines**. Use **Edit** to change it or **Run** to execute its saved definition.
 Select the pipeline name to see **Recent transfers**. Each run keeps the source and destination
-from its own submission, even after you edit the pipeline.
+from its own submission, even after you edit the pipeline. To find your transfers after deleting
+a pipeline, open **Deleted pipeline runs** below the saved routes and choose **Open** beside a run.
+You can't retry a transfer after its pipeline is deleted.
 
 ## Run a transfer
 
@@ -187,6 +192,10 @@ Select **Run** on the saved pipeline. The **Live transfer** panel shows the sour
 destination, current stage, measured row counts, impact, and recorded events. Open **Run schema
 and row counts** for the source and destination schemas, available counts, and observed changes.
 The verification label explains which evidence the provider supplied.
+
+If live updates are interrupted, the transfer may still be writing. Choose **Refresh transfer**
+to check the same run. Wait for current destination and verification details before submitting
+another transfer.
 
 Use **Request cancellation** while a run is active and watch for the recorded final status.
 If Data Mover offers **Retry with new run**, first review the failure and its destination impact.
@@ -241,7 +250,8 @@ Account events for the signed-in user are also available under **Account**.
 
 ### Run readiness checks
 
-Select **Start readiness suite** in **Diagnostics**. Review the cost notice before starting a
+Select **Start readiness suite** in **Diagnostics**. If a completed suite's support report
+fails to load, choose **Retry report** to fetch it without starting another suite. Review the cost notice before starting a
 suite that can start Databricks compute. For a PostgreSQL scratch transfer, route matrix, resource
 hold, or support report, follow the [diagnostics runbook](runbooks/diagnostics.md).
 

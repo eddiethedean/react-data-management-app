@@ -739,3 +739,43 @@ def test_api_time_budget_cancels_the_blocked_request_and_returns_a_safe_referenc
     body = json.loads(responses[1]["body"])
     assert body["error_code"] == "request_timeout"
     assert body["reference_id"].startswith("ref-")
+
+
+@pytest.mark.parametrize("access_app", ["sqlite", "postgres"], indirect=True)
+def test_deleted_pipeline_history_is_owner_scoped_and_paginated(
+    client: TestClient, api_headers, demo_connections, make_user
+):
+    other = make_user("other@example.gov")
+    pipeline = client.post(
+        f"{API}/pipelines",
+        headers=api_headers,
+        json=_saved_csv_route(client, api_headers, "archive_check"),
+    ).json()["pipeline"]
+    url = f"{API}/pipelines/{pipeline['id']}"
+    archive = f"{API}/history/deleted-pipelines"
+    run = client.post(
+        f"{url}/runs", headers=api_headers, json={"idempotency_key": str(uuid4())}
+    ).json()["run"]
+    assert client.get(archive).json()["total"] == 0
+    assert client.delete(url, headers=api_headers).status_code == 200
+    with SessionLocal() as db:
+        owner = db.scalar(select(User.id).where(User.email == ADMIN_EMAIL))
+        retained = PipelineRun(user_id=owner, definition_snapshot_json="{}", status="cancelled")
+        db.add_all(
+            [
+                retained,
+                PipelineRun(user_id=other.id, definition_snapshot_json="{}"),
+                PipelineRun(user_id=owner, is_diagnostic=True, definition_snapshot_json="{}"),
+            ]
+        )
+        db.flush()
+        retained_id = retained.id
+        db.commit()
+    pages = [client.get(archive, params={"limit": 1, "page": i}).json() for i in (1, 2)]
+    assert [page["page"] for page in pages] == [1, 2]
+    assert all(page["total"] == page["pages"] == 2 for page in pages)
+    rows = {page["items"][0]["id"]: page["items"][0] for page in pages}
+    assert set(rows) == {run["id"], retained_id}
+    assert rows[run["id"]]["destination_endpoint"]["object_label"] == "public.archive_check"
+    assert rows[run["id"]]["pipeline_id"] is None
+    assert "definition_snapshot_json" not in rows[run["id"]]
