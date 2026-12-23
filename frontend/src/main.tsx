@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createBrowserRouter, Link, Navigate, Outlet, Route, RouterProvider, Routes, useBlocker, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { createBrowserRouter, Link, Navigate, Outlet, Route, RouterProvider, Routes, useBlocker, useLocation, useOutletContext, useSearchParams } from 'react-router-dom';
 import { api, apiBasePath, ApiError, del, patch, post, preauthPost, put, setApiSession, type SessionBootstrap } from './api';
 import { RunPublicationDetails, RunSchemaDetails } from './runEvidence';
 import './style.css';
@@ -155,6 +155,16 @@ function ForgotPage() {
   async function submit(event: React.FormEvent) { event.preventDefault(); setBusy(true); setError(null); try { await preauthPost('/auth/password/forgot', { email }); setDone(true); } catch (e) { setError(e); } finally { setBusy(false); } }
   return <AuthFrame title="Reset your password" subtitle="We’ll send a secure reset link if your account is eligible.">{done ? <><Notice tone="success">If the account exists and can sign in with a password, a reset link was sent.</Notice><Link to="/login" className="button button-secondary">Return to sign in</Link></> : <><ErrorText error={error} /><form className="form-stack" onSubmit={submit}><Field label="Email address"><TextInput type="email" required value={email} onChange={e => setEmail(e.target.value)} /></Field><Button disabled={busy}>{busy ? 'Sending…' : 'Send reset link'}</Button></form><div className="form-links"><Link to="/login">Back to sign in</Link></div></>}</AuthFrame>;
 }
+function IncompleteLink({ reset = false }: { reset?: boolean }) {
+  return <AuthFrame title="This link is incomplete" subtitle="Open the full link from your email, including everything after the question mark.">
+    <div className="form-stack">
+      {reset ? <Link className="button button-primary" to="/password/forgot">Request a new reset link</Link>
+        : <p className="muted">If you no longer have the original email, ask your administrator for a new link.</p>}
+      <Link to="/login">Return to sign in</Link>
+    </div>
+  </AuthFrame>;
+}
+
 function ResetPage() {
   const [params] = useSearchParams();
   const token = params.get('token') || '';
@@ -181,6 +191,7 @@ function ResetPage() {
     catch (e) { setError(e); } finally { setBusy(false); }
   }
 
+  if (!token.trim()) return <IncompleteLink reset />;
   return <AuthFrame title="Choose a new password" subtitle="Reset links are single use and expire automatically.">
     {done ? <>
       <Notice tone="success">Password updated. Existing sessions were revoked.</Notice>
@@ -225,6 +236,7 @@ function VerifyPage() {
       setBusy(false);
     }
   }
+  if (!token.trim()) return <IncompleteLink />;
   return <AuthFrame title="Verify your email" subtitle="Confirm your address to finish your access request.">
     {done ? <>
       <Notice tone="success">Your email is verified. An administrator will review your request.</Notice>
@@ -245,11 +257,12 @@ function VerifyPage() {
 function InviteAcceptPage() {
   const session = useSession(); const [params] = useSearchParams(); const token = params.get('token') || ''; const [fullName, setFullName] = useState(''); const [password, setPassword] = useState(''); const [confirm, setConfirm] = useState(''); const [done, setDone] = useState(false); const [error, setError] = useState<unknown>(null); const [busy, setBusy] = useState(false);
   async function submit(event: React.FormEvent) { event.preventDefault(); setBusy(true); setError(null); try { await preauthPost('/auth/invitations/accept', { token, full_name: fullName, password, password_confirm: confirm }); setDone(true); } catch (e) { setError(e); } finally { setBusy(false); } }
+  if (!token.trim()) return <IncompleteLink />;
   return <AuthFrame title="Accept your invitation" subtitle="Complete your account setup to join Data Mover.">{done ? <><Notice tone="success">Invitation accepted. You can now sign in.</Notice><Link to="/login" className="button button-secondary">Go to sign in</Link></> : <><ErrorText error={error} /><form className="form-stack" onSubmit={submit}><Field label="Full name"><TextInput autoComplete="name" value={fullName} onChange={e => setFullName(e.target.value)} /></Field>{session.value?.features.local_password && <><Field label="Password"><TextInput aria-describedby="password-rule" type="password" autoComplete="new-password" required value={password} onChange={e => setPassword(e.target.value)} /></Field><PasswordRule /><Field label="Confirm password"><TextInput type="password" autoComplete="new-password" required value={confirm} onChange={e => setConfirm(e.target.value)} /></Field></>}<Button disabled={busy || !token}>{busy ? 'Accepting…' : 'Accept invitation'}</Button></form></>}</AuthFrame>;
 }
 
 function AppShell() {
-  const { value, refresh } = useSession(); const navigate = useNavigate(); const [logoutError, setLogoutError] = useState<unknown>(null);
+  const { value, refresh } = useSession(); const draftDirty = useRef(false); const [logoutError, setLogoutError] = useState<unknown>(null);
   const mainContent = useRef<HTMLElement>(null);
   const user = value!.user!; const isAdmin = user.roles.includes('administrator');
   async function toggleTheme() {
@@ -258,11 +271,12 @@ function AppShell() {
     catch (error) { setLogoutError(error); }
   }
   async function logout() {
-    try { await post('/auth/logout', {}); await refresh(); navigate('/login', { replace: true }); }
+    if (draftDirty.current && !window.confirm(discardPipelineMessage)) return;
+    try { await post('/auth/logout', {}); await refresh(); }
     catch (error) { setLogoutError(error); }
   }
   return <div className="app-frame"><a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); mainContent.current?.focus(); mainContent.current?.scrollIntoView({ block: 'start' }); }}>Skip to main content</a><header className="topbar"><Link className="brand" to="/pipeline"><span className="brand-symbol">DM</span><span>Data Mover<small>Workspace</small></span></Link><div className="topbar-right"><span className="environment-tag">{value?.features.demo ? 'DEMO' : 'SECURE WORKSPACE'}</span><button className="icon-button" onClick={() => void toggleTheme()} aria-label="Toggle color theme">{user.preferred_color_mode === 'dark' ? '☼' : '◐'}</button><div className="user-chip"><span className="avatar">{(user.full_name || user.email).slice(0, 1).toUpperCase()}</span><span className="user-name">{user.full_name || user.email}<small>{isAdmin ? 'Administrator' : 'Member'}</small></span></div><Button kind="ghost" onClick={() => void logout()}>Sign out</Button></div></header>
-    <div className="workspace"><aside className="sidebar"><div className="nav-label">WORKSPACE</div><NavLink to="/pipeline" icon="↗" label="Pipelines" /><NavLink to="/security" icon="◈" label="Connections" /><NavLink to="/profile" icon="◎" label="Account" />{isAdmin && <><div className="nav-label nav-spaced">ADMINISTRATION</div><NavLink to="/admin/users" icon="♙" label="Team" /><NavLink to="/admin/audit" icon="≋" label="Audit log" /><NavLink to="/admin/diagnostics" icon="⌁" label="Diagnostics" /></>}</aside><main id="main-content" className="main-content" tabIndex={-1} ref={mainContent}><ErrorText error={logoutError} /><Outlet /></main></div>
+    <div className="workspace"><aside className="sidebar"><div className="nav-label">WORKSPACE</div><NavLink to="/pipeline" icon="↗" label="Pipelines" /><NavLink to="/security" icon="◈" label="Connections" /><NavLink to="/profile" icon="◎" label="Account" />{isAdmin && <><div className="nav-label nav-spaced">ADMINISTRATION</div><NavLink to="/admin/users" icon="♙" label="Team" /><NavLink to="/admin/audit" icon="≋" label="Audit log" /><NavLink to="/admin/diagnostics" icon="⌁" label="Diagnostics" /></>}</aside><main id="main-content" className="main-content" tabIndex={-1} ref={mainContent}><ErrorText error={logoutError} /><Outlet context={draftDirty} /></main></div>
   </div>;
 }
 function NavLink({ to, icon, label }: { to: string; icon: string; label: string }) {
@@ -308,7 +322,13 @@ function editableDraft(draft: any, decisions: Record<string, string>) {
   return JSON.stringify([fields, Object.entries(decisions).filter(([, action]) => action).sort()]);
 }
 
+const deletedHistory = 'deleted-pipelines';
+
 function PipelinePage() {
+  const csvPicker = useRef<HTMLInputElement>(null);
+  const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
+  const [stale, setStale] = useState(false);
+  const retryPoll = useRef<(() => void) | null>(null);
   const [providers, setProviders] = useState<any[]>([]);
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -362,9 +382,10 @@ function PipelinePage() {
   const queryPipelineId = searchParams.get('pipeline_id') || '';
   const terminalRun = ['succeeded', 'failed', 'failed_needs_reconciliation', 'cancelled', 'blocked'].includes(run?.status || '');
   const selected = items.find(item => item.id === historySelection.pipelineId);
-  const selectedId = selected?.id as string | undefined;
+  const archived = historySelection.pipelineId === deletedHistory;
+  const selectedId: string | undefined = archived ? deletedHistory : selected?.id;
   const historyPage = historySelection.page;
-  const historyRunId = run?.pipeline_id === selectedId ? run?.id : undefined;
+  const historyRunId = run && (archived ? !run.pipeline_id : run.pipeline_id === selectedId) ? run.id : undefined;
   const historyRunFinished = Boolean(historyRunId && terminalRun);
   const currentHistory = historyResult?.pipelineId === selectedId && historyResult?.page === historyPage ? historyResult : null;
   const history = currentHistory?.data;
@@ -376,6 +397,11 @@ function PipelinePage() {
   ));
 
   const unsaved = formOpen && (editableDraft(draft, decisions) !== savedForm || Boolean(datasetParentRid || datasetName));
+  const draftDirty = useOutletContext<React.RefObject<boolean>>();
+  useEffect(() => {
+    draftDirty.current = unsaved;
+    return () => { draftDirty.current = false; };
+  }, [draftDirty, unsaved]);
   const blocker = useBlocker(({ currentLocation, nextLocation }) =>
     unsaved && currentLocation.pathname !== nextLocation.pathname);
   useEffect(() => {
@@ -403,6 +429,8 @@ function PipelinePage() {
   useEffect(() => { void load(); }, []);
 
   useEffect(() => {
+    setStale(false);
+    setLastUpdate(null);
     if (!queryRunId) { setRun(null); runSequence.current = 0; return; }
     let alive = true;
     setRun(null); runSequence.current = 0;
@@ -411,7 +439,8 @@ function PipelinePage() {
         if (!alive) return;
         runSequence.current = maxSequence(result.run.events || []);
         setRun(result.run);
-        selectPipeline(result.run.pipeline_id);
+        setLastUpdate(new Date());
+        if (result.run.pipeline_id) selectPipeline(result.run.pipeline_id);
       })
       .catch(e => { if (alive) setError(e); });
     return () => { alive = false; };
@@ -429,6 +458,7 @@ function PipelinePage() {
     const interval = terminalRun ? 5000 : 1800;
     let delay = interval;
     const poll = async () => {
+      retryPoll.current = null;
       try {
         const result = await api<{ run: any }>(`/runs/${encodeURIComponent(activeId)}?latest=true&limit=8&after_sequence=${runSequence.current}`);
         if (!alive) return;
@@ -437,25 +467,34 @@ function PipelinePage() {
         setRun((current: any) => current?.id === activeId
           ? { ...result.run, events: mergeRunEvents(current.events || [], updates) }
           : current);
+        setLastUpdate(new Date());
+        setStale(false);
         delay = interval;
       } catch {
+        if (!alive) return;
+        retryPoll.current = () => {
+          window.clearTimeout(timer);
+          void poll();
+        };
+        setStale(true);
         delay = Math.min(Math.round(delay * 1.8), 15000);
       }
       if (alive) timer = window.setTimeout(() => void poll(), delay);
     };
     timer = window.setTimeout(() => void poll(), 1200);
-    return () => { alive = false; window.clearTimeout(timer); };
+    return () => { alive = false; retryPoll.current = null; window.clearTimeout(timer); };
   }, [run?.id, run?.status, terminalRun, publicationPending]);
 
   useEffect(() => {
     if (!selectedId) return;
     let current = true;
-    const url = `/pipelines/${encodeURIComponent(selectedId)}/runs?page=${historyPage}&limit=25`;
+    const path = archived ? '/history/deleted-pipelines' : `/pipelines/${encodeURIComponent(selectedId)}/runs`;
+    const url = `${path}?page=${historyPage}&limit=25`;
     void api<any>(url)
       .then(data => { if (current) setHistoryResult({ pipelineId: selectedId, page: historyPage, data }); })
       .catch(error => { if (current) setHistoryResult({ pipelineId: selectedId, page: historyPage, error }); });
     return () => { current = false; };
-  }, [selectedId, historyPage, historyRefresh, historyRunId, historyRunFinished]);
+  }, [selectedId, archived, historyPage, historyRefresh, historyRunId, historyRunFinished]);
 
   function selectPipeline(id: string | null, resetPage = false) {
     const pipelineId = id || '';
@@ -483,7 +522,9 @@ function PipelinePage() {
   function showRun(value: any) {
     runSequence.current = maxSequence(value.events || []);
     setRun(value);
-    selectPipeline(value.pipeline_id);
+    setLastUpdate(new Date());
+    setStale(false);
+    if (value.pipeline_id) selectPipeline(value.pipeline_id);
     setRunInUrl(value.id);
   }
   function invalidateSelection(side: RouteSide) {
@@ -742,12 +783,13 @@ function PipelinePage() {
     catch (e) { setError(e); }
   }
   async function remove(item: any) {
-    if (!window.confirm(`Delete “${item.name}”? This will not delete prior run history.`)) return;
-    try { await del(`/pipelines/${encodeURIComponent(item.id)}`); if (historySelection.pipelineId === item.id) selectPipeline(null); await load(); }
+    if (!window.confirm(`Delete “${item.name}”? You can still open prior transfers under Deleted pipeline runs.`)) return;
+    try { await del(`/pipelines/${encodeURIComponent(item.id)}`); if (historySelection.pipelineId === item.id) selectPipeline(deletedHistory, true); await load(); }
     catch (e) { setError(e); }
   }
   async function edit(item: any) {
     if (!confirmDiscard()) return;
+    if (csvPicker.current) csvPicker.current.value = '';
     const sourceVersion = invalidateSelection('source');
     const destinationVersion = invalidateSelection('destination');
     setBusy(true); setError(null); setSaveError(null); setUpload(null);
@@ -860,6 +902,11 @@ function PipelinePage() {
     <ErrorText error={error} />
     {run && <section className="panel run-panel">
       <div className="panel-heading"><div><div className="eyebrow">LIVE TRANSFER · {run.id.slice(0, 8)}</div><h2>{run.status.replaceAll('_', ' ')}</h2></div><StatusPill status={run.status} /><Button kind="ghost" onClick={() => { setRun(null); runSequence.current = 0; setRunInUrl(null); }}>Close</Button></div>
+      {stale && <Notice tone="danger">
+        Live updates interrupted. Status and destination impact may have changed.
+        {lastUpdate && <> Last updated {lastUpdate.toLocaleTimeString()}.</>}
+        {' '}<Button kind="secondary" onClick={() => retryPoll.current?.()}>Refresh transfer</Button>
+      </Notice>}
       <dl className="run-endpoints" aria-label="Transfer endpoints">
         <div>
           <dt>Source</dt>
@@ -877,7 +924,7 @@ function PipelinePage() {
         <Metric label="Stage" value={run.stage?.replaceAll('_', ' ') || '—'} />
         <Metric label="Source rows" value={run.source_rows_measured ? run.source_rows : terminalRun ? 'Not measured' : 'Awaiting measurement'} />
         <Metric label="Loaded rows" value={run.loaded_rows_measured ? run.loaded_rows : terminalRun ? 'Not measured' : 'Awaiting measurement'} />
-        <Metric label="Impact" value={run.data_impact?.replaceAll('_', ' ') || 'No destination effect recorded'} />
+        <Metric label="Impact" value={stale ? 'Update unavailable' : run.data_impact?.replaceAll('_', ' ') || 'No destination effect recorded'} />
       </div>
       <div className="run-metrics run-secondary-metrics">
         <Metric label="Queued" value={run.queued_at ? new Date(run.queued_at).toLocaleString() : '—'} />
@@ -902,7 +949,7 @@ function PipelinePage() {
           <div className="route-card"><div className="route-header"><span className="step-number">01</span><div><b>Source</b><small>Where data starts</small></div></div>
             <Field label="Provider"><SelectInput required value={draft.source_provider} onChange={event => choose('source', event.target.value)}><option value="">Choose source</option><ProviderOptions providers={sourceProviders} side="source" /></SelectInput></Field>
             <ConnectionHint providers={sourceProviders} side="source" />
-            {draft.source_provider === 'csv' ? <Field label="CSV file" hint={upload ? `${upload.row_count} rows · ${upload.column_count || upload.columns?.length || 0} columns` : 'UTF-8 CSV, up to 5 MiB'}><TextInput type="file" accept=".csv,text/csv" onChange={event => void onCsv(event.target.files?.[0])} /></Field> : draft.source_provider && <>
+            {draft.source_provider === 'csv' ? <Field label="CSV file" hint={upload ? `${upload.filename} · ${upload.row_count} rows · ${upload.column_count || upload.columns?.length || 0} columns` : 'UTF-8 CSV, up to 5 MiB'}><TextInput ref={csvPicker} type="file" accept=".csv,text/csv" onChange={event => void onCsv(event.target.files?.[0])} /></Field> : draft.source_provider && <>
               <div className="catalog-controls"><Button type="button" kind="secondary" onClick={() => void loadNamespaces('source')}>Load {sourceProviders.find(provider => provider.provider === draft.source_provider)?.namespaces_label || 'namespaces'}</Button></div>
               {sourceNamespaces.length > 0 && <Field label={sourceProviders.find(provider => provider.provider === draft.source_provider)?.namespaces_label || 'Namespace'}><SelectInput value={draft.source_namespace} onChange={event => void loadObjects('source', event.target.value)}><option value="">Choose namespace</option>{sourceNamespaces.map(namespace => <option key={namespace.name} value={namespace.name}>{namespace.display_name || namespace.name}</option>)}</SelectInput></Field>}
               {draft.source_namespace && <Field label={sourceProviders.find(provider => provider.provider === draft.source_provider)?.objects_label || 'Object'}><SelectInput value={draft.source_object} onChange={event => setObject('source', sourceObjects.find(item => item.name === event.target.value))}><option value="">Choose object</option>{sourceObjects.map(object => <option key={object.name} value={object.name}>{object.display_name || object.name}</option>)}</SelectInput></Field>}
@@ -940,8 +987,11 @@ function PipelinePage() {
       </form>
     </section>}
 
-    {loading ? <LoadingState /> : items.length === 0 ? <Empty title="No pipelines yet" detail="Create a route between a configured source and destination to begin." /> : <section className="panel"><div className="panel-heading"><div><div className="eyebrow">SAVED ROUTES</div><h2>Your pipelines <span className="count-badge">{items.length}</span></h2></div><Button kind="secondary" onClick={() => void load()}>Refresh</Button></div><div className="table-wrap"><table><thead><tr><th>Pipeline</th><th>Source</th><th>Destination</th><th>Write mode</th><th>Updated</th><th /></tr></thead><tbody>{items.map(item => <tr key={item.id} className={selected?.id === item.id ? 'row-selected' : ''}><td><button className="table-primary" onClick={() => selectPipeline(item.id, true)}>{item.name}</button><small className="subcell">{item.id.slice(0, 8)}</small></td><td><ProviderBadge provider={item.source_provider} /></td><td><ProviderBadge provider={item.destination_provider} /></td><td><span className="mode-tag">{item.write_mode}</span></td><td>{new Date(item.updated_at).toLocaleDateString()}</td><td className="row-actions"><Button kind="secondary" disabled={busy} onClick={() => void start(item)}>Run</Button><Button kind="ghost" disabled={busy} onClick={() => void edit(item)}>Edit</Button><button className="icon-button danger-icon" onClick={() => void remove(item)} aria-label={`Delete ${item.name}`}>×</button></td></tr>)}</tbody></table></div></section>}
-    {selected && <section className="panel history-panel"><div className="panel-heading"><div><div className="eyebrow">RUN HISTORY · {selected.name}</div><h2>Recent transfers</h2></div><Button kind="secondary" onClick={() => setHistoryRefresh(current => current + 1)}>Refresh history</Button></div>{currentHistory?.error ? <ErrorText error={currentHistory.error} /> : !history ? <LoadingState /> : history.items.length === 0 ? <Empty title="No transfers yet" detail="Runs started from this pipeline will appear here." /> : <><div className="table-wrap"><table><thead><tr><th>Status</th><th>Stage</th><th>Attempt</th><th>Started</th><th>Rows loaded</th><th>Impact</th><th /></tr></thead><tbody>{history.items.map((entry: any) => <tr key={entry.id}><td><StatusPill status={entry.status} /></td><td>{entry.stage || '—'}</td><td>{entry.attempt}</td><td>{entry.started_at ? new Date(entry.started_at).toLocaleString() : new Date(entry.queued_at).toLocaleString()}</td><td>{entry.loaded_rows_measured ? entry.loaded_rows : '—'}</td><td>{entry.data_impact || '—'}</td><td><Button kind="secondary" onClick={() => openRun(entry.id)}>Open</Button></td></tr>)}</tbody></table></div><div className="pagination-row"><Button kind="ghost" disabled={history.page <= 1} onClick={() => setHistoryPage(history.page - 1)}>Previous</Button><span>Page {history.page} of {history.pages} · {history.total} runs</span><Button kind="ghost" disabled={history.page >= history.pages} onClick={() => setHistoryPage(history.page + 1)}>Next</Button></div></>}</section>}
+    {loading ? <LoadingState /> : items.length === 0 ? <Empty title="No pipelines yet" detail="Create a route between a configured source and destination to begin." /> : <section className="panel saved-routes"><div className="panel-heading"><div><div className="eyebrow">SAVED ROUTES</div><h2>Your pipelines <span className="count-badge">{items.length}</span></h2></div><Button kind="secondary" onClick={() => void load()}>Refresh</Button></div><div className="table-wrap"><table><thead><tr><th>Pipeline</th><th>Source</th><th>Destination</th><th>Write mode</th><th>Updated</th><th /></tr></thead><tbody>{items.map(item => <tr key={item.id} className={selected?.id === item.id ? 'row-selected' : ''}><td><button className="table-primary" onClick={() => selectPipeline(item.id, true)}>{item.name}</button><small className="subcell">{item.id.slice(0, 8)}</small></td><td><ProviderBadge provider={item.source_provider} /></td><td><ProviderBadge provider={item.destination_provider} /></td><td><span className="mode-tag">{item.write_mode}</span></td><td>{new Date(item.updated_at).toLocaleDateString()}</td><td className="row-actions"><Button kind="secondary" disabled={busy} onClick={() => void start(item)}>Run</Button><Button kind="ghost" disabled={busy} onClick={() => void edit(item)}>Edit</Button><button className="icon-button danger-icon" onClick={() => void remove(item)} aria-label={`Delete ${item.name}`}>×</button></td></tr>)}</tbody></table></div></section>}
+    <div className="archive-actions">
+      <Button kind="secondary" aria-expanded={archived} onClick={() => selectPipeline(archived ? null : deletedHistory, true)}>Deleted pipeline runs</Button>
+    </div>
+    {selectedId && <section className="panel history-panel"><div className="panel-heading"><div><div className="eyebrow">RUN HISTORY · {archived ? 'Deleted pipelines' : selected.name}</div><h2>{archived ? 'Transfers from deleted pipelines' : 'Recent transfers'}</h2></div><Button kind="secondary" onClick={() => setHistoryRefresh(current => current + 1)}>Refresh history</Button></div>{currentHistory?.error ? <ErrorText error={currentHistory.error} /> : !history ? <LoadingState /> : history.items.length === 0 ? <Empty title="No transfers yet" detail={archived ? 'No transfers from deleted pipelines.' : 'Runs started from this pipeline will appear here.'} /> : <><div className="table-wrap"><table><thead><tr>{archived && <th>Destination / run</th>}<th>Status</th><th>Stage</th><th>Attempt</th><th>Started</th><th>Rows loaded</th><th>Impact</th><th /></tr></thead><tbody>{history.items.map((entry: any) => <tr key={entry.id}>{archived && <td className="archive-destination">{entry.destination_endpoint?.object_label || 'Unavailable'}<small className="subcell">{entry.id.slice(0, 8)}</small></td>}<td><StatusPill status={entry.status} /></td><td>{entry.stage || '—'}</td><td>{entry.attempt}</td><td>{entry.started_at ? new Date(entry.started_at).toLocaleString() : new Date(entry.queued_at).toLocaleString()}</td><td>{entry.loaded_rows_measured ? entry.loaded_rows : '—'}</td><td>{entry.data_impact || '—'}</td><td><Button kind="secondary" onClick={() => openRun(entry.id)}>Open</Button></td></tr>)}</tbody></table></div><div className="pagination-row"><Button kind="ghost" disabled={history.page <= 1} onClick={() => setHistoryPage(history.page - 1)}>Previous</Button><span>Page {history.page} of {history.pages} · {history.total} runs</span><Button kind="ghost" disabled={history.page >= history.pages} onClick={() => setHistoryPage(history.page + 1)}>Next</Button></div></>}</section>}
   </>;
 }
 function ProviderOptions({ providers, side }: { providers: any[]; side: RouteSide }) {
@@ -1010,7 +1060,28 @@ function Metric({label,value}:{label:string;value:string}) { return <div classNa
 function StatusPill({status}:{status:string}) { const tone = status==='succeeded'?'success':['failed','failed_needs_reconciliation','blocked'].includes(status)?'danger':['queued','running','cancelling','validating','extracting','loading','verifying'].includes(status)?'active':'muted'; return <span className={`status-pill status-${tone}`}><i />{status.replaceAll('_',' ')}</span>; }
 function ProviderBadge({provider}:{provider:string}) { return <span className={`provider-badge provider-${provider}`}><i />{provider.toUpperCase()}</span>; }
 
+function ActionFeedback({ error, notice }: { error: unknown; notice: string }) {
+  const feedback = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (error || notice) {
+      feedback.current?.focus({ preventScroll: true });
+      feedback.current?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [error, notice]);
+  if (!error && !notice) return null;
+  return <div ref={feedback} tabIndex={-1} className="action-feedback">
+    {error ? <ErrorText error={error} /> : <Notice tone="success">{notice}</Notice>}
+  </div>;
+}
+
 function ConnectionsPage() {
+  const [feedbackProvider, setFeedbackProvider] = useState('');
+  function beginAction(provider: string, key = provider) {
+    setBusy(key);
+    setFeedbackProvider(provider);
+    setError(null);
+    setNotice('');
+  }
   const [items, setItems] = useState<any[]>([]);
   const [attempts, setAttempts] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1061,7 +1132,7 @@ function ConnectionsPage() {
       || Boolean(replaceAll[item.provider]);
   }
   async function save(item: any) {
-    setBusy(item.provider); setError(null); setNotice('');
+    beginAction(item.provider);
     try {
       await put(`/connections/${encodeURIComponent(item.provider)}`, {
         revision: item.revision,
@@ -1075,18 +1146,18 @@ function ConnectionsPage() {
     } catch (e) { setError(e); } finally { setBusy(''); }
   }
   async function test(item: any) {
-    setBusy(item.provider); setError(null);
+    beginAction(item.provider);
     try { const result = await post<any>(`/connections/${encodeURIComponent(item.provider)}/test`, {}); setNotice(result.message || `${item.label} connection checked.`); await load(); }
     catch (e) { setError(e); } finally { setBusy(''); }
   }
   async function remove(item: any) {
     if (!window.confirm(`Delete the saved ${item.label} credentials?`)) return;
-    setBusy(item.provider);
+    beginAction(item.provider);
     try { await del(`/connections/${encodeURIComponent(item.provider)}`); setNotice(`${item.label} credentials deleted.`); await load(); }
     catch (e) { setError(e); } finally { setBusy(''); }
   }
   async function startCompute() {
-    setBusy('databricks-compute'); setError(null); setNotice('');
+    beginAction('databricks', 'databricks-compute');
     try {
       const result = await post<any>('/connections/databricks/compute/start', {});
       setNotice(result.outcome === 'already_running' ? 'Databricks compute is already SQL-ready.' : result.outcome === 'already_starting' ? 'A readiness check for Databricks compute is already in progress.' : result.outcome === 'start_uncertain' ? 'The start response was unclear; Data Mover will continue checking readiness.' : 'Databricks accepted the start request. Readiness checks will continue in the background.');
@@ -1094,7 +1165,7 @@ function ConnectionsPage() {
     } catch (e) { setError(e); } finally { setBusy(''); }
   }
   async function computeAction(id: string, action: 'cancel' | 'resume') {
-    setBusy(`compute:${id}`); setError(null);
+    beginAction('databricks', `compute:${id}`);
     try {
       const result = await post<any>(`/connections/databricks/compute/${encodeURIComponent(id)}/${action}`, {});
       setNotice(action === 'cancel' ? 'Readiness checks stopped. Databricks compute was not stopped.' : result.outcome === 'timed_out' ? 'The original startup deadline expired; check compute before starting another attempt.' : 'Readiness checks resumed using the original startup deadline.');
@@ -1104,14 +1175,14 @@ function ConnectionsPage() {
   const computeAttempts = attempts;
   return <>
     <PageTitle eyebrow="WORKSPACE SETTINGS" title="Connections" description="Manage encrypted provider credentials, runtime readiness, and connection health." />
-    <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
+    {!feedbackProvider && <ErrorText error={error} />}
     {loading ? <LoadingState /> : <div className="connection-grid">{items.map(item => <section className="panel connection-card" key={item.provider}>
       <div className="connection-top"><div className={`provider-logo provider-${item.provider}`}>{item.mark || item.provider.slice(0, 2).toUpperCase()}</div><div><h2>{item.label}</h2><small>{item.configured ? 'Credentials saved securely' : 'Not configured'}</small></div><StatusPill status={item.status} /></div>
       {item.status_message && <p className="connection-message">{item.status_message}</p>}
       {item.runtime_status && <p className="connection-message">Runtime: <b>{item.runtime_status.replaceAll('_', ' ')}</b></p>}
       {item.token_expires_at && <p className="connection-message">Token expires {new Date(item.token_expires_at).toLocaleString()} · {item.token_expiry_source || 'expiry source unknown'}</p>}
       {item.checked_at && <small className="checked-date">Last checked {new Date(item.checked_at).toLocaleString()}</small>}
-      {item.configured && <Button kind="secondary" disabled={busy === item.provider} onClick={() => void test(item)}>Test connection</Button>}
+      {item.configured && <Button kind="secondary" disabled={busy !== ''} onClick={() => void test(item)}>Test connection</Button>}
       <details className="connection-editor">
         <summary>{item.configured ? 'Edit credentials' : 'Set up connection'}</summary>
       {item.setup_hint && <details className="connection-help"><summary>Where to find connection details</summary><p>{item.setup_hint}</p></details>}
@@ -1123,14 +1194,22 @@ function ConnectionsPage() {
         {item.configured && item.edit_hints?.readable && field.present && !field.required && !field.options.length && <label className="connection-clear"><input type="checkbox" checked={(clears[item.provider] || []).includes(field.name)} onChange={event => setFieldCleared(item.provider, field.name, event.target.checked)} />{field.name === 'token_expires_at' ? 'Clear entered expiry' : field.default ? 'Reset to default' : 'Clear saved value'}</label>}
       </div>)}</div>
       {item.configured && !item.edit_hints?.readable && <label className="connection-clear replace-connection"><input type="checkbox" checked={Boolean(replaceAll[item.provider])} onChange={event => setReplaceAll(current => ({ ...current, [item.provider]: event.target.checked }))} />Replace entire connection</label>}
-      <div className="connection-actions"><Button disabled={busy === item.provider || !requiredFieldsPresent(item) || (item.configured && !item.edit_hints?.readable && !replaceAll[item.provider]) || (item.configured && item.edit_hints?.readable && !hasEdits(item))} onClick={() => void save(item)}>{busy === item.provider ? 'Saving…' : item.configured ? 'Save changes' : 'Save connection'}</Button>{item.configured && <Button kind="ghost" disabled={busy === item.provider} onClick={() => void remove(item)}>Delete</Button>}</div>
+      <div className="connection-actions"><Button disabled={busy !== '' || !requiredFieldsPresent(item) || (item.configured && !item.edit_hints?.readable && !replaceAll[item.provider]) || (item.configured && item.edit_hints?.readable && !hasEdits(item))} onClick={() => void save(item)}>{busy === item.provider ? 'Saving…' : item.configured ? 'Save changes' : 'Save connection'}</Button>{item.configured && <Button kind="ghost" disabled={busy !== ''} onClick={() => void remove(item)}>Delete</Button>}</div>
       </details>
       {item.provider === 'databricks' && item.configured && <details className="compute-panel"><summary>Start and monitor compute</summary><p className="muted">Starting compute is an explicit provider action. Stopping readiness checks never stops the cluster.</p><Button disabled={busy !== '' || starting} onClick={() => void startCompute()}>{busy === 'databricks-compute' ? 'Submitting…' : starting ? 'Readiness check active' : 'Start compute and check readiness'}</Button>{computeAttempts.map(attempt => <div className="compute-attempt" key={attempt.id}><div><StatusPill status={attempt.status} /><b>{attempt.last_state.replaceAll('_', ' ')}</b><small>Requested {new Date(attempt.requested_at).toLocaleString()} · checked {attempt.poll_count} times</small>{attempt.error_summary && <small>{attempt.error_summary}</small>}</div><div>{attempt.status === 'starting' && <Button kind="secondary" disabled={busy !== ''} onClick={() => void computeAction(attempt.id, 'cancel')}>Stop checks</Button>}{attempt.status === 'cancelled' && <Button kind="secondary" disabled={busy !== ''} onClick={() => void computeAction(attempt.id, 'resume')}>Resume checks</Button>}</div></div>)}</details>}
+      {feedbackProvider === item.provider && <ActionFeedback error={error} notice={notice} />}
     </section>)}</div>}
   </>;
 }
 
 function ProfilePage() {
+  type FeedbackArea = 'profile' | 'sessions' | 'password';
+  const [feedbackArea, setFeedbackArea] = useState<FeedbackArea | null>(null);
+  function beginAction(area: FeedbackArea) {
+    setFeedbackArea(area);
+    setNotice('');
+    setError(null);
+  }
   const { refresh } = useSession();
   const [data, setData] = useState<any>(null);
   const [sessions, setSessions] = useState<any[]>([]);
@@ -1150,27 +1229,34 @@ function ProfilePage() {
   }
   useEffect(() => { void load(); }, []);
   async function save(event: React.FormEvent) {
-    event.preventDefault(); setBusy(true); setError(null);
+    event.preventDefault(); setBusy(true); beginAction('profile');
     try { const result = await patch<any>('/account', data.user); setData({ ...data, user: result.user }); await refresh(); setNotice('Profile updated.'); }
     catch (e) { setError(e); } finally { setBusy(false); }
   }
   async function revoke(id: string) {
+    setBusy(true); beginAction('sessions');
     try { await del(`/account/sessions/${encodeURIComponent(id)}`); await load(); setNotice('Session revoked.'); }
-    catch (e) { setError(e); }
+    catch (e) { setError(e); } finally { setBusy(false); }
   }
   async function changePassword(event: React.FormEvent) {
-    event.preventDefault(); setBusy(true); setError(null);
+    event.preventDefault(); setBusy(true); beginAction('password');
     try { await post('/account/password', password); setPassword({ current_password: '', new_password: '', password_confirm: '' }); await refresh(); setNotice('Password updated. Sign in again with the new password.'); }
     catch (e) { setError(e); } finally { setBusy(false); }
   }
   return <>
     <PageTitle eyebrow="PERSONAL SETTINGS" title="Account" description="Update your profile, review account activity, manage signed-in browsers, and change your password." />
-    <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
+    {(!feedbackArea || !data) && <ErrorText error={error} />}
     {loading ? <LoadingState /> : !data ? <Button kind="secondary" onClick={() => void load()}>Retry loading Account</Button> : <div className="account-grid">
-      <section className="panel"><div className="eyebrow">PROFILE</div><h2>Personal details</h2><form className="form-stack" onSubmit={save}><Field label="Email"><TextInput disabled value={data.user.email} /></Field><Field label="Full name"><TextInput value={data.user.full_name || ''} onChange={event => setData({ ...data, user: { ...data.user, full_name: event.target.value } })} /></Field><Field label="Organization"><TextInput value={data.user.organization || ''} onChange={event => setData({ ...data, user: { ...data.user, organization: event.target.value } })} /></Field><Field label="Job title"><TextInput value={data.user.job_title || ''} onChange={event => setData({ ...data, user: { ...data.user, job_title: event.target.value } })} /></Field><Field label="Phone"><TextInput value={data.user.phone || ''} onChange={event => setData({ ...data, user: { ...data.user, phone: event.target.value } })} /></Field><Button disabled={busy}>{busy ? 'Saving…' : 'Save profile'}</Button></form></section>
-      <section className="panel"><div className="eyebrow">SECURITY</div><h2>Active sessions</h2><p className="muted">Revoke a browser you no longer use.</p>{sessions.length === 0 ? <Empty title="No active sessions" detail="Your active browser sessions will appear here." /> : <div className="session-list">{sessions.map((item: any) => <div className="session-item" key={item.id}><span className="session-icon">⌘</span><div><div className="session-name"><b title={item.user_agent || undefined}>{item.user_agent || 'Browser session'}</b>{item.current && <span className="current-tag">This device</span>}</div><small>{item.source_ip || 'Network address unavailable'} · Seen {new Date(item.last_seen_at).toLocaleString()}</small></div>{!item.current && <Button kind="ghost" onClick={() => void revoke(item.id)}>Revoke</Button>}</div>)}</div>}</section>
+      <section className="panel"><div className="eyebrow">PROFILE</div><h2>Personal details</h2><form className="form-stack" onSubmit={save}><Field label="Email"><TextInput disabled value={data.user.email} /></Field><Field label="Full name"><TextInput value={data.user.full_name || ''} onChange={event => setData({ ...data, user: { ...data.user, full_name: event.target.value } })} /></Field><Field label="Organization"><TextInput value={data.user.organization || ''} onChange={event => setData({ ...data, user: { ...data.user, organization: event.target.value } })} /></Field><Field label="Job title"><TextInput value={data.user.job_title || ''} onChange={event => setData({ ...data, user: { ...data.user, job_title: event.target.value } })} /></Field><Field label="Phone"><TextInput value={data.user.phone || ''} onChange={event => setData({ ...data, user: { ...data.user, phone: event.target.value } })} /></Field><Button disabled={busy}>{busy ? 'Saving…' : 'Save profile'}</Button></form>
+        {feedbackArea === 'profile' && <ActionFeedback error={error} notice={notice} />}
+      </section>
+      <section className="panel"><div className="eyebrow">SECURITY</div><h2>Active sessions</h2><p className="muted">Revoke a browser you no longer use.</p>{sessions.length === 0 ? <Empty title="No active sessions" detail="Your active browser sessions will appear here." /> : <div className="session-list">{sessions.map((item: any) => <div className="session-item" key={item.id}><span className="session-icon">⌘</span><div><div className="session-name"><b title={item.user_agent || undefined}>{item.user_agent || 'Browser session'}</b>{item.current && <span className="current-tag">This device</span>}</div><small>{item.source_ip || 'Network address unavailable'} · Seen {new Date(item.last_seen_at).toLocaleString()}</small></div>{!item.current && <Button kind="ghost" disabled={busy} onClick={() => void revoke(item.id)}>Revoke</Button>}</div>)}</div>}
+        {feedbackArea === 'sessions' && <ActionFeedback error={error} notice={notice} />}
+      </section>
       <section className="panel"><div className="eyebrow">SECURITY ACTIVITY</div><h2>Recent account events</h2>{activity.length === 0 ? <p className="muted">No recent account-security events.</p> : <div className="session-list">{activity.map((item: any) => <div className="session-item" key={item.id}><span className="session-icon">≋</span><div><b>{item.event_type.replaceAll('_', ' ')}</b><small>{new Date(item.occurred_at).toLocaleString()} · {item.outcome || 'recorded'}{item.request_id ? ` · ${item.request_id}` : ''}</small></div></div>)}</div>}</section>
-      {data.local_password && <section className="panel"><div className="eyebrow">CREDENTIALS</div><h2>Change password</h2><form className="form-stack" onSubmit={changePassword}><Field label="Current password"><TextInput type="password" autoComplete="current-password" value={password.current_password} onChange={event => setPassword({ ...password, current_password: event.target.value })} /></Field><Field label="New password"><TextInput aria-describedby="password-rule" type="password" autoComplete="new-password" value={password.new_password} onChange={event => setPassword({ ...password, new_password: event.target.value })} /></Field><PasswordRule /><Field label="Confirm new password"><TextInput type="password" autoComplete="new-password" value={password.password_confirm} onChange={event => setPassword({ ...password, password_confirm: event.target.value })} /></Field><Button disabled={busy}>{busy ? 'Updating…' : 'Update password'}</Button></form></section>}
+      {data.local_password && <section className="panel"><div className="eyebrow">CREDENTIALS</div><h2>Change password</h2><form className="form-stack" onSubmit={changePassword}><Field label="Current password"><TextInput type="password" autoComplete="current-password" value={password.current_password} onChange={event => setPassword({ ...password, current_password: event.target.value })} /></Field><Field label="New password"><TextInput aria-describedby="password-rule" type="password" autoComplete="new-password" value={password.new_password} onChange={event => setPassword({ ...password, new_password: event.target.value })} /></Field><PasswordRule /><Field label="Confirm new password"><TextInput type="password" autoComplete="new-password" value={password.password_confirm} onChange={event => setPassword({ ...password, password_confirm: event.target.value })} /></Field><Button disabled={busy}>{busy ? 'Updating…' : 'Update password'}</Button></form>
+        {feedbackArea === 'password' && <ActionFeedback error={error} notice={notice} />}
+      </section>}
     </div>}
   </>;
 }
@@ -1328,7 +1414,7 @@ function AdminUsersPage() {
     <PageTitle eyebrow="ADMINISTRATION" title="Team" description="Review account requests, issue invitations, and manage member access." />
     <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
     <section className="panel invite-panel"><div><div className="eyebrow">INVITE A MEMBER</div><h2>Send an invitation</h2><p className="muted">The recipient receives a time-limited account setup link.</p></div><form className="inline-form" onSubmit={invite}><TextInput aria-label="Invitee email" type="email" required placeholder="colleague@organization.gov" value={email} onChange={event => setEmail(event.target.value)} /><SelectInput aria-label="Invitation role" value={inviteRole} onChange={event => setInviteRole(event.target.value)}><option value="user">User</option><option value="administrator">Administrator</option></SelectInput><Button disabled={busy === 'invite'}>{busy === 'invite' ? 'Sending…' : 'Send invite'}</Button></form></section>
-    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DIRECTORY</div><h2 ref={directoryHeading} tabIndex={-1}>Accounts <span className="count-badge">{pageInfo.total}</span></h2></div><div className="filter-row"><TextInput placeholder="Search name or email" value={q} onChange={event => setQ(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={status} onChange={event => setStatus(event.target.value)}><option value="">All statuses</option><option value="active">Active</option><option value="pending">Pending</option><option value="disabled">Disabled</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
+    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DIRECTORY</div><h2 ref={directoryHeading} tabIndex={-1}>Accounts <span className="count-badge">{pageInfo.total}</span></h2></div><div className="filter-row"><TextInput aria-label="Search name or email" placeholder="Search name or email" value={q} onChange={event => setQ(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput aria-label="Account status" value={status} onChange={event => setStatus(event.target.value)}><option value="">All statuses</option><option value="active">Active</option><option value="pending">Pending</option><option value="disabled">Disabled</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
       {loading ? <LoadingState /> : <><div className="table-wrap"><table><thead><tr><th>Member</th><th>Status</th><th>Verification</th><th>Roles</th><th>Joined</th><th>Actions</th></tr></thead><tbody>{items.map(user => <tr key={user.id}><td><b>{user.full_name || user.email}</b><small className="subcell">{user.email}</small></td><td><StatusPill status={user.status} /></td><td>{user.verified ? 'Verified' : 'Pending'}</td><td>{user.roles.join(', ')}</td><td>{new Date(user.created_at).toLocaleDateString()}</td><td className="admin-actions">
         {user.status === 'pending' && <><Button kind="secondary" disabled={!user.verified || busy !== ''} onClick={() => void userAction(user, 'approve')}>{busy === `approve:${user.id}` ? 'Approving…' : 'Approve'}</Button><Button kind="danger" disabled={busy !== ''} onClick={() => void userAction(user, 'deny')}>Deny</Button></>}
         {user.status !== 'pending' && user.id !== selfId && <Button kind="secondary" disabled={busy !== ''} onClick={() => void userAction(user, 'toggle')}>{user.status === 'active' ? 'Disable' : 'Enable'}</Button>}
@@ -1420,7 +1506,7 @@ function AuditPage() {
   return <>
     <PageTitle eyebrow="ADMINISTRATION" title="Audit log" description="Filter, page through, and inspect security and data-operation events." />
     <ErrorText error={error} />
-    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">EVENT HISTORY</div><h2>Recent activity {!loading && !error && <span className="count-badge">{pageInfo.total}</span>}</h2></div><div className="filter-row"><TextInput placeholder="Event type or reference" value={filter} onChange={event => setFilter(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput value={outcome} onChange={event => setOutcome(event.target.value)}><option value="">All outcomes</option>{!['success', 'failure', 'denied', 'blocked'].includes(outcome) && outcome && <option value={outcome}>{outcome}</option>}<option value="success">Success</option><option value="failure">Failure</option><option value="denied">Denied</option><option value="blocked">Blocked</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
+    <section className="panel"><div className="panel-heading"><div><div className="eyebrow">EVENT HISTORY</div><h2>Recent activity {!loading && !error && <span className="count-badge">{pageInfo.total}</span>}</h2></div><div className="filter-row"><TextInput aria-label="Event type or reference" placeholder="Event type or reference" value={filter} onChange={event => setFilter(event.target.value)} onKeyDown={event => event.key === 'Enter' && applyFilter()} /><SelectInput aria-label="Event outcome" value={outcome} onChange={event => setOutcome(event.target.value)}><option value="">All outcomes</option>{!['success', 'failure', 'denied', 'blocked'].includes(outcome) && outcome && <option value={outcome}>{outcome}</option>}<option value="success">Success</option><option value="failure">Failure</option><option value="denied">Denied</option><option value="blocked">Blocked</option></SelectInput><Button kind="secondary" onClick={applyFilter}>Filter</Button></div></div>
       {loading ? <LoadingState /> : error ? null : items.length === 0 ? <Empty title="No matching events" detail="Try a broader event type or outcome filter." /> : <>
         <div className="table-wrap"><table className="audit-table">
           <thead><tr><th>Event</th><th>Outcome</th><th>Actor</th><th>Target</th><th>Time</th><th>Reference</th><th scope="col">Actions</th></tr></thead>
@@ -1498,6 +1584,8 @@ function DiagnosticsPage() {
   const [caseIds, setCaseIds] = useState<string[]>([]);
   const [startupConsent, setStartupConsent] = useState(false);
   const [provisions, setProvisions] = useState<string[]>([]);
+  const [reportAttempt, setReportAttempt] = useState(0);
+  const [reportFailed, setReportFailed] = useState(false);
   const [supportReport, setSupportReport] = useState('');
   const query = new URLSearchParams();
   for (const key of ['run_id', 'preview_id', 'matrix_plan_id']) {
@@ -1553,6 +1641,7 @@ function DiagnosticsPage() {
     return () => window.clearInterval(timer);
   }, [state?.active_run_id, queryKey]);
   useEffect(() => {
+    setReportFailed(false);
     setSupportReport('');
     if (!selectedRun || ['queued', 'running', 'waiting_child', 'cancelling'].includes(selectedRun.status)) {
       return;
@@ -1564,9 +1653,9 @@ function DiagnosticsPage() {
         return response.text();
       })
       .then(text => { if (current) setSupportReport(text); })
-      .catch(() => { if (current) setSupportReport('The report could not be loaded. Refresh the run details to try again.'); });
+      .catch(() => { if (current) setReportFailed(true); });
     return () => { current = false; };
-  }, [selectedRun?.id, selectedRun?.status]);
+  }, [selectedRun?.id, selectedRun?.status, reportAttempt]);
   function updateLocation(values: Record<string, string>) {
     const params = new URLSearchParams(searchParams);
     for (const [key, value] of Object.entries(values)) {
@@ -1670,7 +1759,10 @@ function DiagnosticsPage() {
     <ErrorText error={error} />{notice && <Notice tone="success">{notice}</Notice>}
     {state?.deployment_busy && <Notice tone="info">Another administrator has a deployment-wide diagnostics suite active. New suites are blocked until it settles.</Notice>}
     {loading ? <LoadingState /> : <>
-      <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DURABLE SUITES</div><h2>Recent runs</h2></div><Button kind="secondary" onClick={() => void load()}>Refresh</Button></div>
+      <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DURABLE SUITES</div><h2>Recent runs</h2></div><Button kind="secondary" onClick={() => {
+        if (reportFailed) setReportAttempt(attempt => attempt + 1);
+        void load();
+      }}>Refresh</Button></div>
         {(state?.items || []).length === 0 ? <Empty title="No diagnostic runs" detail="Start a readiness suite or create an approved scratch preview." /> : <div className="table-wrap"><table><thead><tr><th>Suite</th><th>Status</th><th>Mode</th><th>Started</th><th>Finished</th><th>Checks</th><th /></tr></thead><tbody>{state.items.map((item: any) => <tr key={item.id} className={selectedRun?.id === item.id ? 'row-selected' : ''}><td><button className="table-primary" onClick={() => openRun(item.id)}>{item.suite_version}</button><small className="subcell mono">{item.id}</small></td><td><StatusPill status={item.status} /></td><td>{item.mode}</td><td>{item.started_at ? new Date(item.started_at).toLocaleString() : new Date(item.created_at).toLocaleString()}</td><td>{item.finished_at ? new Date(item.finished_at).toLocaleString() : '—'}</td><td>{item.checks.length}</td><td>{['queued', 'running', 'waiting_child', 'cancelling'].includes(item.status) && <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void cancel(item.id)}>{busy === `cancel:${item.id}` ? 'Requesting…' : 'Cancel'}</Button>}</td></tr>)}</tbody></table></div>}
       </section>
 
@@ -1692,7 +1784,7 @@ function DiagnosticsPage() {
               </div>
             </div>)}
           </section>}
-          {['queued', 'running', 'waiting_child', 'cancelling'].includes(selectedRun.status) ? <p className="muted">The diagnostic worker is running. This page refreshes from persisted state automatically.</p> : <div className="support-report"><h3>Sanitized support report</h3><p className="muted">Provider locations and detailed logs stay inside this deployment. Share the report manually through your approved support channel.</p><div className="run-actions"><Button kind="secondary" disabled={!supportReport || supportReport.startsWith('Loading report') || supportReport.startsWith('The report')} onClick={() => void copyReport()}>Copy report</Button><a className="button button-secondary" href={`${apiBasePath()}/admin/diagnostics/runs/${encodeURIComponent(selectedRun.id)}/report`}>Download report</a></div><textarea className="report-preview" aria-label="Sanitized support report preview" readOnly rows={12} value={supportReport || 'Loading report…'} /></div>}
+          {['queued', 'running', 'waiting_child', 'cancelling'].includes(selectedRun.status) ? <p className="muted">The diagnostic worker is running. This page refreshes from persisted state automatically.</p> : <div className="support-report"><h3>Sanitized support report</h3><p className="muted">Provider locations and detailed logs stay inside this deployment. Share the report manually through your approved support channel.</p><div className="run-actions"><Button kind="secondary" disabled={!supportReport} onClick={() => void copyReport()}>Copy report</Button><a className="button button-secondary" href={`${apiBasePath()}/admin/diagnostics/runs/${encodeURIComponent(selectedRun.id)}/report`}>Download report</a></div>{reportFailed ? <Notice tone="danger">The report could not be loaded. <Button kind="secondary" onClick={() => setReportAttempt(attempt => attempt + 1)}>Retry report</Button></Notice> : <textarea className="report-preview" aria-label="Sanitized support report preview" readOnly rows={12} value={supportReport || 'Loading report…'} />}</div>}
         </section>
         {state.resources?.length > 0 && <section className="panel"><div className="panel-heading"><div><div className="eyebrow">DESTINATION REVIEW</div><h2>Tracked resources and reconciliation holds</h2></div></div><p className="muted">Verify each destination in the provider. Uncertain targets stay held until cleanup is complete or absence is confirmed.</p>{state.resources.map((resource: any) => <div className="diagnostic-plan-case" key={resource.id}><div><StatusPill status={resource.state} /><b>{resource.check_key.replaceAll('.', ' ')}</b><small>{resource.provider} · {resource.resource_kind} · cleanup {resource.cleanup_status.replaceAll('_', ' ')}</small><small className="mono">{resource.target_label}</small><div className="run-actions">{resource.can_cleanup && <Button kind="secondary" disabled={Boolean(busy) || state.active_run_id} onClick={() => void cleanupResource(resource)}>{busy === `cleanup:${resource.id}` ? 'Cleaning…' : 'Retry safe PostgreSQL cleanup'}</Button>}{resource.can_resolve && <Button kind="danger" disabled={Boolean(busy) || state.active_run_id} onClick={() => void resolveResource(resource)}>{busy === `resolve:${resource.id}` ? 'Recording…' : 'Confirm cleanup or absence'}</Button>}</div></div></div>)}</section>}
       </>}

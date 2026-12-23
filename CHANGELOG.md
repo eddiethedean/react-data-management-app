@@ -9,6 +9,12 @@
 
 ### Fixed
 
+- Keep the CSV filename in sync with the selected pipeline and confirm unsaved edits on sign-out.
+- Warn when live updates stop, let owners reopen transfers from deleted pipelines, and retry a
+  failed diagnostic report without starting another suite.
+- Keep long pipeline names within the workspace, improve table contrast, label administrative
+  filters, show feedback by account and connection actions, and explain incomplete account links.
+
 - Choose a write mode the new destination supports when swapping a pipeline's source and destination.
   Ask for a destination again if the old source is missing or cannot be written to, and allow a swap
   only when both connections are ready for their new roles.
