@@ -160,6 +160,7 @@ from app.services.pipeline_preflight import (
 )
 from app.services.pipeline_runs import (
     ACTIVE_STATUSES,
+    ActiveRunError,
     RunConflictError,
     bind_legacy_postgres_creation,
     enqueue_run_result,
@@ -354,6 +355,8 @@ class StartRunInput(BaseModel):
     idempotency_key: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=16, max_length=64)
     ]
+    # Set only after the person confirmed a second transfer of a running pipeline.
+    allow_concurrent: bool = False
 
 
 class InviteInput(BaseModel):
@@ -2214,6 +2217,7 @@ async def _submit_pipeline_run(
     pipeline: PipelineDefinition,
     key: str,
     background_tasks: BackgroundTasks,
+    allow_concurrent: bool,
     parent: PipelineRun | None = None,
 ):
     pipeline_id = pipeline.id
@@ -2246,6 +2250,7 @@ async def _submit_pipeline_run(
             route_policy=route_allowed,
             writer_policy=lambda provider: writer_enabled(provider, settings=settings),
             browser_submission=True,
+            allow_concurrent=allow_concurrent,
         )
     except (
         PipelineReadinessError,
@@ -2262,7 +2267,7 @@ async def _submit_pipeline_run(
         )
         if replay is not None:
             return _run_start_response(db, replay, replayed=True)
-        if isinstance(exc, SubmissionsPaused):
+        if isinstance(exc, (SubmissionsPaused, ActiveRunError)):
             raise
         if isinstance(exc, PipelineReadinessError):
             outcome = preflight_failure(
@@ -2321,6 +2326,7 @@ async def start_pipeline(
         pipeline=pipeline,
         key=body.idempotency_key,
         background_tasks=background_tasks,
+        allow_concurrent=body.allow_concurrent,
     )
 
 
@@ -2450,6 +2456,7 @@ async def retry_run(
         pipeline=pipeline,
         key=body.idempotency_key,
         background_tasks=background_tasks,
+        allow_concurrent=body.allow_concurrent,
         parent=parent,
     )
 

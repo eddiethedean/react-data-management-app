@@ -432,7 +432,12 @@ def test_paused_submissions_leave_react_and_safe_replays_available(
 
     with SessionLocal() as db:
         set_submissions_paused(db, paused=False)
-    resumed = client.post(run_url, headers=api_headers, json={"idempotency_key": str(uuid4())})
+    # The first run is still queued, so a second one needs confirmation.
+    resumed = client.post(
+        run_url,
+        headers=api_headers,
+        json={"idempotency_key": str(uuid4()), "allow_concurrent": True},
+    )
     assert resumed.status_code == 200, resumed.text
     assert resumed.json()["run"]["id"] != run.json()["run"]["id"]
 
@@ -828,7 +833,7 @@ def test_pipeline_list_reports_the_newest_run_and_any_active_run(
         started = client.post(
             f"{API}/pipelines/{pipeline['id']}/runs",
             headers=api_headers,
-            json={"idempotency_key": str(uuid4())},
+            json={"idempotency_key": str(uuid4()), "allow_concurrent": True},
         )
         assert started.status_code == 200, started.text
         runs.append(started.json()["run"]["id"])
@@ -928,3 +933,60 @@ def test_unmatched_columns_message_stays_short():
     message = unmatched_columns_message([str(index) * 300 for index in range(8)])
     assert "and 3 more are not in the destination table." in message
     assert len(message) < 500
+
+
+def test_second_active_transfer_needs_confirmation(
+    client: TestClient, api_headers, demo_connections
+):
+    saved = client.post(
+        f"{API}/pipelines",
+        headers=api_headers,
+        json=_saved_csv_route(client, api_headers, "confirm_table"),
+    )
+    assert saved.status_code == 200, saved.text
+    pipeline_id = saved.json()["pipeline"]["id"]
+    runs = f"{API}/pipelines/{pipeline_id}/runs"
+
+    def submit(url: str, **body):
+        return client.post(url, headers=api_headers, json={"idempotency_key": str(uuid4())} | body)
+
+    first_key = str(uuid4())
+    first = submit(runs, idempotency_key=first_key)
+    assert first.status_code == 200, first.text
+    first_id = first.json()["run"]["id"]
+
+    refused = submit(runs)
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "run_active"
+    assert "already running" in refused.json()["detail"]
+    # Sending the first submission again still returns its own run.
+    again = submit(runs, idempotency_key=first_key)
+    assert again.status_code == 200 and again.json()["replayed"] is True
+    assert client.get(runs).json()["total"] == 1
+
+    confirmed_key = str(uuid4())
+    assert submit(runs, idempotency_key=confirmed_key).status_code == 409
+    second = submit(runs, idempotency_key=confirmed_key, allow_concurrent=True)
+    assert second.status_code == 200 and second.json()["replayed"] is False
+
+    # Retrying the first run is refused while the second is still active.
+    with SessionLocal() as db:
+        failed = db.get(PipelineRun, first_id)
+        assert failed is not None
+        failed.status = "failed"
+        failed.retryable = True
+        failed.verification_json = '{"data_impact":"unchanged"}'
+        db.commit()
+    retry = f"{API}/runs/{first_id}/retry"
+    assert submit(retry).json()["code"] == "run_active"
+    retried = submit(retry, allow_concurrent=True)
+    assert retried.status_code == 200, retried.text
+
+    # Once nothing is active, no confirmation is needed.
+    with SessionLocal() as db:
+        for run in db.scalars(
+            select(PipelineRun).where(PipelineRun.pipeline_definition_id == pipeline_id)
+        ):
+            run.status = "succeeded"
+        db.commit()
+    assert submit(runs).status_code == 200

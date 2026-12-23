@@ -139,7 +139,10 @@ stores previewed cell values.
 Starting a run and executing the transfer are separate transactions. The request reloads the saved
 definition with an ownership check, converts it to a typed, immutable snapshot, rechecks the route
 allowlist, creates a durable queued run, and returns. Concurrent submissions with the same
-owner-scoped idempotency token resolve to one run. A response-attached task normally starts the run
+owner-scoped idempotency token resolve to one run. A new submission for a pipeline that already has a
+queued or running transfer returns HTTP 409 with `"code": "run_active"`. Sending it again with
+`allow_concurrent: true` queues the second transfer after the person confirms it. The check and the
+insert share one lock, so simultaneous sessions can't both pass. A response-attached task normally starts the run
 promptly; the in-process supervisor also recovers queued or expired work after a restart.
 
 ```mermaid

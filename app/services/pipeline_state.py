@@ -92,6 +92,17 @@ class RunConflictError(ValueError):
     """Raised when a worker tries to mutate a run it no longer owns."""
 
 
+class ActiveRunError(ValueError):
+    """The pipeline already has a transfer in progress and nobody confirmed another."""
+
+    code = "run_active"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This pipeline is already running. Running it again can write the same rows twice."
+        )
+
+
 @dataclass
 class RunState:
     """Persistence-neutral state used by policy tests and non-SQL adapters."""
