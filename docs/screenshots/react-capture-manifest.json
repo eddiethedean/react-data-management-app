@@ -1,6 +1,6 @@
 {
-  "captured_at": "2026-12-08",
-  "application_revision": "7771ee83e9c683f93e78ca228a1689bff7fbecd4",
+  "captured_at": "2026-12-23",
+  "application_revision": "0c346e2e3284f498ae6434b668c3336b68a00229",
   "viewport": {
     "width": 1440,
     "height": 1000
@@ -12,79 +12,79 @@
       "file": "react-login.jpg",
       "route": "/login",
       "theme": "dark",
-      "sha256": "cb48859710dd85300c37257d40af59a4f36b8db35ea7856138d9058d18399764"
+      "sha256": "91b86ef032f1afbbfc06b395200d38a40410e7e0719cc6a5fd60b4af59845c63"
     },
     {
       "file": "react-connections.jpg",
       "route": "/security",
       "theme": "dark",
-      "sha256": "cb01888e6c7dc4202eb9a3a484e0a6efca8dd8dc7e052fa56c0eae1206afd6e3"
+      "sha256": "03c6eae15d0b4364bf90ec9301c0c837370509f9becc2b9b8548e49f14bd739b"
     },
     {
       "file": "react-transfer.jpg",
       "route": "/pipeline?run_id=<run-id>",
       "theme": "dark",
-      "sha256": "449c329f6ac34ed63aeb1c4fe42a76585bf5d05652fcc76ac98f06a857090d55"
+      "sha256": "3ac8d90a78f4c139172e22e2f5e5c3636f8e301a7b194cdd8faba37aa6803fa9"
     },
     {
       "file": "react-pipelines.jpg",
       "route": "/pipeline",
       "theme": "dark",
-      "sha256": "cfd0562d09a2d9daf20137829a2c72b09468e578772dbd7831ee992152d9c2d5"
+      "sha256": "4c10922df2b36d0d1f2d7fd9bf04e2ba8c6a9cc24a3daf4b7f9960e9cca29694"
     },
     {
       "file": "react-team.jpg",
       "route": "/admin/users",
       "theme": "dark",
-      "sha256": "b0b6eb0aadff58435ee2863a39568a60445d46b8ba764c2ea50b22edf5d692bf"
+      "sha256": "68e93a7181322719c454d30a0b061475459b15522d1cb15a3891a0c1614ee3fc"
     },
     {
       "file": "react-audit.jpg",
-      "route": "/admin/audit?event_type=auth.login&outcome=success&page=1",
+      "route": "/admin/audit",
       "theme": "dark",
-      "sha256": "239ca1005404f5055101a07c34d08f26999efbeb211e5732b3bf011a0bf708f4"
+      "sha256": "5ef49b0dab225b070cfc55681e62f6243d9269c5fe4c10f3d1bb7f4f5d1b94d3"
     },
     {
       "file": "react-diagnostics.jpg",
       "route": "/admin/diagnostics",
       "theme": "dark",
-      "sha256": "7556fe99b7caaaf741c2afc3eaf802a1cca107a22464a0c73c7edf4590e2b9d2"
+      "sha256": "ad7ba22f27c67af2078c832ba150724b9c9efa798860852e5fb6532b00a8b8d1"
     },
     {
       "file": "react-pipelines-light.jpg",
       "route": "/pipeline",
       "theme": "light",
-      "sha256": "8a244b690f8bc0ef45cc8ae4ed5c00f44abc9523aef06418cb755f9c19990c70"
+      "sha256": "d4f1b05fdfe2cc899b83edcdf6fd3381eea31edbf786c062a5d3dce0540ccf59"
     },
     {
       "file": "react-connections-light.jpg",
       "route": "/security",
       "theme": "light",
-      "sha256": "17df3daf2dd25491b865b6517434ed721c51817da70fb0b2062ceef8cd269280"
+      "sha256": "cd03fa4ab879080efedd6393044981ed779e38bc8fd629c12d7447e720b6a012"
     },
     {
       "file": "react-team-light.jpg",
       "route": "/admin/users",
       "theme": "light",
-      "sha256": "63815d6dd978b8fba32717be0502984a3677c9e61fca76120dc4f452fcfb7ea3"
+      "sha256": "cab2ae2a1aad35c4cb41b75a315bb171097e31f5b1200bc85fd935956d64aae3"
     },
     {
       "file": "react-audit-light.jpg",
-      "route": "/admin/audit?event_type=auth.login&outcome=success&page=1",
+      "route": "/admin/audit",
       "theme": "light",
-      "sha256": "beeb0d1ec209b27413ec248dd2c487aacc466052be253d16b19918be17b681c9"
+      "sha256": "6229b1c2142b9fe0b8b8faf3ee9acfb41436ccd4334291a224209f0998cef2d7"
     },
     {
       "file": "react-diagnostics-light.jpg",
       "route": "/admin/diagnostics",
       "theme": "light",
-      "sha256": "b490c7d307e98c0e2fa6d82d57c4098a31ffabb1d632c2d4f50fd5908dba4e42"
+      "sha256": "e6424c08b7b6bf9e061100923ba8ad662b866df46b9b2b7e0e7cd6dc99cf14e3"
     },
     {
       "file": "react-login-light.jpg",
       "route": "/login",
       "theme": "light",
-      "sha256": "afc242356bd60bceeeedafd86ae7c4fba179c45092001ae218a669e42e87ed3c"
+      "sha256": "b6202c2d618f1ada52d21b361f2c321459e965f33cff3f528c69b8ac0c95b25c"
     }
   ]
 }
