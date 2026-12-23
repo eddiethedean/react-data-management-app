@@ -7,7 +7,7 @@
 - Show each pipeline's last run in the list, with a filter for failed, running, successful and never-run
   pipelines.
 - Rename a pipeline without reviewing its source again.
-- Ask before starting a pipeline that is already running.
+- Ask before starting or retrying a transfer for a pipeline that is already running.
 - Show a not-found page with a way back, and a tab icon.
 
 ### Changed
@@ -21,7 +21,8 @@
   failed or an administrator asks for them. `GET /api/ui/v1/admin/audit` takes `include_routine=true`.
 - Use plain labels, colored statuses and one confirmation dialog throughout. Move **Delete** into a
   row menu, and reword Diagnostics around checks and test plans.
-- Follow the computer's light or dark setting until a person chooses a theme.
+- Follow the computer's light or dark setting until a person chooses a theme. Existing accounts keep
+  their saved theme. Run the `0035_system_color_mode` migration.
 - Raise text sizes, contrast and field borders, and give every page its own title.
 - Return to the same page after an ended session, and keep an unsaved pipeline open while signing in.
 - Updated the desktop parity behavior and documentation for the React/FastAPI interface.

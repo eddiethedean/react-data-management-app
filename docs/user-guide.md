@@ -186,7 +186,8 @@ under **Your pipelines**. Use **Edit** to change it or **Run** to execute its sa
 To change only the name, edit the name and save. The source does not need another review.
 
 **Last run** shows the newest result for each pipeline. Select it to open that run, or use
-**Last result** to list only pipelines whose last run failed, succeeded, is running, or never ran.
+**Last result** to list only pipelines whose last run failed or succeeded, that are running now, or
+that never ran.
 Choose **⋯ → Delete pipeline** to delete a saved pipeline.
 
 Select the pipeline name to see **Recent transfers**. Each run keeps the source and destination
@@ -197,7 +198,7 @@ You can't retry a transfer after its pipeline is deleted.
 ## Run a transfer
 
 Select **Run** on the saved pipeline. If that pipeline is already running, Data Mover asks before it
-starts a second transfer. The transfer panel opens at the top of the page and shows the source and
+starts or retries a second transfer. The transfer panel opens at the top of the page and shows the source and
 destination, current stage, measured row counts, impact, and recorded events. Open **Run schema
 and row counts** for the source and destination schemas, available counts, and observed changes.
 The verification label explains which evidence the provider supplied. When a run fails, the panel
@@ -226,7 +227,7 @@ before attempting another write.
 ## Appearance and accessibility
 
 The app follows your computer's light or dark setting until you use the header's **Toggle color
-theme** control, which saves your choice. To move directly to the main area by keyboard,
+theme** control, which saves your choice. Accounts created before this version keep their saved theme. To move directly to the main area by keyboard,
 press Tab on page entry and activate **Skip to main content**.
 
 ## Local seeded demo

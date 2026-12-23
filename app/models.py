@@ -59,8 +59,8 @@ class User(Base):
     phone: Mapped[str] = mapped_column(String(40), default="")
     preferred_color_mode: Mapped[str] = mapped_column(
         String(10),
-        default="dark",
-        server_default="dark",
+        default="system",
+        server_default="system",
     )
     status: Mapped[str] = mapped_column(String(20), default=UserStatus.PENDING.value, index=True)
     password_hash: Mapped[str | None] = mapped_column(Text, nullable=True)

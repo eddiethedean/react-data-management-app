@@ -17,7 +17,7 @@ export type User = {
   phone: string;
   status: string;
   roles: string[];
-  preferred_color_mode: 'light' | 'dark';
+  preferred_color_mode: 'light' | 'dark' | 'system';
   email_verified: boolean;
 };
 

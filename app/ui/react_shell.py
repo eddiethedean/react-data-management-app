@@ -90,7 +90,7 @@ def react_shell_response(request: Request, *, status_code: int = status.HTTP_200
             for mode, color in _THEME_COLORS.items()
         )
     )
-    icon = html.escape(mounted_path(request, "/assets/brand/frog/favicon.svg"), quote=True)
+    icon = html.escape(mounted_path(request, "/assets/brand/favicon.svg"), quote=True)
     title = html.escape(getattr(request.app.state.settings, "app_name", "Data Mover"), quote=True)
     links = "".join(
         f'<link rel="stylesheet" href="{html.escape(url, quote=True)}">' for url in styles

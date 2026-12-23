@@ -797,10 +797,12 @@ def test_unknown_page_serves_the_app_with_a_not_found_status(client: TestClient)
 def test_react_shell_has_an_icon_and_follows_the_computer_until_a_theme_is_saved(
     client: TestClient, api_headers
 ):
-    client.cookies.delete("data_mover_color_mode")
+    # Signing in does not choose a theme.
+    assert "data_mover_color_mode" not in client.cookies
+    assert client.get(f"{API}/account").json()["user"]["preferred_color_mode"] == "system"
     page = client.get("/login").text
-    assert 'rel="icon" type="image/svg+xml" href="/assets/brand/frog/favicon.svg"' in page
-    assert client.get("/assets/brand/frog/favicon.svg").status_code == 200
+    assert 'rel="icon" type="image/svg+xml" href="/assets/brand/favicon.svg"' in page
+    assert client.get("/assets/brand/favicon.svg").status_code == 200
     assert "data-theme=" not in page
     assert "(prefers-color-scheme: light)" in page
 

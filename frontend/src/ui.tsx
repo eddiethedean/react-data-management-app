@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 
 export const appMount = document.querySelector<HTMLMetaElement>('meta[name="app-mount"]')?.content || '';
 const appName = document.title || 'Data Mover';
@@ -124,11 +124,7 @@ export type IconName = keyof typeof icons;
 export function Icon({ name }: { name: IconName }) {
   return <svg className={`icon icon-${name}`} viewBox="0 0 24 24" aria-hidden="true">{icons[name]}</svg>;
 }
-export function BrandMark() {
-  // The artwork follows the page theme once one is chosen, and the computer's setting before that.
-  const theme = document.documentElement.dataset.theme;
-  return <img className="brand-mark" src={`${appMount}/assets/brand/frog/app-icon.svg${theme ? `#${theme}` : ''}`} width="38" height="38" alt="" />;
-}
+export function BrandMark() { return <span className="brand-mark" aria-hidden="true">DM</span>; }
 
 /* Confirmation dialog. Resolves true only when the person picks the action. */
 
@@ -202,6 +198,17 @@ export function RowMenu({ label, children }: { label: string; children: React.Re
 }
 
 /** Moves to a panel that opened elsewhere on the page. */
+const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+function watchSystemColor(changed: () => void) {
+  systemDark.addEventListener('change', changed);
+  return () => systemDark.removeEventListener('change', changed);
+}
+/** The theme on screen. Without a chosen theme, it is the computer's own setting. */
+export function useShownTheme(preference: 'light' | 'dark' | 'system'): 'light' | 'dark' {
+  const dark = useSyncExternalStore(watchSystemColor, () => systemDark.matches);
+  return preference === 'system' ? (dark ? 'dark' : 'light') : preference;
+}
+
 export function focusHeading(heading: HTMLElement | null) {
   heading?.focus({ preventScroll: true });
   heading?.scrollIntoView({ block: 'start' });

@@ -21,7 +21,7 @@ the task you want to complete.
 - **Provider behavior:** [PostgreSQL](providers/postgres.md), [MSS](providers/mss.md),
   [MCS-COP](providers/mcscop.md), [Databricks](providers/databricks.md).
 - **Database:** Apply [migrations](../migrations/README.md) before starting the app. The schema head
-  is `0034_repair_uncertain_publish`. Use `python -m app schema-status` to verify **Current** equals **Head**.
+  is `0035_system_color_mode`. Use `python -m app schema-status` to verify **Current** equals **Head**.
 - **Browser and CLI:** See the [stability contract](api/STABILITY.md) and [CLI commands](../README.md#cli-reference).
 - **Screens and common questions:** [Desktop gallery](screenshots/README.md) and [FAQ](faq.md).
 

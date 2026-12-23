@@ -6,7 +6,7 @@ import { RunPublicationDetails, RunSchemaDetails } from './runEvidence';
 import {
   accountEventLabel, appMount, BrandMark, browserName, ConfirmProvider, countLabel, durationLabel, focusHeading,
   formatTime, Icon, providerName, RowMenu, sentence, statusLabel, StatusPill, statusTone, Time, useConfirm, usePageTitle,
-  type IconName,
+  type IconName, useShownTheme,
 } from './ui';
 import './style.css';
 
@@ -24,7 +24,8 @@ function App() {
   ));
   const refresh = async () => {
     const session = await api<SessionBootstrap>('/session');
-    if (session.user) document.documentElement.dataset.theme = session.user.preferred_color_mode;
+    if (session.user?.preferred_color_mode === 'system') delete document.documentElement.dataset.theme;
+    else if (session.user) document.documentElement.dataset.theme = session.user.preferred_color_mode;
     setApiSession(session);
     setValue(session);
     setLoading(false);
@@ -278,8 +279,9 @@ function AppShell() {
   const { value, refresh, endSession } = useSession(); const confirm = useConfirm(); const draftDirty = useRef(false); const [keepDraft, setKeepDraft] = useState(false); const [logoutError, setLogoutError] = useState<unknown>(null);
   const mainContent = useRef<HTMLElement>(null);
   const user = value!.user!; const isAdmin = user.roles.includes('administrator');
+  const theme = useShownTheme(user.preferred_color_mode);
   async function toggleTheme() {
-    const color_mode = user.preferred_color_mode === 'dark' ? 'light' : 'dark';
+    const color_mode = theme === 'dark' ? 'light' : 'dark';
     try { await put('/account/theme', { color_mode }); await refresh(); }
     catch (error) { setLogoutError(error); }
   }
@@ -309,7 +311,7 @@ function AppShell() {
       <Link className="brand" to="/pipeline"><BrandMark /><span>Data Mover<small>Workspace</small></span></Link>
       <div className="topbar-right">
         <span className="environment-tag">{value?.features.demo ? 'DEMO' : 'SECURE WORKSPACE'}</span>
-        <button className="icon-button" onClick={() => void toggleTheme()} aria-label="Toggle color theme"><Icon name={user.preferred_color_mode === 'dark' ? 'sun' : 'moon'} /></button>
+        <button className="icon-button" onClick={() => void toggleTheme()} aria-label="Toggle color theme"><Icon name={theme === 'dark' ? 'sun' : 'moon'} /></button>
         <div className="user-chip"><span className="avatar">{(user.full_name || user.email).slice(0, 1).toUpperCase()}</span><span className="user-name">{user.full_name || user.email}<small>{isAdmin ? 'Administrator' : 'Member'}</small></span></div>
         <Button kind="ghost" onClick={() => void logout()}>Sign out</Button>
       </div>
@@ -379,10 +381,11 @@ function editableDraft(draft: any, decisions: Record<string, string>) {
 
 const deletedHistory = 'deleted-pipelines';
 const activeRunStatuses = ['queued', 'validating', 'extracting', 'loading', 'verifying'];
-const lastRunFilters: Record<string, (status: string) => boolean> = {
+const lastRunFilters: Record<string, (status: string, active: boolean) => boolean> = {
   '': () => true,
   failed: status => statusTone(status) === 'danger',
-  active: status => activeRunStatuses.includes(status),
+  // An earlier transfer can still be active after a newer one ends.
+  active: (_, active) => active,
   succeeded: status => status === 'succeeded',
   never: status => !status,
 };
@@ -401,6 +404,9 @@ function PipelinePage() {
   const [notice, setNotice] = useState('');
   const confirm = useConfirm();
   const starting = useRef(false);
+  const listRequests = useRef({ sent: 0, shown: 0 });
+  const focusTarget = useRef<Element | null>(null);
+  const [focusReturns, setFocusReturns] = useState(0);
   const runHeading = useRef<HTMLHeadingElement>(null);
   const formHeading = useRef<HTMLHeadingElement>(null);
   const listHeading = useRef<HTMLHeadingElement>(null);
@@ -496,6 +502,18 @@ function PipelinePage() {
     return () => window.removeEventListener('beforeunload', warn);
   }, [unsaved]);
   useEffect(() => { if (saveError) saveFeedback.current?.focus(); }, [saveError]);
+  // Buttons can't take focus while busy, so wait until they can.
+  useEffect(() => {
+    if (busy || !focusReturns) return;
+    const frame = requestAnimationFrame(() => {
+      const target = focusTarget.current;
+      setFocusReturns(0);
+      if (document.activeElement && document.activeElement !== document.body) return;
+      if (target instanceof HTMLElement && target.isConnected && target !== document.body) target.focus();
+      else listHeading.current?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [busy, focusReturns]);
   async function confirmDiscard() { return !unsaved || confirm(discardPipeline); }
   useEffect(() => { if (formOpened) focusHeading(formHeading.current); }, [formOpened]);
   useEffect(() => {
@@ -507,16 +525,19 @@ function PipelinePage() {
   async function load() {
     setLoading(true); setError(null);
     try {
-      const [providersResult, pipelinesResult] = await Promise.all([
-        api<{ items: any[] }>('/providers'), api<{ items: any[] }>('/pipelines'),
-      ]);
-      setProviders(providersResult.items); setItems(pipelinesResult.items);
+      const [providersResult] = await Promise.all([api<{ items: any[] }>('/providers'), refreshPipelines()]);
+      setProviders(providersResult.items);
       setLoaded(true);
     } catch (e) { setError(e); } finally { setLoading(false); }
   }
   async function refreshPipelines(): Promise<any[]> {
+    const request = ++listRequests.current.sent;
     const result = await api<{ items: any[] }>('/pipelines');
-    setItems(result.items);
+    // A slow response must not replace the list from a request sent after it.
+    if (request > listRequests.current.shown) {
+      listRequests.current.shown = request;
+      setItems(result.items);
+    }
     return result.items;
   }
   useEffect(() => { void load(); }, []);
@@ -635,10 +656,8 @@ function PipelinePage() {
     returnFocus(opener.current.run);
   }
   function returnFocus(target: Element | null) {
-    requestAnimationFrame(() => {
-      if (target instanceof HTMLElement && target.isConnected && target !== document.body) target.focus();
-      else listHeading.current?.focus();
-    });
+    focusTarget.current = target;
+    setFocusReturns(count => count + 1);
   }
   function showRun(value: any) {
     runSequence.current = maxSequence(value.events || []);
@@ -889,19 +908,22 @@ function PipelinePage() {
     await load();
     focusHeading(listHeading.current);
   }
+  async function confirmNoActiveRun(pipelineId: string, action: string) {
+    // Read the list again: a transfer may have started since it was loaded.
+    const current = (await refreshPipelines()).find(item => item.id === pipelineId);
+    return !current?.has_active_run || confirm({
+      title: `“${current.name}” is already running`,
+      message: 'Running it again queues a second transfer, which can write the same rows twice.',
+      action,
+    });
+  }
   async function start(pipeline: any) {
     if (starting.current) return;
     starting.current = true;
     opener.current.run = document.activeElement;
     setBusy(true); setError(null); setNotice('');
     try {
-      // Read the list again: a transfer may have started since it was loaded.
-      const current = (await refreshPipelines()).find(item => item.id === pipeline.id);
-      if (current?.has_active_run && !await confirm({
-        title: `“${pipeline.name}” is already running`,
-        message: 'Running it again queues a second transfer, which can write the same rows twice.',
-        action: 'Run again',
-      })) return;
+      if (!await confirmNoActiveRun(pipeline.id, 'Run again')) { returnFocus(opener.current.run); return; }
       const idempotency_key = runSubmissionKeys.current[pipeline.id] || crypto.randomUUID().replaceAll('-', '');
       runSubmissionKeys.current[pipeline.id] = idempotency_key;
       const result = await post<{ run: any }>(`/pipelines/${encodeURIComponent(pipeline.id)}/runs`, { idempotency_key });
@@ -928,15 +950,19 @@ function PipelinePage() {
     catch (e) { setError(e); }
   }
   async function retry() {
-    if (!run) return;
+    if (!run || starting.current) return;
+    starting.current = true;
+    const button = document.activeElement;
+    setBusy(true); setError(null);
     try {
+      if (!await confirmNoActiveRun(run.pipeline_id, 'Retry anyway')) { returnFocus(button); return; }
       const idempotency_key = retrySubmissionKeys.current[run.id] || crypto.randomUUID().replaceAll('-', '');
       retrySubmissionKeys.current[run.id] = idempotency_key;
       const result = await post<{ run: any }>(`/runs/${encodeURIComponent(run.id)}/retry`, { idempotency_key });
       delete retrySubmissionKeys.current[run.id];
       revealRun.current = result.run.id; showRun(result.run);
-    }
-    catch (e) { setError(e); }
+      void refreshPipelines().catch(() => {});
+    } catch (e) { setError(e); returnFocus(button); } finally { starting.current = false; setBusy(false); }
   }
   async function remove(item: any) {
     if (!await confirm({ title: `Delete “${item.name}”?`, message: 'You can still open its past transfers under Deleted pipeline runs.', action: 'Delete pipeline', danger: true })) return;
@@ -1091,7 +1117,7 @@ function PipelinePage() {
   const runPipelineName = items.find(item => item.id === run?.pipeline_id)?.name;
   // The open transfer is polled more often than the list, so it can hold the newer result.
   const lastRun = (item: any) => run?.pipeline_id === item.id && (!item.last_run || item.last_run.id === run.id) ? run : item.last_run;
-  const listedItems = items.filter(item => lastRunFilters[lastRunFilter](lastRun(item)?.status || ''));
+  const listedItems = items.filter(item => lastRunFilters[lastRunFilter](lastRun(item)?.status || '', item.has_active_run));
   return <>
     <PageTitle eyebrow="DATA OPERATIONS" title="Pipelines" description="Configure routes, review their data policies, and monitor durable transfers." actions={<div className="page-actions"><Link className="button button-secondary" to="/security">Manage connections</Link><Button disabled={busy} onClick={() => void newPipeline()}><Icon name="plus" /> New pipeline</Button></div>} />
     <ErrorText error={error} />
@@ -1113,7 +1139,7 @@ function PipelinePage() {
       {run.error_summary && <Notice tone={statusTone(run.status) === 'danger' ? 'danger' : 'info'}>{run.error_summary}</Notice>}
       {terminalRun && !stale && <p className="run-outcome">{runOutcome(run)}</p>}
       {run.reconciliation_required && <Notice tone="danger">Destination state needs review. Inspect the target before recording reconciliation.</Notice>}
-      <div className="run-actions">{!terminalRun && <Button kind="secondary" onClick={() => void cancel()}>Request cancellation</Button>}{run.reconciliation_required && !run.reconciliation_reviewed_at && <Button kind="secondary" onClick={() => void reconcile()}>I reviewed destination state</Button>}{terminalRun && run.publication?.releasable && (!run.reconciliation_required || run.reconciliation_reviewed_at) && <Button kind="secondary" onClick={() => void releaseTarget()}>Release table lock</Button>}{run.retryable && run.pipeline_id && <Button disabled={run.publication?.target_protected} onClick={() => void retry()}>Retry with new run</Button>}</div>
+      <div className="run-actions">{!terminalRun && <Button kind="secondary" onClick={() => void cancel()}>Request cancellation</Button>}{run.reconciliation_required && !run.reconciliation_reviewed_at && <Button kind="secondary" onClick={() => void reconcile()}>I reviewed destination state</Button>}{terminalRun && run.publication?.releasable && (!run.reconciliation_required || run.reconciliation_reviewed_at) && <Button kind="secondary" onClick={() => void releaseTarget()}>Release table lock</Button>}{run.retryable && run.pipeline_id && <Button disabled={busy || run.publication?.target_protected} onClick={() => void retry()}>Retry with new run</Button>}</div>
       {run.retryable && !run.pipeline_id && <p className="muted">This transfer can’t be retried because its pipeline was deleted.</p>}
       <dl className="run-endpoints" aria-label="Transfer endpoints">
         <div>
@@ -1222,7 +1248,7 @@ function PipelinePage() {
               <td><button className="table-primary" onClick={() => selectPipeline(item.id, true)}>{item.name}</button></td>
               <td><ProviderBadge provider={item.source_provider} /></td>
               <td><ProviderBadge provider={item.destination_provider} /></td>
-              <td>{last ? <button className="last-run" title={last.error_summary || undefined} aria-label={`Open last run of ${item.name}: ${statusLabel(last.status)}`} onClick={() => openRun(last.id)}><StatusPill status={last.status} /><small>{formatTime(last.finished_at || last.queued_at)}</small></button> : <span className="muted">Never run</span>}</td>
+              <td>{last ? <button className="last-run" title={last.error_summary || undefined} aria-label={`Open last run of ${item.name}: ${statusLabel(last.status)}`} onClick={() => openRun(last.id)}><StatusPill status={last.status} /><small>{formatTime(last.finished_at || last.queued_at)}</small>{item.has_active_run && !activeRunStatuses.includes(last.status) && <small>An earlier run is still active</small>}</button> : <span className="muted">Never run</span>}</td>
               <td className="nowrap">{new Date(item.updated_at).toLocaleDateString()}</td>
               <td className="row-actions"><Button kind="secondary" disabled={busy} onClick={() => void start(item)}>Run</Button><Button kind="ghost" disabled={busy} onClick={() => void edit(item)}>Edit</Button><RowMenu label={`More actions for ${item.name}`}>
                 <button type="button" onClick={() => selectPipeline(item.id, true)}>Show run history</button>

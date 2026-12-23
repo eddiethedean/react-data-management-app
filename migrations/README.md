@@ -16,7 +16,9 @@ Application startup and `create-admin` require the database to be at Alembic hea
    `python -m app create-admin --email admin@example.gov`. For an update, start the application
    and check an existing pipeline and run history.
 
-The current schema head is `0034_repair_uncertain_publish`. This upgrade flags prior uncertain
+The current schema head is `0035_system_color_mode`. It makes new accounts follow the computer's
+light or dark setting and leaves existing accounts' themes unchanged. Revision
+`0034_repair_uncertain_publish` flags prior uncertain
 publications that were reported as rolled back for destination review. Those destinations remain
 blocked until an operator verifies their state and records the review. Before applying the upgrade,
 list the affected run IDs with this read-only query.

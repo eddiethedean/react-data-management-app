@@ -953,8 +953,7 @@ def test_react_desktop_small_workspace_and_account_recovery(demo_server) -> None
         expect(page.get_by_role("heading", name="Personal details")).to_be_visible()
         expect(page.get_by_role("alert")).to_have_count(0)
 
-        page.get_by_role("button", name="Toggle color theme").click()
-        expect(page.locator("html")).to_have_attribute("data-theme", "light")
+        _choose_theme(page, "light")
         page.get_by_role("button", name="Sign out").click()
         expect(page.get_by_role("heading", name="Welcome back")).to_be_visible()
         page.reload()
@@ -1342,9 +1341,7 @@ def test_react_skip_link_preserves_deep_link_and_works_in_both_themes(demo_serve
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         _react_login(page, demo_server)
         for theme in ("dark", "light"):
-            if page.locator("html").get_attribute("data-theme") != theme:
-                page.get_by_role("button", name="Toggle color theme").click()
-                expect(page.locator("html")).to_have_attribute("data-theme", theme)
+            _choose_theme(page, theme)
             deep_link = f"{demo_server}/admin/audit?event_type=auth.login&outcome=success&saved=1"
             page.goto(deep_link)
             expect(page.get_by_role("heading", name="Audit log", exact=True)).to_be_visible()
@@ -1372,9 +1369,7 @@ def test_react_parity_screens_render_at_desktop_width_in_both_themes(demo_server
         ]
 
         for theme in ("dark", "light"):
-            if page.locator("html").get_attribute("data-theme") != theme:
-                page.get_by_role("button", name="Toggle color theme").click()
-                expect(page.locator("html")).to_have_attribute("data-theme", theme)
+            _choose_theme(page, theme)
             for path, heading in screens:
                 page.goto(f"{demo_server}{path}")
                 expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
@@ -1561,9 +1556,7 @@ def test_react_diagnostics_cost_warning_and_route_matrix_consent(demo_server) ->
         expect(warning).to_be_visible()
         expect(readiness).to_have_attribute("aria-describedby", "readiness-cost-warning")
 
-        if page.locator("html").get_attribute("data-theme") != "light":
-            page.get_by_role("button", name="Toggle color theme").click()
-            expect(page.locator("html")).to_have_attribute("data-theme", "light")
+        _choose_theme(page, "light")
         expect(warning).to_be_visible()
         readiness.click()
         expect(readiness).to_have_text("Submitting…")
@@ -1874,6 +1867,14 @@ def test_react_deleting_pipeline_updates_open_archive_and_blocks_retry(demo_serv
         expect(retry).to_have_count(0)
 
 
+def _choose_theme(page: Page, theme: str) -> None:
+    # The first toggle switches away from the computer's setting.
+    page.emulate_media(color_scheme="light" if theme == "dark" else "dark")
+    if page.locator("html").get_attribute("data-theme") != theme:
+        page.get_by_role("button", name="Toggle color theme").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", theme)
+
+
 def _mock_pipelines(page: Page, items: list[dict]) -> None:
     page.route(
         "**/api/ui/v1/pipelines",
@@ -1960,18 +1961,26 @@ def test_react_run_and_edit_stay_visible_in_a_long_list(demo_server) -> None:
         page.reload()
         last = page.get_by_role("row").filter(has_text="Route 25")
 
+        # Cancelling while lists still load must also return focus.
+        catalogs: list[Route] = []
+        page.route("**/catalog/postgres/namespaces", lambda route: catalogs.append(route), times=2)
         edit = last.get_by_role("button", name="Edit", exact=True)
         edit.click()
         heading = page.get_by_role("heading", name="Edit pipeline")
         expect(heading).to_be_focused()
         expect(heading).to_be_in_viewport()
         page.locator("form").get_by_role("button", name="Cancel").click()
+        expect(heading).to_have_count(0)
+        expect(edit).to_be_disabled()
+        for route in catalogs:
+            route.continue_()
         expect(edit).to_be_focused()
 
         run = last.get_by_role("button", name="Run", exact=True)
         run.click()
         expect(page.get_by_role("dialog", name="“Route 25” is already running")).to_be_visible()
         _answer(page, "Cancel")
+        expect(run).to_be_focused()
         assert started == []
         run.click()
         _answer(page, "Run again")
@@ -1995,6 +2004,83 @@ def test_react_run_and_edit_stay_visible_in_a_long_list(demo_server) -> None:
         page.get_by_label("Last result").select_option("succeeded")
         page.get_by_role("button", name="Show all pipelines").click()
         expect(rows).to_have_count(25)
+
+
+def test_react_retry_warns_while_another_transfer_is_active(demo_server) -> None:
+    item = _listed_pipeline(1, "failed", active=True)
+    failed = {
+        "id": "run-1",
+        "pipeline_id": "route-1",
+        "status": "failed",
+        "stage": "loading",
+        "data_impact": "unchanged",
+        "error_summary": "The destination was unavailable.",
+        "retryable": True,
+        "events": [],
+    }
+    retries: list[Route] = []
+
+    def retry(route: Route) -> None:
+        retries.append(route)
+        route.fulfill(json={"run": failed | {"id": "run-2", "status": "queued"}, "replayed": False})
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _react_login(page, demo_server)
+        _mock_pipelines(page, [item, _listed_pipeline(2, "succeeded")])
+        page.route("**/api/ui/v1/runs/run-1*", lambda route: route.fulfill(json={"run": failed}))
+        page.route("**/api/ui/v1/runs/run-1/retry", retry)
+        page.goto(f"{demo_server}/pipeline")
+
+        # A newer run failed while an earlier one is still active, so both filters list it.
+        rows = page.locator(".saved-routes tbody tr")
+        for option in ("active", "failed"):
+            page.get_by_label("Last result").select_option(option)
+            expect(rows).to_have_count(1)
+            expect(rows).to_contain_text("Route 1")
+            expect(rows).to_contain_text("An earlier run is still active")
+
+        rows.get_by_role("button", name="Open last run of Route 1").click()
+        button = page.get_by_role("button", name="Retry with new run")
+        button.click()
+        expect(page.get_by_role("dialog", name="“Route 1” is already running")).to_be_visible()
+        _answer(page, "Cancel")
+        expect(button).to_be_focused()
+        assert retries == []
+        button.click()
+        _answer(page, "Retry anyway")
+        expect(page.get_by_role("heading", name="Transfer queued")).to_be_visible()
+        assert len(retries) == 1
+
+
+def test_react_delayed_list_refresh_cannot_replace_a_newer_one(demo_server) -> None:
+    held: list[Route] = []
+    old = [_listed_pipeline(1, "failed", active=True), _listed_pipeline(2)]
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _react_login(page, demo_server)
+        _mock_pipelines(page, old)
+        page.goto(f"{demo_server}/pipeline")
+        rows = page.locator(".saved-routes tbody tr")
+        expect(rows).to_have_count(2)
+
+        # The list reloads by itself while a transfer is active. Hold that request.
+        page.route("**/api/ui/v1/pipelines", lambda route: held.append(route), times=1)
+        for _ in range(100):
+            if held:
+                break
+            page.wait_for_timeout(100)
+        _mock_pipelines(page, [_listed_pipeline(1, "succeeded")])
+        page.get_by_role("button", name="Refresh", exact=True).click()
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text("Succeeded")
+
+        assert len(held) == 1
+        with page.expect_response("**/api/ui/v1/pipelines"):
+            held[0].fulfill(json={"items": old})
+        page.evaluate("() => new Promise(done => requestAnimationFrame(() => setTimeout(done)))")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text("Succeeded")
 
 
 def test_react_renames_a_pipeline_without_reviewing_its_source(demo_server) -> None:
@@ -2087,11 +2173,25 @@ def test_react_sign_in_and_unknown_pages_follow_the_computers_color_setting(demo
             assert response is not None and response.status == 404
             expect(page.get_by_role("heading", name="This page doesn’t exist")).to_be_visible()
             expect(page).to_have_title("Page not found · Data Mover")
-            logo = page.locator(".brand-mark")
-            expect(logo).to_be_visible()
-            page.wait_for_function("() => document.querySelector('.brand-mark').naturalWidth > 0")
+            expect(page.locator(".brand-mark")).to_have_text("DM")
             assert page.evaluate(background) == colors[-1]
         assert colors == ["rgb(243, 246, 249)", "rgb(11, 18, 32)"]
+
+        page = browser.new_page(color_scheme="light")
+        _react_login(page, demo_server)
+        html = page.locator("html")
+        for scheme, color in zip(("light", "dark"), colors, strict=True):
+            page.emulate_media(color_scheme=scheme)
+            page.reload()
+            expect(page.get_by_role("heading", name="Pipelines", exact=True)).to_be_visible()
+            assert html.get_attribute("data-theme") is None
+            assert page.evaluate(background) == color
+        page.get_by_role("button", name="Toggle color theme").click()
+        expect(html).to_have_attribute("data-theme", "light")
+        page.reload()
+        expect(page.get_by_role("heading", name="Pipelines", exact=True)).to_be_visible()
+        expect(html).to_have_attribute("data-theme", "light")
+        assert page.evaluate(background) == colors[0]
 
 
 def test_react_audit_shows_routine_events_only_on_request(demo_server) -> None:
