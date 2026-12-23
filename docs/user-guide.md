@@ -113,9 +113,12 @@ and check the connection again.
 ## Build a pipeline
 
 Choose **Pipelines → New pipeline**. Give the pipeline a name, select a source and destination,
-review the source schema, choose a write mode, and select **Save pipeline**. Most remote
-connections appear in the picker after they show **Connected**. An untested Foundry destination
-can appear when it is eligible to create its first dataset.
+review the source schema, choose a write mode, and select **Save pipeline**. You can choose most
+remote providers once their connections show **Connected**. Others are marked **not connected**. An
+untested Foundry destination can be chosen when it is eligible to create its first dataset.
+
+If a save fails, the reason appears beside **Save pipeline**. Data Mover asks before it discards
+unsaved pipeline changes.
 
 ### Choose the source
 

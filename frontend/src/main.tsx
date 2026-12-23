@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { createBrowserRouter, Link, Navigate, Outlet, Route, RouterProvider, Routes, useBlocker, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api, apiBasePath, ApiError, del, patch, post, preauthPost, put, setApiSession, type SessionBootstrap } from './api';
 import { RunPublicationDetails, RunSchemaDetails } from './runEvidence';
 import './style.css';
@@ -14,6 +14,10 @@ const useSession = () => useContext(SessionContext);
 function App() {
   const [value, setValue] = useState<SessionBootstrap | null>(null);
   const [loading, setLoading] = useState(true);
+  // useBlocker needs a data router. The routes themselves stay in AppRoutes.
+  const [router] = useState(() => createBrowserRouter(
+    [{ path: '*', element: <AppRoutes /> }], { basename: appMount || undefined },
+  ));
   const refresh = async () => {
     const session = await api<SessionBootstrap>('/session');
     if (session.user) document.documentElement.dataset.theme = session.user.preferred_color_mode;
@@ -25,9 +29,7 @@ function App() {
   useEffect(() => { void refresh().catch(() => setLoading(false)); }, []);
   const context = useMemo(() => ({ value, loading, refresh }), [value, loading]);
   return <SessionContext.Provider value={context}>
-    <BrowserRouter basename={appMount || undefined}>
-      {loading ? <div className="boot-screen"><span className="spinner" />Loading Data Mover</div> : <AppRoutes />}
-    </BrowserRouter>
+    {loading ? <div className="boot-screen"><span className="spinner" />Loading Data Mover</div> : <RouterProvider router={router} />}
   </SessionContext.Provider>;
 }
 
@@ -278,11 +280,36 @@ const emptyDestinationKeys = {
   conflict_columns: '', primary_key_columns: '', auto_increment_primary_key: '',
 };
 
+const discardPipelineMessage = 'Discard your unsaved pipeline changes?';
+
+function providerReady(provider: any, side: RouteSide) {
+  if (['not_required', 'connected'].includes(provider.connection_status)) return true;
+  // An untested Foundry connection can still create its first dataset.
+  return side === 'destination' && provider.dataset_creation && provider.connection_status === 'untested';
+}
+
+function writeModesFor(provider: any, object: string): string[] {
+  return (provider?.write_modes || []).filter((mode: string) => {
+    if (provider.provider === 'databricks') return (mode === 'create') === (object === '__new__');
+    if (provider.provider === 'postgres' && object === '__new__') return mode !== 'upsert';
+    return true;
+  });
+}
+
+// Reviewing a source refreshes its locator and key, which are not edits by themselves.
+function editableDraft(draft: any, decisions: Record<string, string>) {
+  const { source_locator: _source, destination_locator: _destination, guardrail_source_key: _key, ...fields } = draft;
+  return JSON.stringify([fields, Object.entries(decisions).filter(([, action]) => action).sort()]);
+}
+
 function PipelinePage() {
   const [providers, setProviders] = useState<any[]>([]);
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
+  const [saveError, setSaveError] = useState<unknown>(null);
+  const saveFeedback = useRef<HTMLDivElement>(null);
+  const [savedForm, setSavedForm] = useState('');
   const [historySelection, setHistorySelection] = useState({ pipelineId: '', page: 1 });
   const [run, setRun] = useState<any | null>(null);
   const [formOpen, setFormOpen] = useState(false);
@@ -324,11 +351,7 @@ function PipelinePage() {
   const sourceProviders = providers.filter(provider => provider.source);
   const destinationProviders = providers.filter(provider => provider.destination && provider.writer_enabled);
   const selectedDestination = destinationProviders.find(provider => provider.provider === draft.destination_provider);
-  const modes = (selectedDestination?.write_modes || []).filter((mode: string) => {
-    if (draft.destination_provider === 'databricks') return (mode === 'create') === (draft.destination_object === '__new__');
-    if (draft.destination_provider === 'postgres' && draft.destination_object === '__new__') return mode !== 'upsert';
-    return true;
-  });
+  const modes = writeModesFor(selectedDestination, draft.destination_object);
   const queryRunId = searchParams.get('run_id') || '';
   const queryPipelineId = searchParams.get('pipeline_id') || '';
   const terminalRun = ['succeeded', 'failed', 'failed_needs_reconciliation', 'cancelled', 'blocked'].includes(run?.status || '');
@@ -345,6 +368,22 @@ function PipelinePage() {
   const reviewComplete = Boolean(review?.complete && !review?.blocked && actionableFindings.every((finding: any) =>
     guardrailDecision(finding, decisions),
   ));
+
+  const unsaved = formOpen && (editableDraft(draft, decisions) !== savedForm || Boolean(datasetParentRid || datasetName));
+  const blocker = useBlocker(({ currentLocation, nextLocation }) =>
+    unsaved && currentLocation.pathname !== nextLocation.pathname);
+  useEffect(() => {
+    if (blocker.state !== 'blocked') return;
+    if (window.confirm(discardPipelineMessage)) blocker.proceed(); else blocker.reset();
+  }, [blocker]);
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [unsaved]);
+  useEffect(() => { if (saveError) saveFeedback.current?.focus(); }, [saveError]);
+  function confirmDiscard() { return !unsaved || window.confirm(discardPipelineMessage); }
 
   async function load() {
     setLoading(true); setError(null);
@@ -640,7 +679,7 @@ function PipelinePage() {
     finally { setBusy(false); }
   }
   async function save(event: React.FormEvent) {
-    event.preventDefault(); setBusy(true); setError(null);
+    event.preventDefault(); setBusy(true); setError(null); setSaveError(null);
     try {
       const actions = actionableFindings.flatMap((finding: any) => {
         const action = guardrailDecision(finding, decisions);
@@ -656,7 +695,7 @@ function PipelinePage() {
       };
       const result = await post<{ pipeline: any }>('/pipelines', body);
       selectPipeline(result.pipeline.id, true); setFormOpen(false); await load();
-    } catch (e) { setError(e); } finally { setBusy(false); }
+    } catch (e) { setSaveError(e); } finally { setBusy(false); }
   }
   async function start(pipeline: any) {
     setBusy(true); setError(null);
@@ -700,11 +739,12 @@ function PipelinePage() {
     catch (e) { setError(e); }
   }
   async function edit(item: any) {
+    if (!confirmDiscard()) return;
     const sourceVersion = invalidateSelection('source');
     const destinationVersion = invalidateSelection('destination');
-    setBusy(true); setError(null); setUpload(null);
+    setBusy(true); setError(null); setSaveError(null); setUpload(null);
     setSourceNamespaces([]); setSourceObjects([]); setDestinationNamespaces([]); setDestinationObjects([]);
-    setShowDatasetCreate(false); setDatasetNotice('');
+    resetDatasetSetup();
     const policy = item.write_policy || {};
     const newTarget = Boolean(item.destination_create);
     const locator = item.source_locator || {};
@@ -726,7 +766,8 @@ function PipelinePage() {
       column_type_overrides: policy.column_type_overrides || {}, guardrail_source_key: actions.find(action => action.source_key)?.source_key || '',
     };
     setDraft(nextDraft); setSavedActions(actions);
-    setDecisions(Object.fromEntries(actions.map(action => [findingKey(action), storedDecision(action.action, action.review_key)])));
+    const savedDecisions = Object.fromEntries(actions.map(action => [findingKey(action), storedDecision(action.action, action.review_key)]));
+    setDecisions(savedDecisions); setSavedForm(editableDraft(nextDraft, savedDecisions));
     selectPipeline(item.id); setFormOpen(true); setDestinationReview(null);
     try {
       if (item.source_provider === 'csv' && item.source_upload_id) {
@@ -754,27 +795,36 @@ function PipelinePage() {
       if (sourceVersion === selectionVersion.current.source && destinationVersion === selectionVersion.current.destination) setError(e);
     } finally { setBusy(false); }
   }
+  function resetDatasetSetup() {
+    setShowDatasetCreate(false); setDatasetNotice(''); setDatasetParentRid(''); setDatasetName('');
+  }
   function closeDesigner() {
+    if (!confirmDiscard()) return;
     invalidateSelection('source');
     invalidateSelection('destination');
     setFormOpen(false);
   }
   function newPipeline() {
+    if (!confirmDiscard()) return;
     invalidateSelection('source');
     invalidateSelection('destination');
-    setShowDatasetCreate(false); setDatasetNotice(''); setError(null);
-    setDraft({ name: '', source_provider: '', destination_provider: '', write_mode: 'append', source_namespace: '', source_object: '', destination_namespace: '', destination_object: '', source_branch: '', destination_branch: '', destination_table_new: '', conflict_columns: '', primary_key_columns: '', auto_increment_primary_key: '', upsert_action: 'ignore', column_type_overrides: {} });
+    resetDatasetSetup(); setError(null); setSaveError(null);
+    const nextDraft = { name: '', source_provider: '', destination_provider: '', write_mode: 'append', source_namespace: '', source_object: '', destination_namespace: '', destination_object: '', source_branch: '', destination_branch: '', destination_table_new: '', conflict_columns: '', primary_key_columns: '', auto_increment_primary_key: '', upsert_action: 'ignore', column_type_overrides: {} };
+    setDraft(nextDraft); setSavedForm(editableDraft(nextDraft, {}));
     setUpload(null); selectPipeline(null); setFormOpen(true);
     setSourceNamespaces([]); setSourceObjects([]); setDestinationNamespaces([]); setDestinationObjects([]);
   }
   function swapRoute() {
-    if (draft.source_provider === 'csv' || draft.destination_object === '__new__') return;
+    if (!canSwap) return;
     invalidateSelection('source');
     invalidateSelection('destination');
-    setDraft((prev: any) => ({ ...prev, ...emptySourceSelection, source_provider: prev.destination_provider, destination_provider: prev.source_provider, source_namespace: prev.destination_namespace, destination_namespace: prev.source_namespace, source_object: prev.destination_object, destination_object: prev.source_object, source_locator: prev.destination_locator, destination_locator: prev.source_locator, source_branch: prev.destination_branch, destination_branch: prev.source_branch, destination_table_new: '', conflict_columns: '' }));
+    const nextModes = writeModesFor(swappedDestination, draft.source_object);
+    setDraft((prev: any) => ({ ...prev, write_mode: nextModes.includes(prev.write_mode) ? prev.write_mode : nextModes[0], ...emptySourceSelection, source_provider: prev.destination_provider, destination_provider: prev.source_provider, source_namespace: prev.destination_namespace, destination_namespace: prev.source_namespace, source_object: prev.destination_object, destination_object: prev.source_object, source_locator: prev.destination_locator, destination_locator: prev.source_locator, source_branch: prev.destination_branch, destination_branch: prev.source_branch, destination_table_new: '', conflict_columns: '' }));
     setSourceNamespaces(destinationNamespaces); setSourceObjects(destinationObjects); setDestinationNamespaces(sourceNamespaces); setDestinationObjects(sourceObjects);
   }
 
+  const swappedDestination = destinationProviders.find(provider => provider.provider === draft.source_provider);
+  const canSwap = Boolean(swappedDestination) && draft.destination_object !== '__new__';
   const selectedModes = modes.length ? modes : selectedDestination?.write_modes || [];
   const canCreate = draft.destination_provider === 'postgres' || Boolean(selectedDestination?.dataset_creation) || (draft.destination_provider === 'databricks' && Boolean(draft.destination_namespace));
   const destinationObjectOptions = destinationObjects.filter(item => !(['mss', 'mcscop'].includes(draft.destination_provider) && !String(item.name).toLowerCase().endsWith('.parquet')));
@@ -824,7 +874,8 @@ function PipelinePage() {
         <Field label="Pipeline name"><TextInput required maxLength={120} value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} placeholder="Daily customer export" /></Field>
         <div className="two-col">
           <div className="route-card"><div className="route-header"><span className="step-number">01</span><div><b>Source</b><small>Where data starts</small></div></div>
-            <Field label="Provider"><SelectInput required value={draft.source_provider} onChange={event => choose('source', event.target.value)}><option value="">Choose source</option>{sourceProviders.map(provider => <option key={provider.provider} value={provider.provider}>{provider.label}</option>)}</SelectInput></Field>
+            <Field label="Provider"><SelectInput required value={draft.source_provider} onChange={event => choose('source', event.target.value)}><option value="">Choose source</option><ProviderOptions providers={sourceProviders} side="source" /></SelectInput></Field>
+            <ConnectionHint providers={sourceProviders} side="source" />
             {draft.source_provider === 'csv' ? <Field label="CSV file" hint={upload ? `${upload.row_count} rows · ${upload.column_count || upload.columns?.length || 0} columns` : 'UTF-8 CSV, up to 5 MiB'}><TextInput type="file" accept=".csv,text/csv" onChange={event => void onCsv(event.target.files?.[0])} /></Field> : draft.source_provider && <>
               <div className="catalog-controls"><Button type="button" kind="secondary" onClick={() => void loadNamespaces('source')}>Load {sourceProviders.find(provider => provider.provider === draft.source_provider)?.namespaces_label || 'namespaces'}</Button></div>
               {sourceNamespaces.length > 0 && <Field label={sourceProviders.find(provider => provider.provider === draft.source_provider)?.namespaces_label || 'Namespace'}><SelectInput value={draft.source_namespace} onChange={event => void loadObjects('source', event.target.value)}><option value="">Choose namespace</option>{sourceNamespaces.map(namespace => <option key={namespace.name} value={namespace.name}>{namespace.display_name || namespace.name}</option>)}</SelectInput></Field>}
@@ -836,7 +887,8 @@ function PipelinePage() {
           </div>
           <div className="route-connector"><span>→</span></div>
           <div className="route-card"><div className="route-header"><span className="step-number step-destination">02</span><div><b>Destination</b><small>Where data lands</small></div></div>
-            <Field label="Provider"><SelectInput required value={draft.destination_provider} onChange={event => choose('destination', event.target.value)}><option value="">Choose destination</option>{destinationProviders.map(provider => <option key={provider.provider} value={provider.provider}>{provider.label}</option>)}</SelectInput></Field>
+            <Field label="Provider"><SelectInput required value={draft.destination_provider} onChange={event => choose('destination', event.target.value)}><option value="">Choose destination</option><ProviderOptions providers={destinationProviders} side="destination" /></SelectInput></Field>
+            <ConnectionHint providers={destinationProviders} side="destination" />
             {draft.destination_provider && <><Button type="button" kind="secondary" onClick={() => void loadNamespaces('destination')}>Load {selectedDestination?.namespaces_label || 'namespaces'}</Button>
               {destinationNamespaces.length > 0 && <Field label={selectedDestination?.namespaces_label || 'Namespace'}><SelectInput value={draft.destination_namespace} onChange={event => void loadObjects('destination', event.target.value)}><option value="">Choose namespace</option>{destinationNamespaces.map(namespace => <option key={namespace.name} value={namespace.name}>{namespace.display_name || namespace.name}</option>)}</SelectInput></Field>}
               {draft.destination_namespace && <Field label={selectedDestination?.objects_label || 'Object'}><SelectInput value={draft.destination_object} onChange={event => { const object = event.target.value === '__new__' ? { name: '__new__' } : destinationObjects.find(item => item.name === event.target.value); setObject('destination', object); }}><option value="">Choose destination object</option>{destinationObjectOptions.map(object => <option key={object.name} value={object.name}>{object.display_name || object.name}</option>)}{canCreate && <option value="__new__">＋ Create a new destination…</option>}</SelectInput></Field>}
@@ -847,7 +899,7 @@ function PipelinePage() {
             </>}
           </div>
         </div>
-        {draft.source_provider && draft.destination_provider && <div className="route-swap"><Button type="button" kind="ghost" disabled={draft.source_provider === 'csv' || draft.destination_object === '__new__'} onClick={swapRoute}>↔ Swap source and destination</Button></div>}
+        {draft.source_provider && draft.destination_provider && <div className="route-swap"><Button type="button" kind="ghost" disabled={!canSwap} onClick={swapRoute}>↔ Swap source and destination</Button></div>}
         {draft.destination_provider && <Field label="Write mode"><SelectInput value={draft.write_mode} onChange={event => { const mode = event.target.value; invalidateSelection('destination'); setDraft((prev: any) => ({ ...prev, write_mode: mode, conflict_columns: '' })); }}>{selectedModes.map((mode: string) => <option value={mode} key={mode}>{mode.replaceAll('_', ' ')}</option>)}</SelectInput></Field>}
         {draft.destination_provider === 'postgres' && draft.write_mode === 'upsert' && draft.destination_object !== '__new__' && <section className="policy-editor"><h3>Upsert key</h3><p className="muted">Select a primary or unique key already present on the PostgreSQL destination.</p><Button type="button" kind="secondary" disabled={!draft.destination_locator || busy} onClick={() => void inspectDestination()}>Review destination keys</Button>{destinationReview && (destinationKeys.length ? <><Field label="Conflict columns"><SelectInput required value={draft.conflict_columns} onChange={event => setDraft({ ...draft, conflict_columns: event.target.value })}><option value="">Choose a unique key</option>{destinationKeys.map((key: string[]) => <option value={key.join(',')} key={key.join(',')}>{key.join(', ')}</option>)}</SelectInput></Field><Field label="When a conflict occurs"><SelectInput value={draft.upsert_action || 'ignore'} onChange={event => setDraft({ ...draft, upsert_action: event.target.value })}><option value="ignore">Keep existing row</option><option value="update">Update existing row</option></SelectInput></Field></> : <Notice tone="danger">The selected table has no primary or unique key for upsert.</Notice>)}</section>}
         {draft.destination_provider === 'postgres' && draft.destination_object === '__new__' && ['append', 'replace'].includes(draft.write_mode) && <section className="policy-editor"><h3>New table key</h3><Field label="Primary key source columns" hint="Comma-separated source columns; leave blank to keep the source key when available."><TextInput value={draft.primary_key_columns || ''} onChange={event => setDraft({ ...draft, primary_key_columns: event.target.value })} /></Field><Field label="Auto-increment key name" hint="Choose this instead of source primary-key columns."><TextInput value={draft.auto_increment_primary_key || ''} onChange={event => setDraft({ ...draft, auto_increment_primary_key: event.target.value })} /></Field></section>}
@@ -857,6 +909,7 @@ function PipelinePage() {
           {reviewFindings.length > 0 ? <div className="finding-list">{reviewFindings.map((finding: any, index: number) => <div className="finding-row" key={`${findingKey(finding)}-${index}`}><div><b>{finding.column}</b><small>{finding.source || finding.detector}{finding.markers?.length ? ` · ${finding.markers.join(', ')}` : ''}</small></div><span>{finding.previouslySaved ? 'Previously reviewed' : finding.count == null ? 'Marked' : `${finding.count} matches`}{reviewChanged(finding, decisions) && ' · Changed since you kept it'}</span>{finding.table_level ? <StatusPill status="blocked" /> : <Field label="Action"><SelectInput value={guardrailDecision(finding, decisions)} onChange={event => setDecisions({ ...decisions, [findingKey(finding)]: storedDecision(event.target.value, finding.review_key) })}><option value="">Choose action</option><option value="hash">Hash values</option><option value="remove">Remove column</option>{finding.detector === 'ssn' && <option value="keep">Not sensitive, keep values</option>}{finding.previouslySaved && <option value="no_longer_needed">No longer needed</option>}</SelectInput></Field>}</div>)}</div> : <Notice tone="success">Review complete. No sensitive-data findings were detected.</Notice>}
           {review.schema.columns?.length > 0 && <div className="table-wrap schema-preview"><table><thead><tr><th>Source column</th><th>Detected type</th><th>Destination type</th><th>Nullable</th></tr></thead><tbody>{review.schema.columns.map((column: any) => <tr key={column.name}><td>{column.name}</td><td>{column.data_type || 'Unknown'}</td><td><SelectInput aria-label={`Destination type for ${column.name}`} value={draft.column_type_overrides?.[column.name] || 'auto'} onChange={event => { const overrides = { ...(draft.column_type_overrides || {}) }; if (event.target.value === 'auto') delete overrides[column.name]; else overrides[column.name] = event.target.value; setDraft({ ...draft, column_type_overrides: overrides }); }}><option value="auto">Use detected type</option><option value="text">Text</option><option value="boolean">Boolean</option><option value="smallint">Small integer</option><option value="integer">Integer</option><option value="bigint">Big integer</option><option value="real">Float (32-bit)</option><option value="double">Float (64-bit)</option><option value="decimal">Decimal</option><option value="date">Date</option><option value="timestamp">Timestamp</option><option value="time">Time</option><option value="interval">Interval / duration</option><option value="binary">Binary</option></SelectInput></td><td>{column.nullable ? 'Yes' : 'No'}</td></tr>)}</tbody></table></div>}
         </section>}
+        {Boolean(saveError) && <div ref={saveFeedback} tabIndex={-1} className="save-feedback"><ErrorText error={saveError} /></div>}
         <div className="form-actions"><Button type="button" kind="ghost" onClick={closeDesigner}>Cancel</Button><Button disabled={busy || !!sourceTask || !reviewComplete || !draft.source_object || !draft.destination_provider || !draft.destination_namespace || !draft.destination_object || (draft.destination_object === '__new__' && !draft.destination_table_new) || (draft.destination_provider === 'postgres' && draft.write_mode === 'upsert' && (!destinationReview || !draft.conflict_columns))}>{busy ? 'Saving…' : 'Save pipeline'}</Button></div>
       </form>
     </section>}
@@ -864,6 +917,16 @@ function PipelinePage() {
     {loading ? <LoadingState /> : items.length === 0 ? <Empty title="No pipelines yet" detail="Create a route between a configured source and destination to begin." /> : <section className="panel"><div className="panel-heading"><div><div className="eyebrow">SAVED ROUTES</div><h2>Your pipelines <span className="count-badge">{items.length}</span></h2></div><Button kind="secondary" onClick={() => void load()}>Refresh</Button></div><div className="table-wrap"><table><thead><tr><th>Pipeline</th><th>Source</th><th>Destination</th><th>Write mode</th><th>Updated</th><th /></tr></thead><tbody>{items.map(item => <tr key={item.id} className={selected?.id === item.id ? 'row-selected' : ''}><td><button className="table-primary" onClick={() => selectPipeline(item.id, true)}>{item.name}</button><small className="subcell">{item.id.slice(0, 8)}</small></td><td><ProviderBadge provider={item.source_provider} /></td><td><ProviderBadge provider={item.destination_provider} /></td><td><span className="mode-tag">{item.write_mode}</span></td><td>{new Date(item.updated_at).toLocaleDateString()}</td><td className="row-actions"><Button kind="secondary" disabled={busy} onClick={() => void start(item)}>Run</Button><Button kind="ghost" disabled={busy} onClick={() => void edit(item)}>Edit</Button><button className="icon-button danger-icon" onClick={() => void remove(item)} aria-label={`Delete ${item.name}`}>×</button></td></tr>)}</tbody></table></div></section>}
     {selected && <section className="panel history-panel"><div className="panel-heading"><div><div className="eyebrow">RUN HISTORY · {selected.name}</div><h2>Recent transfers</h2></div><Button kind="secondary" onClick={() => setHistoryRefresh(current => current + 1)}>Refresh history</Button></div>{currentHistory?.error ? <ErrorText error={currentHistory.error} /> : !history ? <LoadingState /> : history.items.length === 0 ? <Empty title="No transfers yet" detail="Runs started from this pipeline will appear here." /> : <><div className="table-wrap"><table><thead><tr><th>Status</th><th>Stage</th><th>Attempt</th><th>Started</th><th>Rows loaded</th><th>Impact</th><th /></tr></thead><tbody>{history.items.map((entry: any) => <tr key={entry.id}><td><StatusPill status={entry.status} /></td><td>{entry.stage || '—'}</td><td>{entry.attempt}</td><td>{entry.started_at ? new Date(entry.started_at).toLocaleString() : new Date(entry.queued_at).toLocaleString()}</td><td>{entry.loaded_rows_measured ? entry.loaded_rows : '—'}</td><td>{entry.data_impact || '—'}</td><td><Button kind="secondary" onClick={() => openRun(entry.id)}>Open</Button></td></tr>)}</tbody></table></div><div className="pagination-row"><Button kind="ghost" disabled={history.page <= 1} onClick={() => setHistoryPage(history.page - 1)}>Previous</Button><span>Page {history.page} of {history.pages} · {history.total} runs</span><Button kind="ghost" disabled={history.page >= history.pages} onClick={() => setHistoryPage(history.page + 1)}>Next</Button></div></>}</section>}
   </>;
+}
+function ProviderOptions({ providers, side }: { providers: any[]; side: RouteSide }) {
+  return <>{providers.map(provider => {
+    const ready = providerReady(provider, side);
+    return <option key={provider.provider} value={provider.provider} disabled={!ready}>{provider.label}{ready ? '' : ' (not connected)'}</option>;
+  })}</>;
+}
+function ConnectionHint({ providers, side }: { providers: any[]; side: RouteSide }) {
+  if (providers.every(provider => providerReady(provider, side))) return null;
+  return <small>To use another provider, <Link to="/security">set up its connection</Link>.</small>;
 }
 type GuardrailSelection = { detector: string; column: string; action: string; source_key?: string; review_key?: string };
 // A keep decision covers only the matched values that were reviewed, so it carries their key.

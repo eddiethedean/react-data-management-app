@@ -565,6 +565,36 @@ def test_shell_security_headers_and_missing_asset_bundle(
     assert client.get("/health").json()["status"] == "ok"
 
 
+def test_unconfigured_provider_is_marked_and_explained(client: TestClient, api_headers):
+    statuses = {
+        item["provider"]: item["connection_status"]
+        for item in client.get(f"{API}/providers").json()["items"]
+    }
+    assert statuses["csv"] == "not_required"
+    assert statuses["mss"] == statuses["postgres"] == "not_configured"
+    response = client.get(f"{API}/catalog/mss/namespaces")
+    assert response.status_code == 409
+    assert "Add its credentials in Connections" in response.json()["detail"]
+
+
+def test_providers_require_sign_in(client: TestClient):
+    assert client.get(f"{API}/providers").status_code == 401
+
+
+def test_invalid_table_name_has_a_readable_error(client: TestClient, api_headers, demo_connections):
+    statuses = {
+        item["provider"]: item["connection_status"]
+        for item in client.get(f"{API}/providers").json()["items"]
+    }
+    assert statuses["postgres"] == "connected"
+    draft = _saved_csv_route(client, api_headers, "bad name!")
+    response = client.post(f"{API}/pipelines", headers=api_headers, json=draft)
+    assert response.status_code == 422
+    assert response.json()["detail"] == (
+        "PostgreSQL identifiers must be unquoted letters, numbers, or underscores."
+    )
+
+
 def test_provider_and_pipeline_mutations_keep_csv_owner_scoping(
     client: TestClient,
     api_headers,

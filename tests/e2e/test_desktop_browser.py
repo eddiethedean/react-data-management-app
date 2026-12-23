@@ -344,6 +344,143 @@ def test_react_clears_new_table_key_when_editing_the_destination(demo_server) ->
         assert result["write_policy"]["auto_increment_primary_key"] == ""
 
 
+def _pick_object(card, provider: str, load: str, labels: tuple[str, str], values) -> None:
+    card.get_by_label("Provider").select_option(provider)
+    card.get_by_role("button", name=load).click()
+    card.get_by_role("combobox", name=labels[0]).select_option(**values[0])
+    card.get_by_role("combobox", name=labels[1]).select_option(**values[1])
+
+
+def test_react_swap_uses_a_supported_write_mode(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        page.get_by_role("button", name="New pipeline").click()
+        page.get_by_label("Pipeline name").fill("Swapped route")
+        source, destination = page.locator(".route-card").all()
+        _pick_object(
+            source,
+            "mss",
+            "Load Dataset",
+            ("Dataset", "File"),
+            ({"index": 1}, {"value": "mission_orders.parquet"}),
+        )
+        _pick_object(
+            destination,
+            "postgres",
+            "Load Schema",
+            ("Schema", "Table"),
+            ({"value": "public"}, {"value": "asset_inventory"}),
+        )
+        expect(page.get_by_label("Write mode")).to_have_value("append")
+        page.get_by_role("button", name="Swap source and destination").click()
+        expect(page.get_by_label("Write mode")).to_have_value("replace")
+        source.get_by_role("button", name="Review source schema").click()
+        with page.expect_response(
+            lambda response: (
+                response.url.endswith("/api/ui/v1/pipelines") and response.request.method == "POST"
+            )
+        ) as saved:
+            page.get_by_role("button", name="Save pipeline").click()
+        assert saved.value.ok, saved.value.text()
+        pipeline = saved.value.json()["pipeline"]
+        assert (pipeline["destination_provider"], pipeline["write_mode"]) == ("mss", "replace")
+
+
+def test_react_save_error_is_visible_and_readable(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 800})
+        _react_login(page, demo_server)
+        page.get_by_role("button", name="New pipeline").click()
+        page.get_by_label("Pipeline name").fill("Bad table name")
+        source, destination = page.locator(".route-card").all()
+        source.get_by_label("Provider").select_option("csv")
+        source.locator("input[type=file]").set_input_files(
+            {"name": "source.csv", "mimeType": "text/csv", "buffer": b"id,value\n1,west\n"}
+        )
+        source.get_by_role("button", name="Review source schema").click()
+        _pick_object(
+            destination,
+            "postgres",
+            "Load Schema",
+            ("Schema", "Table"),
+            ({"value": "public"}, {"value": "__new__"}),
+        )
+        name = destination.get_by_label("New table name")
+        name.fill("bad name!")
+        page.get_by_role("button", name="Save pipeline").click()
+        error = page.get_by_role("alert")
+        expect(error).to_contain_text("letters, numbers, or underscores")
+        expect(error).not_to_contain_text("pydantic")
+        expect(error).to_be_in_viewport()
+        expect(page.locator(".save-feedback")).to_be_focused()
+        name.fill("good_name")
+        page.get_by_role("button", name="Save pipeline").click()
+        expect(page.get_by_role("row").filter(has_text="Bad table name")).to_be_visible()
+        expect(error).to_have_count(0)
+
+
+def test_react_unfinished_pipeline_needs_confirmation_to_discard(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        messages: list[str] = []
+        accept = False
+
+        def answer(dialog: Dialog) -> None:
+            messages.append(dialog.message)
+            if accept:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+
+        page.on("dialog", answer)
+        connections = page.get_by_role("link", name="Connections", exact=True)
+        connections.click()
+        page.get_by_role("link", name="Pipelines", exact=True).click()
+        new = page.get_by_role("button", name="New pipeline")
+        name = page.get_by_label("Pipeline name")
+        new.click()
+        new.click()
+        assert messages == []
+
+        name.fill("Unfinished")
+        new.click()
+        expect(name).to_have_value("Unfinished")
+        page.locator("form").get_by_role("button", name="Cancel").click()
+        expect(name).to_have_value("Unfinished")
+        connections.click()
+        expect(name).to_have_value("Unfinished")
+        page.evaluate("history.back()")
+        page.wait_for_timeout(250)
+        expect(page).to_have_url(f"{demo_server}/pipeline")
+        expect(name).to_have_value("Unfinished")
+        assert messages == ["Discard your unsaved pipeline changes?"] * 4
+
+        accept = True
+        connections.click()
+        expect(page.get_by_role("heading", name="Connections", exact=True)).to_be_visible()
+        assert len(messages) == 5
+
+
+def test_react_unconnected_provider_cannot_be_chosen(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        _react_login(page, demo_server)
+        base_api = f"{demo_server}/api/ui/v1"
+        headers = {"X-CSRF-Token": page.request.get(f"{base_api}/session").json()["csrf_token"]}
+        assert page.request.delete(f"{base_api}/connections/mss", headers=headers).ok
+        page.reload()
+        page.get_by_role("button", name="New pipeline").click()
+        for card in page.locator(".route-card").all():
+            option = card.locator('option[value="mss"]')
+            expect(option).to_have_text("MSS (not connected)")
+            expect(option).to_be_disabled()
+            expect(card.locator('option[value="postgres"]')).to_be_enabled()
+        page.get_by_role("link", name="set up its connection").first.click()
+        expect(page.get_by_role("heading", name="Connections", exact=True)).to_be_visible()
+
+
 def test_react_desktop_transfer_stages_and_reopened_history(demo_server, tmp_path) -> None:
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(
