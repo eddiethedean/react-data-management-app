@@ -14,6 +14,8 @@
   failed diagnostic report without starting another suite.
 - Keep long pipeline names within the workspace, improve table contrast, label administrative
   filters, show feedback by account and connection actions, and explain incomplete account links.
+- Keep action results visible and keyboard focus in place when a background reload fails, refresh an
+  open list of deleted pipeline runs after a deletion, and explain why those runs can't be retried.
 
 - Choose a write mode the new destination supports when swapping a pipeline's source and destination.
   Ask for a destination again if the old source is missing or cannot be written to, and allow a swap

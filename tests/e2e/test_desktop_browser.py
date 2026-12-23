@@ -1667,19 +1667,30 @@ def test_react_lost_live_updates_are_visible_and_recover_without_resubmission(de
         page = browser.new_page()
         _react_login(page, demo_server)
         requests = []
+        held: list[Route] = []
+        completed = {
+            "run": {
+                "id": "demo-run",
+                "status": "succeeded",
+                "data_impact": "verified",
+                "events": [],
+            }
+        }
 
         def monitor(route: Route):
             requests.append(route.request.method)
             if len(requests) == 2:
                 route.abort("internetdisconnected")
                 return
-            complete = len(requests) > 2
+            if len(requests) > 2:
+                held.append(route)
+                return
             route.fulfill(
                 json={
                     "run": {
                         "id": "demo-run",
-                        "status": "succeeded" if complete else "validating",
-                        "data_impact": "verified" if complete else "",
+                        "status": "validating",
+                        "data_impact": "",
                         "events": [],
                     }
                 }
@@ -1692,6 +1703,8 @@ def test_react_lost_live_updates_are_visible_and_recover_without_resubmission(de
         expect(live).not_to_contain_text("No destination effect recorded")
         expect(live).to_contain_text("Update unavailable")
         live.get_by_role("button", name="Refresh transfer").click()
+        expect(live.get_by_role("button", name="Refreshing…")).to_be_disabled()
+        held.pop().fulfill(json=completed)
         expect(live.get_by_role("heading", name="succeeded")).to_be_visible()
         expect(live.get_by_role("alert")).to_have_count(0)
         expect(live.locator(".metric").filter(has_text="Impact")).to_contain_text("verified")
@@ -1767,3 +1780,115 @@ def test_react_report_can_retry_on_same_completed_run(demo_server) -> None:
             in page.get_by_label("Sanitized support report preview").input_value()
         )
         assert page.url == url
+
+
+def test_react_reload_errors_keep_action_results_and_typing_focus(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        _react_login(browser.new_page(), demo_server)
+        page = browser.new_page()
+        _react_login(page, demo_server)
+        page.goto(f"{demo_server}/profile")
+        revoke = page.get_by_role("button", name="Revoke").first
+        expect(revoke).to_be_visible()
+        page.route(
+            "**/account/activity",
+            lambda route: route.fulfill(status=503, json={"detail": "Activity unavailable."}),
+        )
+        revoke.click()
+        expect(page.get_by_text("Session revoked.")).to_be_visible()
+        expect(page.get_by_role("alert")).to_contain_text("Activity unavailable.")
+
+        attempt = {
+            "id": "attempt",
+            "status": "starting",
+            "last_state": "PENDING",
+            "requested_at": "2026-01-01T00:00:00Z",
+            "poll_count": 1,
+            "error_summary": "",
+        }
+        failing = False
+
+        def attempts(route: Route) -> None:
+            if failing:
+                route.fulfill(status=503, json={"detail": "Status unavailable."})
+            else:
+                route.fulfill(json={"items": [attempt]})
+
+        page.route("**/connections/databricks/compute-attempts", attempts)
+        page.goto(f"{demo_server}/security")
+        card = page.locator(".connection-card").filter(has_text="PostgreSQL")
+        card.get_by_text("Edit credentials").click()
+        field = card.get_by_label("Application name")
+        field.fill("Review")
+        card.get_by_role("button", name="Save changes").click()
+        saved = card.get_by_text("PostgreSQL connection settings saved.")
+        expect(saved).to_be_visible()
+        expect(field).to_have_value("")
+        field.click()
+        page.keyboard.type("abc")
+        failing = True
+        expect(page.get_by_role("alert")).to_contain_text("Status unavailable.")
+        page.keyboard.type("def")
+        expect(field).to_have_value("abcdef")
+        expect(saved).to_be_visible()
+        expect(card.get_by_role("alert")).to_have_count(0)
+
+
+def test_react_deleting_pipeline_updates_open_archive_and_blocks_retry(demo_server) -> None:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page()
+        _react_login(page, demo_server)
+        deleted = False
+        pipeline = {
+            "id": "saved-route",
+            "name": "Saved route",
+            "source_provider": "csv",
+            "destination_provider": "postgres",
+            "write_mode": "append",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+
+        def run() -> dict[str, object]:
+            return {
+                "id": "failed-run",
+                "pipeline_id": None if deleted else "saved-route",
+                "status": "failed",
+                "stage": "loading",
+                "attempt": 1,
+                "queued_at": "2026-01-01T00:00:00Z",
+                "retryable": True,
+                "events": [],
+            }
+
+        def remove(route: Route) -> None:
+            nonlocal deleted
+            assert route.request.method == "DELETE"
+            deleted = True
+            route.fulfill(json={"deleted": True})
+
+        def archive(route: Route) -> None:
+            items = [run()] if deleted else []
+            route.fulfill(json={"items": items, "page": 1, "pages": 1, "total": len(items)})
+
+        page.route(
+            "**/api/ui/v1/pipelines",
+            lambda route: route.fulfill(json={"items": [] if deleted else [pipeline]}),
+        )
+        page.route("**/api/ui/v1/pipelines/saved-route", remove)
+        page.route("**/history/deleted-pipelines?*", archive)
+        page.route("**/runs/failed-run?*", lambda route: route.fulfill(json={"run": run()}))
+        page.goto(f"{demo_server}/pipeline?run_id=failed-run")
+        monitor = page.locator(".run-panel")
+        retry = monitor.get_by_role("button", name="Retry with new run")
+        expect(retry).to_be_visible()
+        page.get_by_role("button", name="Deleted pipeline runs").click()
+        history = page.locator(".history-panel")
+        expect(history).to_contain_text("No transfers from deleted pipelines.")
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.get_by_role("button", name="Delete Saved route").click()
+        expect(history.get_by_role("button", name="Open")).to_have_count(1)
+        expect(retry).to_have_count(0)
+        expect(monitor).to_contain_text("its pipeline was deleted")
+        page.reload()
+        expect(monitor).to_contain_text("its pipeline was deleted")
+        expect(retry).to_have_count(0)

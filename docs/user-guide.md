@@ -184,6 +184,7 @@ under **Your pipelines**. Use **Edit** to change it or **Run** to execute its sa
 Select the pipeline name to see **Recent transfers**. Each run keeps the source and destination
 from its own submission, even after you edit the pipeline. To find your transfers after deleting
 a pipeline, open **Deleted pipeline runs** below the saved routes and choose **Open** beside a run.
+You can't retry a transfer after its pipeline is deleted.
 
 ## Run a transfer
 

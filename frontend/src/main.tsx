@@ -328,6 +328,7 @@ function PipelinePage() {
   const csvPicker = useRef<HTMLInputElement>(null);
   const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
   const [stale, setStale] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const retryPoll = useRef<(() => void) | null>(null);
   const [providers, setProviders] = useState<any[]>([]);
   const [items, setItems] = useState<any[]>([]);
@@ -430,6 +431,7 @@ function PipelinePage() {
 
   useEffect(() => {
     setStale(false);
+    setRefreshing(false);
     setLastUpdate(null);
     if (!queryRunId) { setRun(null); runSequence.current = 0; return; }
     let alive = true;
@@ -469,6 +471,7 @@ function PipelinePage() {
           : current);
         setLastUpdate(new Date());
         setStale(false);
+        setRefreshing(false);
         delay = interval;
       } catch {
         if (!alive) return;
@@ -477,6 +480,7 @@ function PipelinePage() {
           void poll();
         };
         setStale(true);
+        setRefreshing(false);
         delay = Math.min(Math.round(delay * 1.8), 15000);
       }
       if (alive) timer = window.setTimeout(() => void poll(), delay);
@@ -524,6 +528,7 @@ function PipelinePage() {
     setRun(value);
     setLastUpdate(new Date());
     setStale(false);
+    setRefreshing(false);
     if (value.pipeline_id) selectPipeline(value.pipeline_id);
     setRunInUrl(value.id);
   }
@@ -784,8 +789,14 @@ function PipelinePage() {
   }
   async function remove(item: any) {
     if (!window.confirm(`Delete “${item.name}”? You can still open prior transfers under Deleted pipeline runs.`)) return;
-    try { await del(`/pipelines/${encodeURIComponent(item.id)}`); if (historySelection.pipelineId === item.id) selectPipeline(deletedHistory, true); await load(); }
-    catch (e) { setError(e); }
+    try {
+      await del(`/pipelines/${encodeURIComponent(item.id)}`);
+      // A finished run is no longer polled, so clear its pipeline here.
+      setRun((current: any) => current?.pipeline_id === item.id ? { ...current, pipeline_id: null } : current);
+      if (historySelection.pipelineId === item.id) selectPipeline(deletedHistory, true);
+      setHistoryRefresh(current => current + 1);
+      await load();
+    } catch (e) { setError(e); }
   }
   async function edit(item: any) {
     if (!confirmDiscard()) return;
@@ -905,7 +916,7 @@ function PipelinePage() {
       {stale && <Notice tone="danger">
         Live updates interrupted. Status and destination impact may have changed.
         {lastUpdate && <> Last updated {lastUpdate.toLocaleTimeString()}.</>}
-        {' '}<Button kind="secondary" onClick={() => retryPoll.current?.()}>Refresh transfer</Button>
+        {' '}<Button kind="secondary" disabled={refreshing} onClick={() => { setRefreshing(true); retryPoll.current?.(); }}>{refreshing ? 'Refreshing…' : 'Refresh transfer'}</Button>
       </Notice>}
       <dl className="run-endpoints" aria-label="Transfer endpoints">
         <div>
@@ -934,7 +945,8 @@ function PipelinePage() {
       </div>
       {run.error_summary && <Notice tone={run.status === 'failed' || run.status === 'failed_needs_reconciliation' ? 'danger' : 'info'}>{run.error_summary}</Notice>}
       {run.reconciliation_required && <Notice tone="danger">Destination state needs review. Inspect the target before recording reconciliation.</Notice>}
-      <div className="run-actions">{!terminalRun && <Button kind="secondary" onClick={() => void cancel()}>Request cancellation</Button>}{run.reconciliation_required && !run.reconciliation_reviewed_at && <Button kind="secondary" onClick={() => void reconcile()}>I reviewed destination state</Button>}{terminalRun && run.publication?.releasable && (!run.reconciliation_required || run.reconciliation_reviewed_at) && <Button kind="danger" onClick={() => void releaseTarget()}>Release table lock</Button>}{run.retryable && <Button disabled={run.publication?.target_protected} onClick={() => void retry()}>Retry with new run</Button>}</div>
+      <div className="run-actions">{!terminalRun && <Button kind="secondary" onClick={() => void cancel()}>Request cancellation</Button>}{run.reconciliation_required && !run.reconciliation_reviewed_at && <Button kind="secondary" onClick={() => void reconcile()}>I reviewed destination state</Button>}{terminalRun && run.publication?.releasable && (!run.reconciliation_required || run.reconciliation_reviewed_at) && <Button kind="danger" onClick={() => void releaseTarget()}>Release table lock</Button>}{run.retryable && run.pipeline_id && <Button disabled={run.publication?.target_protected} onClick={() => void retry()}>Retry with new run</Button>}</div>
+      {run.retryable && !run.pipeline_id && <p className="muted">This transfer can’t be retried because its pipeline was deleted.</p>}
       {run.publication && <RunPublicationDetails publication={run.publication} />}
       {(terminalRun || run.schema_evidence) && <RunSchemaDetails evidence={run.schema_evidence ?? null} />}
       {run.guardrail?.findings?.length > 0 && <section className="run-evidence"><h3>Sensitive-data decisions</h3>{run.guardrail.findings.map((finding: any, index: number) => <div className="finding-row" key={`${finding.detector}-${finding.column}-${index}`}><b>{finding.column}</b><span>{finding.source || finding.detector}</span><span>{finding.action ? `${finding.action} · ${finding.outcome || 'selected'}` : finding.outcome || 'review required'}</span></div>)}</section>}
@@ -1086,6 +1098,7 @@ function ConnectionsPage() {
   const [attempts, setAttempts] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [busy, setBusy] = useState('');
   const [values, setValues] = useState<Record<string, Record<string, string>>>({});
   const [clears, setClears] = useState<Record<string, string[]>>({});
@@ -1097,8 +1110,8 @@ function ConnectionsPage() {
       const [connections, compute] = await Promise.all([
         api<{ items: any[] }>('/connections'), api<{ items: any[] }>('/connections/databricks/compute-attempts'),
       ]);
-      setItems(connections.items); setAttempts(compute.items);
-    } catch (e) { setError(e); }
+      setItems(connections.items); setAttempts(compute.items); setLoadError(null);
+    } catch (e) { setLoadError(e); }
     finally { setLoading(false); }
   }
   useEffect(() => { void load(); }, []);
@@ -1175,7 +1188,7 @@ function ConnectionsPage() {
   const computeAttempts = attempts;
   return <>
     <PageTitle eyebrow="WORKSPACE SETTINGS" title="Connections" description="Manage encrypted provider credentials, runtime readiness, and connection health." />
-    {!feedbackProvider && <ErrorText error={error} />}
+    <ErrorText error={loadError} />
     {loading ? <LoadingState /> : <div className="connection-grid">{items.map(item => <section className="panel connection-card" key={item.provider}>
       <div className="connection-top"><div className={`provider-logo provider-${item.provider}`}>{item.mark || item.provider.slice(0, 2).toUpperCase()}</div><div><h2>{item.label}</h2><small>{item.configured ? 'Credentials saved securely' : 'Not configured'}</small></div><StatusPill status={item.status} /></div>
       {item.status_message && <p className="connection-message">{item.status_message}</p>}
@@ -1216,16 +1229,17 @@ function ProfilePage() {
   const [activity, setActivity] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [password, setPassword] = useState({ current_password: '', new_password: '', password_confirm: '' });
   async function load() {
     setLoading(true);
-    setError(null);
+    setLoadError(null);
     try {
       const [account, sessionResult, activityResult] = await Promise.all([api<any>('/account'), api<any>('/account/sessions'), api<any>('/account/activity')]);
       setData(account); setSessions(sessionResult.items); setActivity(activityResult.items);
-    } catch (e) { setError(e); } finally { setLoading(false); }
+    } catch (e) { setLoadError(e); } finally { setLoading(false); }
   }
   useEffect(() => { void load(); }, []);
   async function save(event: React.FormEvent) {
@@ -1245,7 +1259,7 @@ function ProfilePage() {
   }
   return <>
     <PageTitle eyebrow="PERSONAL SETTINGS" title="Account" description="Update your profile, review account activity, manage signed-in browsers, and change your password." />
-    {(!feedbackArea || !data) && <ErrorText error={error} />}
+    <ErrorText error={loadError} />
     {loading ? <LoadingState /> : !data ? <Button kind="secondary" onClick={() => void load()}>Retry loading Account</Button> : <div className="account-grid">
       <section className="panel"><div className="eyebrow">PROFILE</div><h2>Personal details</h2><form className="form-stack" onSubmit={save}><Field label="Email"><TextInput disabled value={data.user.email} /></Field><Field label="Full name"><TextInput value={data.user.full_name || ''} onChange={event => setData({ ...data, user: { ...data.user, full_name: event.target.value } })} /></Field><Field label="Organization"><TextInput value={data.user.organization || ''} onChange={event => setData({ ...data, user: { ...data.user, organization: event.target.value } })} /></Field><Field label="Job title"><TextInput value={data.user.job_title || ''} onChange={event => setData({ ...data, user: { ...data.user, job_title: event.target.value } })} /></Field><Field label="Phone"><TextInput value={data.user.phone || ''} onChange={event => setData({ ...data, user: { ...data.user, phone: event.target.value } })} /></Field><Button disabled={busy}>{busy ? 'Saving…' : 'Save profile'}</Button></form>
         {feedbackArea === 'profile' && <ActionFeedback error={error} notice={notice} />}
