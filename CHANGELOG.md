@@ -28,6 +28,23 @@
   rejects.
 - Record the run ID in Delta history when publishing through a warehouse that is not serverless, so
   an uncertain publication can be confirmed. The history entry previously held a literal `?`.
+- Require a destination review when PostgreSQL or Foundry does not confirm a publication, even if
+  local cleanup succeeds. The database upgrade also restores the review requirement for affected
+  runs previously reported as rolled back.
+- Let deployment operators find blocked PostgreSQL and Foundry runs and record an audited review
+  when the run owner is unavailable, including runs from deleted pipelines.
+- Include diagnostic transfer runs in operator reconciliation after their suite finishes.
+  Diagnostic scratch cleanup continues to require separate confirmation.
+- Let deployment operators record audited diagnostic scratch cleanup confirmation and release the
+  specific resource hold when the owner is unavailable.
+- Reject a PostgreSQL load that would round `DOUBLE PRECISION` values in an existing `REAL` column.
+  Most decimal fractions are affected. Set the column's destination type to Float (32-bit) to allow
+  the rounding. Demo mode applies the same rounding checks.
+- Stop a PostgreSQL append or replace run when its existing destination table has been dropped,
+  instead of recreating the table.
+- Keep hashed values consistent when a pipeline is deleted while its run is queued.
+- Show the latest run events, including a table lock release, for runs with more than 200 events.
+- Clear new-table key settings when a pipeline's PostgreSQL destination changes.
 - Keep the sign-in password field flexible while sizing the visibility button to its label.
 - Preserve the signed-out color theme on reload and show a retry when Account fails to load.
 - Show each run's saved source and destination, keep Audit log actions visible at desktop widths,

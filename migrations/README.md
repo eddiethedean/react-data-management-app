@@ -16,7 +16,20 @@ Application startup and `create-admin` require the database to be at Alembic hea
    `python -m app create-admin --email admin@example.gov`. For an update, start the application
    and check an existing pipeline and run history.
 
-The current schema head is `0033_diag_matrix_plan`.
+The current schema head is `0034_repair_uncertain_publish`. This upgrade flags prior uncertain
+publications that were reported as rolled back for destination review. Those destinations remain
+blocked until an operator verifies their state and records the review. Before applying the upgrade,
+list the affected run IDs with this read-only query.
+
+```sql
+SELECT id, user_id, pipeline_definition_id, finished_at
+FROM pipeline_runs
+WHERE status = 'failed' AND error_code = 'publish_uncertain'
+  AND data_impact = 'rolled_back';
+```
+
+After the upgrade, use the [operator reconciliation workflow](../docs/runbooks/pipeline-worker.md#when-the-run-owner-is-unavailable)
+to locate outstanding PostgreSQL and Foundry reviews and record the destination inspection.
 
 Use `make migrate` and `make schema-status` to run the same commands from the repository. The
 [deployment guide](../docs/deploy.md) shows how to run them for Posit Workbench and Connect.

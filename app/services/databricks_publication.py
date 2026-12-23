@@ -216,9 +216,11 @@ def release_publication_target(
         raise ValueError("Data Mover is still working on this Databricks table. Try again later.")
     if actor is not None and run.reconciliation_required and not run.reconciliation_reviewed_at:
         raise ValueError("Record your destination review before releasing the table lock.")
-    review_recorded = actor is None and reconciliation_review_pending(run)
-    if review_recorded:
-        mark_reconciliation_reviewed(db, run)
+    review_recorded = (
+        actor is None
+        and reconciliation_review_pending(run)
+        and mark_reconciliation_reviewed(db, run)
+    )
     previous_state = record.state
     record.state = "released"
     record.active_target_key = None

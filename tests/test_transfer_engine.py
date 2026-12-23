@@ -658,7 +658,8 @@ def test_polars_panic_rolls_back_the_open_destination(monkeypatch) -> None:
     assert raised.value.data_impact == DataImpact.ROLLED_BACK
 
 
-def test_failure_after_destination_commit_requires_reconciliation(monkeypatch) -> None:
+@pytest.mark.parametrize("acknowledged", [True, False])
+def test_failure_at_destination_commit_requires_reconciliation(monkeypatch, acknowledged) -> None:
     source = _Source()
     destination = _Destination()
     monkeypatch.setattr(transfer_engine, "route_allowed", lambda *_args: True)
@@ -674,6 +675,14 @@ def test_failure_after_destination_commit_requires_reconciliation(monkeypatch) -
     def fail_persistence(*args, **kwargs):
         raise RuntimeError("application database unavailable")
 
+    if not acknowledged:
+        original_finalize = destination.finalize
+
+        def lose_acknowledgment(session):
+            original_finalize(session)
+            raise ConnectorError(TransferErrorCode.PUBLISH_UNCERTAIN, "Commit reply was lost.")
+
+        monkeypatch.setattr(destination, "finalize", lose_acknowledgment)
     monkeypatch.setattr(transfer_engine.pipeline_runs, "complete_run", fail_persistence)
     snapshot = DefinitionSnapshot(
         name="commit boundary",
@@ -715,6 +724,8 @@ def test_failure_after_destination_commit_requires_reconciliation(monkeypatch) -
     assert destination.committed is True
     assert destination.aborted is True
     assert excinfo.value.code == TransferErrorCode.PUBLISH_UNCERTAIN
+    if not acknowledged:
+        assert excinfo.value.data_impact == DataImpact.UNCERTAIN
 
 
 def test_uncertain_destination_cleanup_promotes_original_failure_to_reconciliation(

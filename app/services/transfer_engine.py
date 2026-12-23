@@ -460,13 +460,15 @@ def _transform_schema_for_guardrails(schema: ObjectSchema, actions: dict[str, st
     return project_schema_for_guardrails(schema, actions)
 
 
-def _guardrail_hmac_key(settings: Settings, run: PipelineRun) -> bytes:
+def _guardrail_hmac_key(
+    settings: Settings, run: PipelineRun, snapshot: DefinitionSnapshot
+) -> bytes:
     key = settings.api_token_key_ring[settings.api_token_active_key_id]
     context = (
         b"data-mover-sensitive-guardrail-v1\x00"
         + str(run.user_id).encode("utf-8")
         + b"\x00"
-        + str(run.pipeline_definition_id or "").encode("utf-8")
+        + (snapshot.pipeline_id or run.pipeline_definition_id or "").encode("utf-8")
     )
     return hmac.new(key, context, hashlib.sha256).digest()
 
@@ -1238,7 +1240,7 @@ def execute_transfer(
         loaded_bytes = 0
         extracted_rows = 0
         extracted_bytes = 0
-        hmac_key = _guardrail_hmac_key(settings, run) if hashed_columns else b""
+        hmac_key = _guardrail_hmac_key(settings, run, snapshot) if hashed_columns else b""
         for batch in spool.batches():
             if lease_lost():
                 raise RunConflictError("This worker no longer holds the run lease.")
@@ -1451,6 +1453,9 @@ def execute_transfer(
                 "The destination committed, but final run-state persistence was not confirmed.",
                 retryable=False,
             ) from exc
+        if isinstance(exc, ConnectorError) and exc.code == TransferErrorCode.PUBLISH_UNCERTAIN:
+            exc.data_impact = DataImpact.UNCERTAIN
+            raise
         if abort_result == AbortResult.UNCERTAIN and not isinstance(exc, RunConflictError):
             raise ConnectorError(
                 TransferErrorCode.PUBLISH_UNCERTAIN,

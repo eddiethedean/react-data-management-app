@@ -36,7 +36,7 @@ from app.models import (
     User,
     utcnow,
 )
-from app.services.diagnostic_guards import SmokeSettlementLeaseLost
+from app.services.diagnostic_guards import DiagnosticCleanupUnavailable, SmokeSettlementLeaseLost
 from app.services.diagnostic_matrix import materialize_phase, preview_for_phase, validate_phase
 from app.services.diagnostic_matrix_catalog import PREFIX, SUITE, scenario_for_check
 from app.services.diagnostic_matrix_verification import MatrixFence, read_fixture
@@ -1262,7 +1262,7 @@ def settle_matrix(
         if resource.state == "cleanup_failed":
             return "succeeded", "failed", "matrix_cleanup_failed", details
         return "succeeded", "succeeded", "matrix_transfer_verified", details
-    except SmokeSettlementLeaseLost:
+    except (DiagnosticCleanupUnavailable, SmokeSettlementLeaseLost):
         raise
     except (ConnectorError, ValueError, LookupError, PermissionError):
         db.rollback()

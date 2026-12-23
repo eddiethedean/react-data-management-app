@@ -196,6 +196,7 @@ class ColumnTypeOverridesPolicy(BaseModel):
 
 class PostgresAppendPolicy(ColumnTypeOverridesPolicy):
     kind: Literal["postgres_append"] = "postgres_append"
+    allow_create: bool | None = None
     primary_key_columns: list[str] = Field(default_factory=list)
     auto_increment_primary_key: str = ""
 
@@ -242,6 +243,7 @@ class PostgresUpsertPolicy(ColumnTypeOverridesPolicy):
 
 class PostgresReplacePolicy(ColumnTypeOverridesPolicy):
     kind: Literal["postgres_replace"] = "postgres_replace"
+    allow_create: bool | None = None
     schema_policy: Literal["require_compatible", "recreate"] = "require_compatible"
     primary_key_columns: list[str] = Field(default_factory=list)
     auto_increment_primary_key: str = ""
@@ -302,6 +304,7 @@ WritePolicy = Annotated[
 
 class DefinitionSnapshot(BaseModel):
     version: int = 5
+    pipeline_id: str | None = None
     name: str
     source_provider: str
     destination_provider: str

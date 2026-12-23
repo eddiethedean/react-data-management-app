@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable
 from pathlib import Path
@@ -7,9 +8,18 @@ from typing import cast
 
 import pytest
 from alembic import command
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import URL, create_engine, inspect, text
+from sqlalchemy.orm import Session
 
+from app.api import _run_dto
+from app.connectors.locators import postgres_table
+from app.models import PipelineRun, User, utcnow
 from app.schema import alembic_config, assert_schema_current, current_revision, head_revision
+from app.services.pipeline_runs import (
+    reconciliation_review_pending,
+    record_reconciliation_review,
+    require_destination_reconciled,
+)
 
 
 def test_alembic_revision_ids_fit_version_table_limit() -> None:
@@ -43,6 +53,121 @@ def test_schema_check_rejects_empty_and_outdated_databases(tmp_path) -> None:
         assert current_revision(engine) == head_revision()
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "backend", ["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)]
+)
+def test_upgrade_restores_reconciliation_for_misclassified_publications(
+    backend, request, tmp_path
+) -> None:
+    if backend == "postgres":
+        dsn = request.getfixturevalue("postgresql").dsn()
+        url = URL.create(
+            "postgresql+psycopg",
+            username=dsn["user"],
+            host=dsn["host"],
+            port=dsn["port"],
+            database=dsn["database"],
+        )
+    else:
+        url = URL.create("sqlite", database=str(tmp_path / "publication.db"))
+
+    engine = create_engine(url)
+    config = alembic_config(url.render_as_string(hide_password=False))
+    before = "0033_diag_matrix_plan"
+    command.upgrade(config, before)
+    target = postgres_table("public", "historical_transfer")
+    finished_at = utcnow()
+    verification = {
+        "data_impact": "rolled_back",
+        "reconciliation_required": False,
+        "loaded_rows": 2,
+        "report_protocol": {"sqlstate": "08006"},
+    }
+    guardrail = {
+        "outcome": "failed",
+        "destination_outcome": "rolled_back",
+        "execution_outcome": "completed",
+    }
+    with Session(engine) as db:
+        user = User(email="upgrade@example.gov", email_original="upgrade@example.gov")
+        db.add(user)
+        db.flush()
+        for run_id, code, evidence, locator in (
+            ("uncertain", "publish_uncertain", json.dumps(verification), target),
+            ("rolled-back", "schema_drift", json.dumps(verification), target),
+            (
+                "invalid-evidence",
+                "publish_uncertain",
+                "[]",
+                postgres_table("public", "malformed_evidence"),
+            ),
+        ):
+            db.add(
+                PipelineRun(
+                    id=run_id,
+                    user_id=user.id,
+                    definition_snapshot_json=json.dumps(
+                        {"destination_provider": "postgres", "destination": locator.model_dump()}
+                    ),
+                    destination_connection_identity="test-destination",
+                    status="failed",
+                    stage="failed",
+                    error_code=code,
+                    data_impact="rolled_back",
+                    guardrail_json=json.dumps(guardrail),
+                    verification_json=evidence,
+                    finished_at=finished_at,
+                )
+            )
+        db.commit()
+        user_id = user.id
+
+    command.upgrade(config, "head")
+    with Session(engine) as db:
+        run = db.get(PipelineRun, "uncertain")
+        user = db.get(User, user_id)
+        assert run is not None and user is not None
+        assert run.finished_at == finished_at
+        view = _run_dto(run)
+        assert view["status"] == "failed_needs_reconciliation"
+        assert view["stage"] == "reconcile"
+        assert view["data_impact"] == "uncertain"
+        assert view["reconciliation_required"] is True
+        assert view["retryable"] is False
+        assert view["verification"] == {
+            **verification,
+            "failure_code": "publish_uncertain",
+            "data_impact": "uncertain",
+            "reconciliation_required": True,
+        }
+        assert view["guardrail"] == {
+            **guardrail,
+            "outcome": "reconciliation_required",
+            "destination_outcome": "reconciliation_required",
+        }
+        assert reconciliation_review_pending(run)
+        genuinely_rolled_back = db.get(PipelineRun, "rolled-back")
+        assert genuinely_rolled_back is not None
+        assert genuinely_rolled_back.status == "failed"
+        assert genuinely_rolled_back.data_impact == "rolled_back"
+        assert genuinely_rolled_back.verification_json == json.dumps(verification)
+        assert not reconciliation_review_pending(genuinely_rolled_back)
+        invalid_evidence = db.get(PipelineRun, "invalid-evidence")
+        assert invalid_evidence is not None and reconciliation_review_pending(invalid_evidence)
+        assert json.loads(invalid_evidence.verification_json or "{}")["data_impact"] == "uncertain"
+        destination = {
+            "user_id": user_id,
+            "provider": "postgres",
+            "destination": target,
+            "connection_identity": "test-destination",
+        }
+        with pytest.raises(ValueError, match="unresolved transfer outcome"):
+            require_destination_reconciled(db, **destination)
+        record_reconciliation_review(db, user=user, run_id=run.id)
+        require_destination_reconciled(db, **destination)
+    engine.dispose()
 
 
 def test_token_expiry_migration_preserves_credentials_and_defaults_to_unknown(tmp_path) -> None:

@@ -9,7 +9,7 @@ import shutil
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import Request
@@ -18,7 +18,12 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.connectors.errors import TransferErrorCode
-from app.connectors.locators import DefinitionSnapshot
+from app.connectors.locators import (
+    DefinitionSnapshot,
+    PostgresAppendPolicy,
+    PostgresReplacePolicy,
+    parse_locator,
+)
 from app.connectors.redaction import redact_mapping, redact_text
 from app.connectors.registry import route_allowed, writer_enabled
 from app.db_compat import execute_dml, insert_for, scalar_returning
@@ -389,7 +394,8 @@ def enqueue_run_result(
     ]
     if unresolved:
         raise ValueError(
-            "The previous transfer has uncertain destination state. Record reconciliation review before retrying."
+            "The previous transfer has uncertain destination state. Record reconciliation review "
+            f"for run {unresolved[0].id} before retrying."
         )
     latest_pipeline_run = db.scalar(
         select(PipelineRun)
@@ -419,6 +425,8 @@ def enqueue_run_result(
         raise ValueError("That saved pipeline uses an unsupported transfer route.")
     if not is_writer_enabled(snapshot.destination_provider):
         raise ValueError("That saved pipeline's destination writer is not enabled.")
+    if diagnostic_child is None:
+        snapshot = snapshot.model_copy(update={"pipeline_id": locked_pipeline.id})
     snapshot_json = snapshot.model_dump_json()
     if browser_submission and idempotency_token:
         facts = json.loads(snapshot_json)
@@ -546,12 +554,22 @@ def require_destination_reconciled(
                 ),
             )
         )
-    uncertain_runs = db.scalars(select(PipelineRun).where(*uncertain_run_filters)).all()
+    uncertain_runs = db.scalars(
+        select(PipelineRun)
+        .where(*uncertain_run_filters)
+        .order_by(
+            (PipelineRun.user_id == user_id).desc(),
+            PipelineRun.finished_at.desc(),
+            PipelineRun.id,
+        )
+    )
     for uncertain_run in uncertain_runs:
         if _reconciliation_reviewed(uncertain_run):
             continue
         try:
             snapshot_json = json.loads(uncertain_run.definition_snapshot_json or "{}")
+            if not isinstance(snapshot_json, dict):
+                continue
             uncertain_provider = str(snapshot_json.get("destination_provider") or "")
             uncertain_identity = diagnostic_target_identity_for(
                 uncertain_provider, snapshot_json.get("destination")
@@ -571,9 +589,14 @@ def require_destination_reconciled(
             and uncertain_identity == target_identity
             and connection_matches
         ):
-            raise ValueError(
-                "The destination has an unresolved transfer outcome. Record reconciliation review before retrying."
-            )
+            message = "The destination has an unresolved transfer outcome."
+            if uncertain_run.user_id == user_id:
+                message += (
+                    f" Record reconciliation review for run {uncertain_run.id} before retrying."
+                )
+            else:
+                message += " Ask a deployment operator to locate and review the blocking run."
+            raise ValueError(message)
 
 
 def _run_provider_summary(run: PipelineRun) -> str:
@@ -758,8 +781,11 @@ def reconciliation_review_pending(run: PipelineRun) -> bool:
     return _run_requires_reconciliation_review(run) and not _reconciliation_reviewed(run)
 
 
-def mark_reconciliation_reviewed(db: Session, run: PipelineRun) -> None:
-    """Record the review in the caller's transaction, so later runs can use the destination."""
+def mark_reconciliation_reviewed(db: Session, run: PipelineRun) -> bool:
+    """Record the first review in the caller's transaction."""
+
+    if _reconciliation_reviewed(run):
+        return False
 
     try:
         verification = json.loads(run.verification_json or "{}")
@@ -769,9 +795,25 @@ def mark_reconciliation_reviewed(db: Session, run: PipelineRun) -> None:
         verification = {}
     reviewed_at = utcnow()
     verification["reconciliation_reviewed_at"] = reviewed_at.isoformat()
-    run.reconciliation_reviewed_at = reviewed_at
-    run.verification_json = json.dumps(redact_mapping(verification), separators=(",", ":"))
+    updated = execute_dml(
+        db,
+        update(PipelineRun)
+        .where(
+            PipelineRun.id == run.id,
+            PipelineRun.status == run.status,
+            PipelineRun.reconciliation_reviewed_at.is_(None),
+        )
+        .values(
+            reconciliation_reviewed_at=reviewed_at,
+            verification_json=json.dumps(redact_mapping(verification), separators=(",", ":")),
+        )
+        .execution_options(synchronize_session=False),
+    )
+    if not updated.rowcount:
+        return False
+    db.expire(run, ["reconciliation_reviewed_at", "verification_json"])
     append_event(db, run, "Operator recorded reconciliation review.", stage="reconcile")
+    return True
 
 
 def owned_run(db: Session, *, user: User, run_id: str) -> PipelineRun:
@@ -826,7 +868,12 @@ def latest_run_map(db: Session, *, user: User, pipeline_ids: list[str]) -> dict[
 
 
 def events_after(
-    db: Session, *, run: PipelineRun, after_sequence: int = 0, limit: int | None = 200
+    db: Session,
+    *,
+    run: PipelineRun,
+    after_sequence: int = 0,
+    limit: int | None = 200,
+    latest: bool = False,
 ) -> list[PipelineRunEvent]:
     statement = (
         select(PipelineRunEvent)
@@ -834,11 +881,14 @@ def events_after(
             PipelineRunEvent.run_id == run.id,
             PipelineRunEvent.sequence > after_sequence,
         )
-        .order_by(PipelineRunEvent.sequence.asc())
+        .order_by(PipelineRunEvent.sequence.desc() if latest else PipelineRunEvent.sequence.asc())
     )
     if limit is not None:
         statement = statement.limit(max(1, limit))
-    return list(db.scalars(statement).all())
+    events = list(db.scalars(statement).all())
+    if latest:
+        events.reverse()
+    return events
 
 
 def append_event(
@@ -1367,10 +1417,10 @@ def fail_run(
         _refresh_and_require_lease(db, run, lease_token)
     code_value = str(code)
     failure_stage = run.stage
-    effective_needs_reconciliation = (
-        False
-        if data_impact == DataImpact.ROLLED_BACK
-        else needs_reconciliation or _failure_requires_reconciliation(run, code_value)
+    if code_value == TransferErrorCode.PUBLISH_UNCERTAIN.value:
+        data_impact = DataImpact.UNCERTAIN
+    effective_needs_reconciliation = data_impact != DataImpact.ROLLED_BACK and (
+        needs_reconciliation or _failure_requires_reconciliation(run, code_value)
     )
     resolved_impact = data_impact or _failure_data_impact(
         run, code_value, needs_reconciliation=effective_needs_reconciliation
@@ -1656,7 +1706,7 @@ def _reconciliation_reviewed(run: PipelineRun) -> bool:
 
 
 def snapshot_from_definition(pipeline: PipelineDefinition) -> DefinitionSnapshot:
-    return DefinitionSnapshot.model_validate_json(
+    snapshot = DefinitionSnapshot.model_validate_json(
         json.dumps(
             {
                 "version": pipeline.definition_version,
@@ -1673,6 +1723,37 @@ def snapshot_from_definition(pipeline: PipelineDefinition) -> DefinitionSnapshot
             }
         )
     )
+    policy = snapshot.write_policy
+    if pipeline.diagnostic_suite_id is None and isinstance(
+        policy, (PostgresAppendPolicy, PostgresReplacePolicy)
+    ):
+        snapshot.write_policy = policy.model_copy(
+            update={"allow_create": pipeline.destination_create}
+        )
+    return snapshot
+
+
+def bind_legacy_postgres_creation(
+    snapshot: DefinitionSnapshot, pipeline: PipelineDefinition | None, *, queued_at: datetime
+) -> None:
+    """Recover creation intent for a queued snapshot written before it was recorded."""
+    policy = snapshot.write_policy
+    if not isinstance(policy, (PostgresAppendPolicy, PostgresReplacePolicy)):
+        return
+    if policy.allow_create is not None:
+        return
+    if isinstance(policy, PostgresReplacePolicy):
+        allow_create = policy.schema_policy == "recreate"
+    else:
+        allow_create = bool(
+            pipeline is not None
+            and pipeline.destination_create
+            and pipeline.updated_at <= queued_at
+            and pipeline.destination_provider == "postgres"
+            and pipeline.write_mode == "append"
+            and parse_locator(json.loads(pipeline.destination_locator_json)) == snapshot.destination
+        )
+    snapshot.write_policy = policy.model_copy(update={"allow_create": allow_create})
 
 
 def _require_lease(run: PipelineRun, lease_token: str) -> None:

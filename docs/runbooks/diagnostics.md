@@ -99,10 +99,37 @@ for every generated object.
    operator and verify the exact target in the provider before removing it. For Foundry, preserve
    the source and sibling. For Databricks, check the target and private staging separately.
 3. Open the linked transfer if destination impact is uncertain. Follow the
-   [pipeline reconciliation procedure](pipeline-worker.md#reconciliation-review).
-4. Use **Confirm cleanup or absence** only after verifying the target and completing any required
-   cleanup or confirming its absence. An unresolved identity keeps the target on hold. Refresh
-   the suite to confirm settlement, then create a new preview for any new attempt.
+   [pipeline reconciliation procedure](pipeline-worker.md#reconciliation-review). If the owner is
+   unavailable, a deployment operator can find the linked PostgreSQL or Foundry run and record its
+   review [from the CLI](pipeline-worker.md#when-the-run-owner-is-unavailable). The scratch resource
+   remains held until the separate cleanup procedure confirms its disposition.
+4. The diagnostic owner can use **Confirm cleanup or absence** after verifying the target and
+   completing any required cleanup or confirming its absence. If the owner is unavailable, a
+   deployment operator can record the same confirmation from the CLI. Refresh the suite to confirm
+   settlement, then create a new preview for any new attempt.
+
+### Confirm manual cleanup as a deployment operator
+
+Use `python -m app list-reconciliation-runs --run-id "$RUN_ID"` to find the resource ID under
+`cleanup_holds` for a linked PostgreSQL or Foundry run. Use the diagnostic suite's tracked resource
+ID when it is already known. Wait for the suite and any linked transfer to finish, then record
+any required transfer reconciliation.
+
+Inspect the exact scratch resource using the provider's tools. Complete the required cleanup or
+verify the resource is absent, and check that no diagnostic operation is still using it. Leave
+the hold in place if the resource identity or cleanup outcome is uncertain. Then run:
+
+```bash
+python -m app confirm-diagnostic-cleanup --resource-id "$RESOURCE_ID" --cleanup-confirmed
+```
+
+The command records the confirmation and releases that resource's hold in the application
+database. It rejects confirmation while an automatic cleanup attempt holds the resource lock.
+If an attempt was interrupted and the lock was released, the resource can still show
+`cleaning`. After verifying its provider state and completing any required cleanup, run the
+same confirmation command. The audit entry
+`diagnostic.resource.cleanup_confirmed` includes the diagnostic suite and resource IDs, owner,
+previous state, and the operator's effective OS account and UID.
 
 ## Share a support report
 

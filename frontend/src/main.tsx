@@ -274,6 +274,9 @@ const emptySourceSelection = {
   source_object: '', source_locator: null, source_branch: '', source_upload_id: '',
   guardrail_source_key: '', column_type_overrides: {}, primary_key_columns: '',
 };
+const emptyDestinationKeys = {
+  conflict_columns: '', primary_key_columns: '', auto_increment_primary_key: '',
+};
 
 function PipelinePage() {
   const [providers, setProviders] = useState<any[]>([]);
@@ -358,7 +361,7 @@ function PipelinePage() {
     if (!queryRunId) { setRun(null); runSequence.current = 0; return; }
     let alive = true;
     setRun(null); runSequence.current = 0;
-    void api<{ run: any }>(`/runs/${encodeURIComponent(queryRunId)}?after_sequence=0&limit=200`)
+    void api<{ run: any }>(`/runs/${encodeURIComponent(queryRunId)}?latest=true&limit=8`)
       .then(result => {
         if (!alive) return;
         runSequence.current = maxSequence(result.run.events || []);
@@ -382,7 +385,7 @@ function PipelinePage() {
     let delay = interval;
     const poll = async () => {
       try {
-        const result = await api<{ run: any }>(`/runs/${encodeURIComponent(activeId)}?after_sequence=${runSequence.current}&limit=200`);
+        const result = await api<{ run: any }>(`/runs/${encodeURIComponent(activeId)}?latest=true&limit=8&after_sequence=${runSequence.current}`);
         if (!alive) return;
         const updates = result.run.events || [];
         runSequence.current = Math.max(runSequence.current, maxSequence(updates));
@@ -466,7 +469,7 @@ function PipelinePage() {
       setDraft((prev: any) => ({
         ...prev, destination_provider: provider, destination_namespace: '', destination_object: '',
         destination_locator: null, destination_branch: '', destination_table_new: '',
-        conflict_columns: '', write_mode: providers.find(item => item.provider === provider)?.write_modes?.[0] || 'append',
+        ...emptyDestinationKeys, write_mode: providers.find(item => item.provider === provider)?.write_modes?.[0] || 'append',
       }));
     }
   }
@@ -491,7 +494,7 @@ function PipelinePage() {
       setDestinationObjects([]);
       setDraft((prev: any) => ({
         ...prev, destination_namespace: namespace, destination_object: '', destination_locator: null,
-        destination_branch: '', destination_table_new: '', conflict_columns: '',
+        destination_branch: '', destination_table_new: '', ...emptyDestinationKeys,
       }));
     }
     setError(null);
@@ -522,7 +525,7 @@ function PipelinePage() {
       return {
         ...prev, destination_object: name, destination_locator: locator, destination_table_new: '',
         destination_branch: creating ? prev.destination_branch : locator?.branch || '',
-        conflict_columns: '', write_mode: mode,
+        ...emptyDestinationKeys, write_mode: mode,
       };
     });
   }

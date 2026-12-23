@@ -60,7 +60,8 @@ def test_decimal_ssn_requires_review_before_destination_preparation(
         "source_namespace": "uploaded",
         "destination_provider": "postgres",
         "destination_namespace": "public",
-        "destination_object": "numeric_ssn_review",
+        "destination_object": "__new__",
+        "destination_table_new": "numeric_ssn_review",
         "write_mode": "append",
     }
     preview = client.post(
@@ -139,7 +140,8 @@ def test_saved_content_decisions_protect_every_batch_and_keep_review_value_free(
         "source_namespace": "uploaded",
         "destination_provider": "postgres",
         "destination_namespace": "public",
-        "destination_object": "guardrail_acceptance",
+        "destination_object": "__new__",
+        "destination_table_new": "guardrail_acceptance",
         "write_mode": "append",
     }
     preview = client.post(
@@ -329,7 +331,8 @@ def test_a_keep_decision_covers_only_the_values_that_were_reviewed(
         "source_namespace": "uploaded",
         "destination_provider": "postgres",
         "destination_namespace": "public",
-        "destination_object": f"kept_orders_{changed}".lower(),
+        "destination_object": "__new__",
+        "destination_table_new": f"kept_orders_{changed}".lower(),
         "write_mode": "append",
         "guardrail_source_key": upload["guardrail_source_key"],
         "guardrail_actions": [keep],

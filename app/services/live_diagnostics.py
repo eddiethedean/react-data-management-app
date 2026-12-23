@@ -52,8 +52,10 @@ from app.services.catalogs import UserCatalog
 from app.services.databricks_publication import databricks_target_key
 from app.services.diagnostic_guards import (
     DiagnosticAdministratorUnavailable,
+    DiagnosticCleanupUnavailable,
     DiagnosticCredentialsStale,
     SmokeSettlementLeaseLost,
+    diagnostic_cleanup_lock,
 )
 from app.services.diagnostic_reports import (
     REPORT_CODES,
@@ -1778,7 +1780,7 @@ def reconcile_diagnostic_children(db: Session, settings: Settings | None = None)
                             # All phase writes are committed inside their fences; release
                             # any read/row locks before joining the heartbeat thread.
                             db.rollback()
-                except SmokeSettlementLeaseLost:
+                except (DiagnosticCleanupUnavailable, SmokeSettlementLeaseLost):
                     db.rollback()
                     continue
                 db.refresh(run)
@@ -1947,68 +1949,140 @@ def resolve_diagnostic_resource(
     db: Session, *, resource_id: str, user_id: str
 ) -> LiveDiagnosticResource:
     """Clear a target hold after its owner reconciles the provider resource."""
-    resource = db.scalar(
-        select(LiveDiagnosticResource)
-        .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
-        .where(
-            LiveDiagnosticResource.id == resource_id,
-            LiveDiagnosticRun.user_id == user_id,
-        )
-        .with_for_update()
-    )
-    if resource is None:
-        raise LookupError("Diagnostic resource not found.")
+    # Check visibility before revealing whether this resource is locked.
     if (
-        resource.check_key == "diagnostic.transfer.csv_postgres_smoke"
+        db.scalar(
+            select(LiveDiagnosticResource.id)
+            .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
+            .where(LiveDiagnosticResource.id == resource_id, LiveDiagnosticRun.user_id == user_id)
+        )
+        is None
+    ):
+        raise LookupError("Diagnostic resource not found.")
+    with diagnostic_cleanup_lock(db, resource_id):
+        resource, _, previous_state = _confirm_diagnostic_cleanup(
+            db, resource_id=resource_id, user_id=user_id
+        )
+        if previous_state is not None:
+            db.commit()
+            db.refresh(resource)
+        return resource
+
+
+def confirm_diagnostic_cleanup_as_operator(
+    db: Session, *, resource_id: str, operator_uid: int, operator_account: str | None
+) -> bool:
+    """Record manual scratch cleanup confirmation from the deployment CLI."""
+    from app.services.audit import record_event
+
+    with diagnostic_cleanup_lock(db, resource_id):
+        resource, suite, previous_state = _confirm_diagnostic_cleanup(
+            db, resource_id=resource_id, user_id=None
+        )
+        if previous_state is None:
+            return False
+        record_event(
+            db,
+            "diagnostic.resource.cleanup_confirmed",
+            target=suite.user,
+            detail={
+                "run_id": suite.id,
+                "resource_id": resource.id,
+                "check_key": resource.check_key,
+                "provider": resource.provider,
+                "previous_state": previous_state,
+                "source": "operator_command",
+                "cleanup_confirmed": True,
+                "operator_uid": operator_uid,
+                "operator_account": operator_account,
+            },
+        )
+        db.commit()
+    return True
+
+
+def _confirm_diagnostic_cleanup(
+    db: Session, *, resource_id: str, user_id: str | None
+) -> tuple[LiveDiagnosticResource, LiveDiagnosticRun, str | None]:
+    """Apply the shared cleanup checks and release one hold in the caller's transaction."""
+    from app.services.diagnostic_scratch import ACTIVE_RESOURCE_STATES
+    from app.services.pipeline_runs import reconciliation_review_pending
+    from app.services.pipeline_state import ACTIVE_STATUSES
+
+    statement = (
+        select(LiveDiagnosticResource, LiveDiagnosticRun)
+        .join(LiveDiagnosticRun, LiveDiagnosticRun.id == LiveDiagnosticResource.run_id)
+        .where(LiveDiagnosticResource.id == resource_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if user_id is not None:
+        statement = statement.where(LiveDiagnosticRun.user_id == user_id)
+    row = db.execute(statement).one_or_none()
+    if row is None:
+        raise LookupError("Diagnostic resource not found.")
+    resource, suite = row
+    if suite.status in ACTIVE_DIAGNOSTIC_STATUSES and (
+        user_id is None
+        or resource.check_key == "diagnostic.transfer.csv_postgres_smoke"
         or resource.check_key.startswith("matrix.")
     ):
-        suite = db.get(LiveDiagnosticRun, resource.run_id)
-        if suite is not None and suite.status in ACTIVE_DIAGNOSTIC_STATUSES:
-            raise ValueError(
-                "Wait until the smoke diagnostic finishes before resolving its resource."
-            )
-    if resource.state in {
-        "planned",
-        "creating",
-        "created",
-        "cleanup_due",
-        "cleaning",
-        "cleanup_failed",
-        "uncertain",
-        "reconciliation_required",
-        "manual_cleanup",
-    }:
-        resource.state = "resolved"
-        resource.cleanup_status = "removed"
-        child = db.scalar(
-            select(LiveDiagnosticChild).where(
-                LiveDiagnosticChild.run_id == resource.run_id,
-                LiveDiagnosticChild.check_key.in_(
-                    (resource.check_key, resource.check_key + ".seed")
-                ),
-                LiveDiagnosticChild.dispatch_state == "uncertain",
-            )
-        )
-        if child is not None:
-            if child.pipeline_run_id is not None:
-                from app.services.pipeline_runs import (
-                    _reconciliation_reviewed,
-                    _run_requires_reconciliation_review,
-                )
+        raise ValueError("Wait until the diagnostic suite finishes before resolving its resource.")
+    if resource.state not in ACTIVE_RESOURCE_STATES:
+        return resource, suite, None
 
-                linked_run = db.get(PipelineRun, child.pipeline_run_id)
-                if (
-                    linked_run is not None
-                    and _run_requires_reconciliation_review(linked_run)
-                    and not _reconciliation_reviewed(linked_run)
-                ):
-                    raise ValueError(
-                        "Review the linked pipeline run's reconciliation before resolving this hold."
-                    )
+    children = db.scalars(
+        select(LiveDiagnosticChild).where(
+            LiveDiagnosticChild.run_id == suite.id,
+            LiveDiagnosticChild.check_key.in_((resource.check_key, resource.check_key + ".seed")),
+        )
+    ).all()
+    for child in children:
+        if child.pipeline_run_id is not None:
+            linked_run = db.get(PipelineRun, child.pipeline_run_id, populate_existing=True)
+        else:
+            # A dispatch can commit its transfer before persisting the child link.
+            linked_run = db.scalar(
+                select(PipelineRun)
+                .where(
+                    PipelineRun.user_id == child.user_id,
+                    PipelineRun.idempotency_token == child.idempotency_token,
+                    PipelineRun.pipeline_definition_id == child.pipeline_definition_id,
+                )
+                .execution_options(populate_existing=True)
+            )
+        if linked_run is None:
+            continue
+        if linked_run.status in ACTIVE_STATUSES:
+            raise ValueError(
+                "Wait until the linked pipeline run finishes before resolving this hold."
+            )
+        if reconciliation_review_pending(linked_run):
+            raise ValueError(
+                "Review the linked pipeline run's reconciliation before resolving this hold."
+            )
+
+    previous_state = resource.state
+    updated = execute_dml(
+        db,
+        update(LiveDiagnosticResource)
+        .where(
+            LiveDiagnosticResource.id == resource.id,
+            LiveDiagnosticResource.state == previous_state,
+            LiveDiagnosticResource.updated_at == resource.updated_at,
+        )
+        .values(state="resolved", cleanup_status="removed")
+        .execution_options(synchronize_session=False),
+    )
+    db.refresh(resource)
+    if not updated.rowcount:
+        if resource.state in ACTIVE_RESOURCE_STATES:
+            raise ValueError("The diagnostic resource changed. Verify the destination again.")
+        return resource, suite, None
+    for child in children:
+        if child.dispatch_state == "uncertain":
             child.dispatch_state = "resolved"
-        db.commit()
-        db.refresh(resource)
-    return resource
+    return resource, suite, previous_state
 
 
 def prune_diagnostic_history(

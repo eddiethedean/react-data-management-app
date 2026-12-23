@@ -859,15 +859,18 @@ def test_worker_records_terminal_diagnostic_scratch_evidence(
 
 @pytest.mark.postgres
 @pytest.mark.parametrize(
-    "scenario",
+    ("access_app", "scenario"),
     [
-        "removed",
-        "already_removed",
-        "identity_changed",
-        "provider_failure",
-        "approval_changed",
-        "credentials_changed",
+        ("sqlite", "removed"),
+        ("sqlite", "already_removed"),
+        ("sqlite", "identity_changed"),
+        ("sqlite", "provider_failure"),
+        ("sqlite", "approval_changed"),
+        ("sqlite", "credentials_changed"),
+        ("sqlite", "interrupted_cleanup"),
+        ("postgres", "interrupted_cleanup"),
     ],
+    indirect=["access_app"],
 )
 def test_approved_postgres_scratch_http_lifecycle(
     access_app,
@@ -877,6 +880,7 @@ def test_approved_postgres_scratch_http_lifecycle(
     monkeypatch,
     request_settings_override,
     scenario,
+    capsys,
 ) -> None:
     """Real disposable database; preview and accept must never write a target."""
     import psycopg
@@ -891,6 +895,11 @@ def test_approved_postgres_scratch_http_lifecycle(
     from tests.helpers import API, USER_PASSWORD, csrf_headers, web_login
 
     credentials = tls_postgres_credentials
+    if get_settings().database_url.startswith("postgresql"):
+        with connect(credentials) as remote:
+            remote.autocommit = True
+            remote.execute("CREATE DATABASE diagnostic_scratch_test")
+        credentials = {**credentials, "database": "diagnostic_scratch_test"}
     approval = _postgres_approval(credentials)
     settings = get_settings().model_copy(
         update={"diagnostic_scratch_approvals": json.dumps([approval.model_dump(mode="json")])}
@@ -1002,6 +1011,101 @@ def test_approved_postgres_scratch_http_lifecycle(
     client.cookies.clear()
     web_login(client, owner.email, USER_PASSWORD)
     csrf = csrf_headers(client)
+    if scenario == "interrupted_cleanup":
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from app import cli
+        from app.connectors.registry import registry_context
+        from app.models import AuditEvent, User, UserStatus
+        from app.services.diagnostic_guards import SmokeSettlementLeaseLost
+
+        started, stop = Event(), Event()
+
+        def interrupt_delete(*args, **kwargs):
+            started.set()
+            assert stop.wait(timeout=15)
+            raise SmokeSettlementLeaseLost("Interrupted after recording the cleanup attempt.")
+
+        def attempt_cleanup():
+            with registry_context(runtime.connectors), SessionLocal() as db:
+                stored = db.get(UserSecret, secret_id)
+                assert stored is not None
+                approved = db.get(LiveDiagnosticPreview, preview_id)
+                assert approved is not None
+                return scratch.cleanup_tracked_resource(
+                    db,
+                    resource_id=resource_id,
+                    user_id=owner.id,
+                    settings=settings,
+                    destination_credentials=credentials,
+                    destination_secret_id=secret_id,
+                    destination_revision=stored.updated_at.isoformat(),
+                    expected_approval_digest=approved.approval_digest,
+                )
+
+        monkeypatch.setattr(connector, "delete_diagnostic_target", interrupt_delete)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "access-registry",
+                "confirm-diagnostic-cleanup",
+                "--resource-id",
+                resource_id,
+                "--cleanup-confirmed",
+            ],
+        )
+        audit_query = select(AuditEvent).where(
+            AuditEvent.event_type == "diagnostic.resource.cleanup_confirmed"
+        )
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            attempt = executor.submit(attempt_cleanup)
+            try:
+                assert started.wait(timeout=10)
+                with pytest.raises(SystemExit, match="in progress for this resource"):
+                    cli.main()
+                response = client.post(
+                    f"{API}/admin/diagnostics/resources/{resource_id}/resolve",
+                    headers=csrf,
+                    json={"confirm_reconciliation": True},
+                )
+                assert response.status_code == 409, response.text
+                assert "in progress for this resource" in response.json()["detail"]
+                retry = client.post(cleanup, headers=csrf)
+                assert retry.status_code == 409, retry.text
+                assert "in progress for this resource" in retry.json()["detail"]
+                with SessionLocal() as db:
+                    resource = db.get(LiveDiagnosticResource, resource_id)
+                    assert resource is not None and resource.state == "cleaning"
+                    assert resource.cleanup_status == "in_progress"
+                    assert db.scalar(audit_query) is None
+            finally:
+                stop.set()
+            with pytest.raises(SmokeSettlementLeaseLost):
+                attempt.result(timeout=10)
+
+        assert connector.identify_diagnostic_target(credentials, locator) == identity
+        with connect(credentials, settings) as remote:
+            remote.execute(sql.SQL("DROP TABLE {}").format(table))
+        with SessionLocal() as db:
+            account = db.get(User, owner.id)
+            assert account is not None
+            account.status = UserStatus.DISABLED
+            db.commit()
+        cli.main()
+        assert "Hold released" in capsys.readouterr().out
+        with SessionLocal() as db:
+            resource = db.get(LiveDiagnosticResource, resource_id)
+            assert resource is not None and resource.state == "resolved"
+            assert resource.cleanup_status == "removed"
+            audit = db.scalars(audit_query).one()
+            detail = json.loads(audit.detail)
+            assert detail["resource_id"] == resource_id
+            assert detail["previous_state"] == "cleaning"
+        return
+
     expected_state, expected_status = "removed", 200
     if scenario in {"already_removed", "identity_changed"}:
         with connect(credentials, settings) as remote:

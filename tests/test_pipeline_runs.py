@@ -19,8 +19,10 @@ import polars as pl
 import pytest
 from sqlalchemy import select
 
+from app.api import delete_pipeline_api
 from app.config import get_settings
 from app.connectors.errors import TransferErrorCode
+from app.connectors.locators import parse_snapshot
 from app.database import SessionLocal
 from app.domain.feedback import DataImpact
 from app.models import (
@@ -52,6 +54,7 @@ from app.services.pipeline_runs import (
 )
 from app.services.pipeline_state import RunConflictError
 from app.services.pipelines import save_pipeline
+from app.services.transfer_engine import _guardrail_hmac_key
 from app.worker import _cancel_flag, process_one
 
 
@@ -215,7 +218,16 @@ def test_worker_unexpected_failures_do_not_log_exception_values(
         assert failed.error_summary == "The transfer failed unexpectedly."
 
 
-def test_partial_write_is_persisted_as_reconciliation_required(access_app) -> None:
+@pytest.mark.parametrize(
+    ("code", "impact"),
+    [
+        (TransferErrorCode.PARTIAL_WRITE, None),
+        (TransferErrorCode.PUBLISH_UNCERTAIN, DataImpact.ROLLED_BACK),
+    ],
+)
+def test_uncertain_publication_is_persisted_as_reconciliation_required(
+    access_app, code, impact
+) -> None:
     with SessionLocal() as db:
         user = db.scalar(select(User).where(User.email == "admin@example.gov"))
         assert user is not None
@@ -231,8 +243,9 @@ def test_partial_write_is_persisted_as_reconciliation_required(access_app) -> No
         fail_run(
             db,
             run,
-            code=TransferErrorCode.PARTIAL_WRITE,
+            code=code,
             summary="The destination write was only partially acknowledged.",
+            data_impact=impact,
         )
 
         assert run.status == PipelineRunStatus.FAILED_NEEDS_RECONCILIATION.value
@@ -240,6 +253,53 @@ def test_partial_write_is_persisted_as_reconciliation_required(access_app) -> No
         facts = json.loads(run.verification_json or "{}")
         assert facts["data_impact"] == "uncertain"
         assert facts["reconciliation_required"] is True
+        assert _run_requires_reconciliation_review(run)
+
+
+@pytest.mark.parametrize("legacy_snapshot", [False, True])
+@pytest.mark.parametrize("creates_table", [False, True])
+def test_queued_run_preserves_hash_scope_and_creation_intent_after_pipeline_deletion(
+    access_app, demo_connections, legacy_snapshot, creates_table
+) -> None:
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == "admin@example.gov"))
+        assert user is not None
+        pipeline = save_pipeline(
+            db,
+            user=user,
+            name="Queued transfer",
+            source_provider="mss",
+            destination_provider="postgres",
+            write_mode="append",
+            available_providers={"mss", "postgres"},
+            source_schema="ri.foundry.main.dataset.demo-operations",
+            source_table="mission_orders.parquet",
+            destination_schema="public",
+            destination_table="__new__" if creates_table else "mission_orders",
+            destination_table_new="new_mission_orders" if creates_table else "",
+        )
+        snapshot = snapshot_from_definition(pipeline)
+        run = enqueue_run(db, user=user, pipeline=pipeline, snapshot=snapshot)
+        facts = json.loads(run.definition_snapshot_json)
+        assert facts["pipeline_id"] == pipeline.id
+        assert facts["write_policy"]["allow_create"] is creates_table
+        if legacy_snapshot:
+            facts.pop("pipeline_id")
+            facts["write_policy"].pop("allow_create")
+            run.definition_snapshot_json = json.dumps(facts)
+            db.commit()
+        scope_before = _guardrail_hmac_key(
+            get_settings(), run, parse_snapshot(run.definition_snapshot_json)
+        )
+
+        delete_pipeline_api(pipeline.id, cast(Any, SimpleNamespace(user=user)), db)
+        db.refresh(run)
+
+        assert run.status == PipelineRunStatus.QUEUED.value
+        assert run.pipeline_definition_id is None
+        after = parse_snapshot(run.definition_snapshot_json)
+        assert after.write_policy.model_dump()["allow_create"] is creates_table
+        assert _guardrail_hmac_key(get_settings(), run, after) == scope_before
 
 
 def _guardrail_review(*, clear: bool = False) -> dict[str, object]:
