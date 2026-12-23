@@ -910,7 +910,14 @@ function PipelinePage() {
   }
   async function confirmNoActiveRun(pipelineId: string, action: string) {
     // Read the list again: a transfer may have started since it was loaded.
-    const current = (await refreshPipelines()).find(item => item.id === pipelineId);
+    // If another request went out meanwhile, this answer may be out of date, so read it once more.
+    let latest: any[];
+    let request: number;
+    do {
+      request = listRequests.current.sent + 1;
+      latest = await refreshPipelines();
+    } while (request !== listRequests.current.sent);
+    const current = latest.find(item => item.id === pipelineId);
     return !current?.has_active_run || confirm({
       title: `“${current.name}” is already running`,
       message: 'Running it again queues a second transfer, which can write the same rows twice.',

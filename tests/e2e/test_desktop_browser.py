@@ -2053,6 +2053,66 @@ def test_react_retry_warns_while_another_transfer_is_active(demo_server) -> None
         assert len(retries) == 1
 
 
+@pytest.mark.parametrize("action", ["run", "retry"])
+def test_react_outdated_active_run_check_still_warns(demo_server, action: str) -> None:
+    failed = {
+        "id": "run-1",
+        "pipeline_id": "route-1",
+        "status": "failed",
+        "stage": "loading",
+        "data_impact": "unchanged",
+        "error_summary": "The destination was unavailable.",
+        "retryable": True,
+        "events": [],
+    }
+    idle = [_listed_pipeline(1, "failed")]
+    held: list[Route] = []
+    posts: list[Route] = []
+
+    def submit(route: Route) -> None:
+        posts.append(route)
+        route.fulfill(json={"run": failed | {"id": "run-2", "status": "queued"}, "replayed": False})
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _react_login(page, demo_server)
+        _mock_pipelines(page, idle)
+        page.route("**/api/ui/v1/runs/run-1*", lambda route: route.fulfill(json={"run": failed}))
+        page.route("**/api/ui/v1/runs/run-1/retry", submit)
+        page.route("**/api/ui/v1/pipelines/route-1/runs", submit)
+        page.goto(f"{demo_server}/pipeline")
+        row = page.locator(".saved-routes tbody tr")
+        button = row.get_by_role("button", name="Run", exact=True)
+        if action == "retry":
+            row.get_by_role("button", name="Open last run of Route 1").click()
+            button = page.get_by_role("button", name="Retry with new run")
+        expect(button).to_be_enabled()
+
+        # Hold the check, then let a newer refresh report a transfer started elsewhere.
+        elsewhere = _listed_pipeline(1, "validating", active=True)
+        elsewhere["last_run"]["id"] = "run-elsewhere"
+        _mock_pipelines(page, [elsewhere])
+        page.route("**/api/ui/v1/pipelines", lambda route: held.append(route), times=1)
+        with page.expect_request("**/api/ui/v1/pipelines"):
+            button.click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
+        expect(row).to_contain_text("Validating")
+        assert len(held) == 1
+        held[0].fulfill(json={"items": idle})
+
+        dialog = page.get_by_role("dialog", name="“Route 1” is already running")
+        expect(dialog).to_be_visible()
+        assert posts == []
+        _answer(page, "Cancel")
+        expect(button).to_be_focused()
+        assert posts == []
+        button.click()
+        expect(dialog).to_be_visible()
+        _answer(page, "Run again" if action == "run" else "Retry anyway")
+        expect(page.get_by_role("heading", name="Transfer queued")).to_be_visible()
+        assert len(posts) == 1
+
+
 def test_react_delayed_list_refresh_cannot_replace_a_newer_one(demo_server) -> None:
     held: list[Route] = []
     old = [_listed_pipeline(1, "failed", active=True), _listed_pipeline(2)]
