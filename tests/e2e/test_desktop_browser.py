@@ -2119,6 +2119,7 @@ def test_react_warns_when_the_server_reports_an_active_transfer(demo_server) -> 
 
     def submit(route: Route) -> None:
         body = route.request.post_data_json
+        assert body is not None
         submissions.append(body)
         if body["allow_concurrent"]:
             run = {"id": "run-2", "pipeline_id": "route-1", "status": "queued", "events": []}
