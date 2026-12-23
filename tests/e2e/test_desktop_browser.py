@@ -424,43 +424,42 @@ def test_react_unfinished_pipeline_needs_confirmation_to_discard(demo_server) ->
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         _react_login(page, demo_server)
-        messages: list[str] = []
-        accept = False
-
-        def answer(dialog: Dialog) -> None:
-            messages.append(dialog.message)
-            if accept:
-                dialog.accept()
-            else:
-                dialog.dismiss()
-
-        page.on("dialog", answer)
         connections = page.get_by_role("link", name="Connections", exact=True)
         connections.click()
         page.get_by_role("link", name="Pipelines", exact=True).click()
         new = page.get_by_role("button", name="New pipeline")
         name = page.get_by_label("Pipeline name")
+        unexpected: list[str] = []
+
+        def reject_unexpected(dialog: Dialog) -> None:
+            unexpected.append(dialog.message)
+            dialog.dismiss()
+
+        page.on("dialog", reject_unexpected)
         new.click()
         new.click()
-        assert messages == []
+        expect(name).to_have_value("")
+        assert unexpected == []
+        page.remove_listener("dialog", reject_unexpected)
 
         name.fill("Unfinished")
-        new.click()
-        expect(name).to_have_value("Unfinished")
-        page.locator("form").get_by_role("button", name="Cancel").click()
-        expect(name).to_have_value("Unfinished")
-        connections.click()
-        expect(name).to_have_value("Unfinished")
-        page.evaluate("history.back()")
-        page.wait_for_timeout(250)
-        expect(page).to_have_url(f"{demo_server}/pipeline")
-        expect(name).to_have_value("Unfinished")
-        assert messages == ["Discard your unsaved pipeline changes?"] * 4
+        cancel = page.locator("form").get_by_role("button", name="Cancel")
+        for leave in (
+            new.click,
+            cancel.click,
+            connections.click,
+            lambda: page.evaluate("history.back()"),
+        ):
+            page.once("dialog", lambda dialog: dialog.dismiss())
+            with page.expect_event("dialog") as asked:
+                leave()
+            assert asked.value.message == "Discard your unsaved pipeline changes?"
+            expect(page).to_have_url(f"{demo_server}/pipeline")
+            expect(name).to_have_value("Unfinished")
 
-        accept = True
+        page.once("dialog", lambda dialog: dialog.accept())
         connections.click()
         expect(page.get_by_role("heading", name="Connections", exact=True)).to_be_visible()
-        assert len(messages) == 5
 
 
 def test_react_unconnected_provider_cannot_be_chosen(demo_server) -> None:
