@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -53,6 +54,14 @@ RETRYABLE_CODES = frozenset(
         TransferErrorCode.WORKER_LOST,
     }
 )
+
+
+def unmatched_columns_message(names: Sequence[str]) -> str:
+    """Name the source columns that a destination table has no place for."""
+    shown = ", ".join(f"“{name[:63]}”" for name in names[:5])
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    noun, verb = ("column", "is") if len(names) == 1 else ("columns", "are")
+    return f"The source {noun} {shown}{more} {verb} not in the destination table."
 
 
 @dataclass

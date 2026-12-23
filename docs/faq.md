@@ -69,9 +69,9 @@ Live release, the provider contract, and release evidence remain open. Read the
 
 **How can an administrator test the actual Posit Connect deployment?**
 
-Open **Diagnostics** and choose **Start readiness suite**. The suite uses your saved
+Open **Diagnostics** and choose **Start readiness check**. The suite uses your saved
 connections from the deployment runtime. It can start Databricks compute if you have allowed it.
-In **Recent runs**, open the suite to see the results and export a support report. With approved
+In **Recent checks**, open the suite to see the results and export a support report. With approved
 scratch resources, administrators can also run a PostgreSQL smoke transfer or test a matrix of
 routes and write policies. See the [diagnostics runbook](runbooks/diagnostics.md).
 

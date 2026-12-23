@@ -166,7 +166,7 @@ This also works when Connect's draft URL fails the CLI startup check.
 2. Open the content URL in a fresh browser session and sign in. Append `/health` and `/ready`
    to the content URL to confirm they return `{"status":"ok"}` and `{"status":"ready"}`.
 3. Test an approved connection in **Connections**. An administrator can select **Start readiness
-   suite** in **Diagnostics** and review the saved results. Review the Databricks cost notice
+   check** in **Diagnostics** and review the saved results. Review the Databricks cost notice
    before starting the suite. Run a test transfer only with an approved source and destination.
 4. Set access to the intended users or groups.
 

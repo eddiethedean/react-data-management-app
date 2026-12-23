@@ -18,7 +18,7 @@ from app.models import (
     utcnow,
 )
 from app.security.passwords import PasswordService, validate_password
-from app.services.audit import record_event
+from app.services.audit import excludes_routine_events, record_event
 from app.services.auth import revoke_all_sessions
 from app.services.mailer import queue_email
 from app.services.secrets import SecretProvider, list_user_secrets
@@ -131,7 +131,7 @@ def security_page_values(
     ).all()
     events = db.scalars(
         select(AuditEvent)
-        .where(AuditEvent.target_user_id == user.id)
+        .where(AuditEvent.target_user_id == user.id, excludes_routine_events())
         .order_by(AuditEvent.occurred_at.desc())
         .limit(12)
     ).all()

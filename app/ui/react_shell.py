@@ -31,6 +31,9 @@ _REACT_PATHS = {
 }
 
 
+_THEME_COLORS = {"light": "#ffffff", "dark": "#111b2b"}
+
+
 class MountedStaticFiles(StaticFiles):
     def get_path(self, scope: Scope) -> str:
         app_root = scope.get("app_root_path", "")
@@ -48,7 +51,7 @@ def should_serve_react(request: Request) -> bool:
     return path in _REACT_PATHS
 
 
-def react_shell_response(request: Request) -> Response:
+def react_shell_response(request: Request, *, status_code: int = status.HTTP_200_OK) -> Response:
     root = Path(__file__).resolve().parents[1] / "static" / "react"
     manifest_path = root / "react-assets.json"
     if not manifest_path.exists():
@@ -75,22 +78,39 @@ def react_shell_response(request: Request) -> Response:
             for value in request_cookie_values(request, COLOR_MODE_COOKIE)
             if value in {"light", "dark"}
         ),
-        "dark",
+        "",
     )
+    # Without a saved choice, the stylesheet follows the computer's color setting.
+    theme = f' data-theme="{color_mode}"' if color_mode else ""
+    theme_color = (
+        f'<meta name="theme-color" content="{_THEME_COLORS[color_mode]}">'
+        if color_mode
+        else "".join(
+            f'<meta name="theme-color" media="(prefers-color-scheme: {mode})" content="{color}">'
+            for mode, color in _THEME_COLORS.items()
+        )
+    )
+    icon = html.escape(mounted_path(request, "/assets/brand/frog/favicon.svg"), quote=True)
     title = html.escape(getattr(request.app.state.settings, "app_name", "Data Mover"), quote=True)
     links = "".join(
         f'<link rel="stylesheet" href="{html.escape(url, quote=True)}">' for url in styles
     )
     document = (
-        f'<!doctype html><html lang="en" data-theme="{color_mode}"><head><meta charset="utf-8">'
+        f'<!doctype html><html lang="en"{theme}><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f'<meta name="app-mount" content="{html.escape(mount, quote=True)}">'
         f'<meta name="app-page-path" content="{html.escape(page_path, quote=True)}">'
         f'<meta name="api-base" content="{html.escape(mounted_path(request, "/api/ui/v1"), quote=True)}">'
-        f'<meta name="theme-color" content="#111b2b"><title>{title}</title>{links}</head>'
+        f'{theme_color}<link rel="icon" type="image/svg+xml" href="{icon}">'
+        f"<title>{title}</title>{links}</head>"
         '<body><div id="root"><main class="shell-recovery"><h1>Loading Data Mover</h1>'
         "<p>If this page remains open, enable JavaScript or check that the app bundle is available, then reload Data Mover.</p>"
         "</main></div>"
         f'<script type="module" src="{html.escape(script, quote=True)}"></script></body></html>'
     )
-    return Response(document, media_type="text/html", headers={"Cache-Control": "no-store"})
+    return Response(
+        document,
+        status_code=status_code,
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )

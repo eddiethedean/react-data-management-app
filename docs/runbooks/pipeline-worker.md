@@ -150,7 +150,7 @@ authorization and application-database exclusion are still revalidated.
 - The diagnostic supervisor renews a five-minute lease every 100 seconds, including during
   terminal-child settlement. A superseded or expired settlement owner cannot save readback
   or cleanup phase evidence. Readback is bounded and independent from the pipeline's success.
-- After restart, reopen the original suite in **Diagnostics → Recent runs**.
+- After restart, reopen the original check in **Diagnostics → Recent checks**.
   The supervisor resumes eligible checks or reconciles the already-dispatched child. It does
   not replay a published smoke write; uncertain impact or resource identity retains a hold.
 - Cancel requests stop new work and ask the existing child to cancel. Cancellation after

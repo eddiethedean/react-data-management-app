@@ -171,7 +171,12 @@ from app.services.pipeline_runs import (
     snapshot_from_definition,
 )
 from app.services.pipeline_tasks import schedule_pipeline_run
-from app.services.pipelines import list_pipelines
+from app.services.pipelines import (
+    latest_pipeline_runs,
+    list_pipelines,
+    pipelines_with_active_runs,
+    rename_pipeline,
+)
 from app.services.rate_limit import check_rate_limit
 from app.services.registration import (
     approve_self_registration,
@@ -590,6 +595,18 @@ class SensitiveFindingListResponse(BaseModel):
     items: list[SensitiveFindingResponse]
 
 
+class PipelineLastRunResponse(BaseModel):
+    id: str
+    status: str
+    queued_at: datetime
+    finished_at: datetime | None
+    error_summary: str
+
+
+class PipelineRenameInput(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
 class PipelineSummaryResponse(BaseModel):
     id: str
     name: str
@@ -607,6 +624,8 @@ class PipelineSummaryResponse(BaseModel):
     write_policy: dict[str, Any] | None
     guardrail_actions: list[GuardrailAction]
     updated_at: datetime
+    last_run: PipelineLastRunResponse | None
+    has_active_run: bool
 
 
 class PipelineResponse(BaseModel):
@@ -758,6 +777,30 @@ def _catalog_namespace(locator: dict[str, Any] | None, fallback: str) -> str:
         if isinstance(workspace, str) and isinstance(catalog, str) and isinstance(schema, str):
             return databricks_namespace_key(workspace, catalog, schema)
     return fallback
+
+
+def _pipeline_dtos(db: Session, pipelines: list[PipelineDefinition]) -> list[dict[str, Any]]:
+    ids = [item.id for item in pipelines]
+    latest = latest_pipeline_runs(db, ids)
+    active = pipelines_with_active_runs(db, ids)
+    return [
+        _pipeline_dto(item)
+        | {
+            "last_run": _last_run_dto(latest[item.id]) if item.id in latest else None,
+            "has_active_run": item.id in active,
+        }
+        for item in pipelines
+    ]
+
+
+def _last_run_dto(run: PipelineRun) -> dict[str, Any]:
+    return {
+        "id": run.id,
+        "status": run.status,
+        "queued_at": _utc_timestamp(run.queued_at),
+        "finished_at": _utc_timestamp(run.finished_at),
+        "error_summary": run.error_summary or "",
+    }
 
 
 def _pipeline_dto(pipeline: PipelineDefinition) -> dict[str, Any]:
@@ -1992,7 +2035,7 @@ def get_csv_upload(upload_id: str, auth: Auth, db: DbSession):
 @router.get("/pipelines", response_model=PipelineListResponse)
 def pipelines(auth: Auth, db: DbSession):
     items = list_pipelines(db, auth.user)
-    return {"items": [_pipeline_dto(item) for item in items]}
+    return {"items": _pipeline_dtos(db, items)}
 
 
 @router.post(
@@ -2044,7 +2087,26 @@ async def save_pipeline_api(body: PipelineSaveInput, request: Request, auth: Aut
     saved = db.get(PipelineDefinition, summary.id)
     if saved is None or saved.user_id != auth.user.id:
         raise HTTPException(status_code=404, detail="Pipeline not found.")
-    return {"pipeline": _pipeline_dto(saved)}
+    return {"pipeline": _pipeline_dtos(db, [saved])[0]}
+
+
+@router.patch(
+    "/pipelines/{pipeline_id}",
+    dependencies=[Depends(require_api_csrf)],
+    response_model=PipelineResponse,
+)
+def rename_pipeline_api(
+    pipeline_id: str, body: PipelineRenameInput, request: Request, auth: Auth, db: DbSession
+):
+    try:
+        renamed = rename_pipeline(
+            db, user=auth.user, pipeline_id=pipeline_id, name=body.name, request=request
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if renamed is None:
+        raise HTTPException(status_code=404, detail="Pipeline not found.")
+    return {"pipeline": _pipeline_dtos(db, [renamed])[0]}
 
 
 @router.delete("/pipelines/{pipeline_id}", dependencies=[Depends(require_api_csrf)])
@@ -2584,9 +2646,10 @@ def admin_audit(
     event_type: str = "",
     outcome: str = "",
     page: int = Query(default=1, ge=1),
+    include_routine: bool = False,
 ):
     items, total, current_page, selected_type, selected_outcome = list_audit_events(
-        db, event_type=event_type, outcome=outcome, page=page
+        db, event_type=event_type, outcome=outcome, page=page, include_routine=include_routine
     )
     return {
         "items": [
