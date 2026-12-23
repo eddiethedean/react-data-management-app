@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from sqlalchemy import select
 
 from app.connectors.locators import (
@@ -28,7 +29,10 @@ MSS_DEST_DATASET = "ri.foundry.main.dataset.demo-destination"
 FOUNDRY_FOLDER = "ri.compass.main.folder.11111111-1111-1111-1111-111111111111"
 
 
-def test_pipeline_can_be_saved_and_loaded_later(client, demo_connections) -> None:
+@pytest.mark.parametrize(
+    ("schema", "table"), [("public", "mission_orders"), ("staging", "readiness_events_stage")]
+)
+def test_pipeline_can_be_saved_and_loaded_later(client, demo_connections, schema, table) -> None:
     web_login(client, next_path="/pipeline")
     saved = client.post(
         f"{API}/pipelines",
@@ -39,8 +43,8 @@ def test_pipeline_can_be_saved_and_loaded_later(client, demo_connections) -> Non
             "source_namespace": MSS_DATASET,
             "source_object": MSS_FILE,
             "destination_provider": "postgres",
-            "destination_namespace": "public",
-            "destination_object": "mission_orders",
+            "destination_namespace": schema,
+            "destination_object": table,
             "write_mode": "append",
         },
     )
@@ -56,8 +60,8 @@ def test_pipeline_can_be_saved_and_loaded_later(client, demo_connections) -> Non
         assert pipeline.source_provider == "mss"
         assert pipeline.destination_provider == "postgres"
         assert pipeline.source_table == MSS_FILE
-        assert pipeline.destination_schema == "public"
-        assert pipeline.destination_table == "mission_orders"
+        assert pipeline.destination_schema == schema
+        assert pipeline.destination_table == table
         assert pipeline.destination_create is False
         event = db.scalar(
             select(AuditEvent).where(
@@ -120,41 +124,29 @@ def test_saved_pipeline_can_copy_within_the_same_system(client, demo_connections
         assert pipeline.destination_provider == "mss"
 
 
-def test_pipeline_rejects_a_postgres_route_to_the_same_table(client, demo_connections) -> None:
+@pytest.mark.parametrize(
+    ("provider", "namespace", "name", "mode"),
+    [
+        ("postgres", "public", "readiness_events", "append"),
+        ("mss", MSS_DATASET, MSS_FILE, "replace"),
+    ],
+)
+def test_pipeline_rejects_writing_to_source_object(
+    client, demo_connections, provider, namespace, name, mode
+) -> None:
     web_login(client, next_path="/pipeline")
     response = client.post(
         f"{API}/pipelines",
         headers=csrf_headers(client),
         json={
-            "name": "Unsafe self append",
-            "source_provider": "postgres",
-            "source_namespace": "public",
-            "source_object": "readiness_events",
-            "destination_provider": "postgres",
-            "destination_namespace": "public",
-            "destination_object": "readiness_events",
-            "write_mode": "append",
-        },
-    )
-
-    assert response.status_code == 422
-    assert "different from the source object" in response.text
-
-
-def test_pipeline_rejects_a_foundry_route_to_the_same_file(client, demo_connections) -> None:
-    web_login(client, next_path="/pipeline")
-    response = client.post(
-        f"{API}/pipelines",
-        headers=csrf_headers(client),
-        json={
-            "name": "Unsafe Foundry overwrite",
-            "source_provider": "mss",
-            "source_namespace": MSS_DATASET,
-            "source_object": MSS_FILE,
-            "destination_provider": "mss",
-            "destination_namespace": MSS_DATASET,
-            "destination_object": MSS_FILE,
-            "write_mode": "replace",
+            "name": "Unsafe self write",
+            "source_provider": provider,
+            "source_namespace": namespace,
+            "source_object": name,
+            "destination_provider": provider,
+            "destination_namespace": namespace,
+            "destination_object": name,
+            "write_mode": mode,
         },
     )
 
@@ -306,33 +298,6 @@ def test_pipeline_save_uses_connected_foundry_branches(
         assert destination_locator.branch == "release"
 
 
-def test_pipeline_can_move_between_mss_and_postgres(client, demo_connections) -> None:
-    web_login(client, next_path="/pipeline")
-    response = client.post(
-        f"{API}/pipelines",
-        headers=csrf_headers(client),
-        json={
-            "name": "Document readiness export",
-            "source_provider": "mss",
-            "source_namespace": MSS_DATASET,
-            "source_object": MSS_FILE,
-            "destination_provider": "postgres",
-            "destination_namespace": "staging",
-            "destination_object": "readiness_events_stage",
-            "write_mode": "append",
-        },
-    )
-
-    assert response.status_code == 200
-    with SessionLocal() as db:
-        pipeline = db.scalar(
-            select(PipelineDefinition).where(PipelineDefinition.name == "Document readiness export")
-        )
-        assert pipeline is not None
-        assert pipeline.source_provider == "mss"
-        assert pipeline.destination_provider == "postgres"
-
-
 def test_pipeline_can_create_a_named_destination_table(client, demo_connections) -> None:
     web_login(client, next_path="/pipeline")
     response = client.post(
@@ -412,3 +377,12 @@ def test_remote_pipeline_save_still_requires_source_location(client, demo_connec
         },
     )
     assert response.status_code == 422
+    detail = response.json()["detail"].casefold()
+    assert "schema:" in detail and "table:" in detail
+    with SessionLocal() as db:
+        assert (
+            db.scalar(
+                select(PipelineDefinition).where(PipelineDefinition.name == "Missing source object")
+            )
+            is None
+        )

@@ -81,16 +81,8 @@ The temporal distinction in #166 is also checked against Databricks' primary [TI
 
 ## Reproduce and inspect evidence
 
-From the repository root:
+The [original characterization suite](https://github.com/eddiethedean/react-data-management-app/blob/3acbc1c86407f5b479356bcb66b129c3fe508626/artifacts/bug-hunt/2026-10-27/reproduce.py) recorded the failures observed during this audit. The maintained regression tests now check the corrected behavior. Run them from the repository root with `make test`.
 
-```sh
-.venv/bin/python -m pytest -n 4 --dist loadfile --tb=short
-.venv/bin/python -m pytest artifacts/bug-hunt/2026-10-27/reproduce.py -c pyproject.toml -s --tb=short
-```
-
-The exact code blocks published on GitHub were extracted into independent test modules and passed separately. One Polars deprecation warning is expected in the Foundry timestamp parser reproduction; the failing parse itself is asserted.
-
-- [Executable audit suite](reproduce.py)
 - [Baseline log](baseline.log)
 - [Audit log](reproductions.log)
 - [Published snippets verification](published-snippets.log)

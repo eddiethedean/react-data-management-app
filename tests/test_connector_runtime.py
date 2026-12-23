@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, date, datetime, time
+from decimal import Decimal
 
 import polars as pl
 import pytest
 
-from app.connectors.base import bounded_frame_batches, map_http_status
+from app.connectors.base import AbortResult, bounded_frame_batches, map_http_status
 from app.connectors.csv_source import CsvSourceConnector
 from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.connectors.fake import FakeCsvConnector
+from app.connectors.foundry import normalize_foundry_base
 from app.connectors.locators import CsvUploadLocator
 from app.connectors.registry import route_allowed
-from app.connectors.tls import verify_hostname_policy
 from app.services.csv_uploads import inspect_csv
 
 
@@ -30,18 +32,24 @@ def test_csv_source_inspects_and_extracts_batches() -> None:
     assert inspected.estimated_rows == 3
     batches = list(connector.extract(credentials, locator, batch_rows=2, batch_bytes=1024))
     assert len(batches) == 2
-    assert batches[0].row_count == 2
-    with pytest.raises(ConnectorError):
+    assert [batch.row_count for batch in batches] == [2, 1]
+    assert pl.concat([batch.frame for batch in batches]).rows() == [
+        (1, "Alpha"),
+        (2, "Bravo"),
+        (3, "Charlie"),
+    ]
+    with pytest.raises(ConnectorError, match="CSV cannot be a destination"):
         connector.prepare_destination(credentials, locator, inspected, None, run_id="x")  # type: ignore[arg-type]
-    with pytest.raises(ConnectorError):
+    with pytest.raises(ConnectorError, match="CSV cannot be a destination"):
         connector.write_batch(None, batches[0])  # type: ignore[arg-type]
-    with pytest.raises(ConnectorError):
+    with pytest.raises(ConnectorError, match="CSV cannot be a destination"):
         connector.finalize(None)  # type: ignore[arg-type]
-    connector.abort(None)  # type: ignore[arg-type]
+    assert connector.abort(None) == AbortResult.ROLLED_BACK  # type: ignore[arg-type]
 
 
-def test_csv_source_rejects_missing_content() -> None:
-    connector = CsvSourceConnector()
+@pytest.mark.parametrize("connector_type", [CsvSourceConnector, FakeCsvConnector])
+def test_csv_source_rejects_missing_content(connector_type) -> None:
+    connector = connector_type()
     locator = CsvUploadLocator(
         upload_id="11111111-1111-1111-1111-111111111111", checksum_sha256="b" * 64
     )
@@ -143,7 +151,10 @@ def test_csv_source_uses_profiled_types_instead_of_reinferring_them() -> None:
             ]
         ),
     }
-    frame = CsvSourceConnector()._frame(locator, credentials)
+    (batch,) = CsvSourceConnector().extract(
+        credentials, locator, batch_rows=100, batch_bytes=10_000
+    )
+    frame = batch.frame
     assert frame.schema == {
         "ready": pl.Boolean,
         "service_date": pl.Date,
@@ -152,7 +163,24 @@ def test_csv_source_uses_profiled_types_instead_of_reinferring_them() -> None:
         "amount": pl.Decimal(precision=4, scale=0),
         "code": pl.String,
     }
-    assert frame["code"].to_list() == ["0012", "0013"]
+    assert frame.rows() == [
+        (
+            True,
+            date(2026, 9, 23),
+            datetime(2026, 9, 23, 10, 5, 30, tzinfo=UTC),
+            time(8, 30, 15),
+            Decimal("1000"),
+            "0012",
+        ),
+        (
+            False,
+            date(2026, 9, 24),
+            datetime(2026, 9, 24, 9, 5, 30, tzinfo=UTC),
+            time(10, 45),
+            Decimal("250"),
+            "0013",
+        ),
+    ]
 
 
 def test_csv_inference_keeps_mixed_naive_and_zoned_timestamps_as_text() -> None:
@@ -220,10 +248,13 @@ def test_csv_profile_and_extraction_preserve_supported_times(value: str, nanosec
 
 
 @pytest.mark.parametrize(
-    "value",
-    ["2026-10-27T12:34", "2026-10-27T12:34:56+0200"],
+    ("value", "expected"),
+    [
+        ("2026-10-27T12:34", datetime(2026, 10, 27, 12, 34)),
+        ("2026-10-27T12:34:56+0200", datetime(2026, 10, 27, 10, 34, 56, tzinfo=UTC)),
+    ],
 )
-def test_csv_profile_preserves_extractable_datetime_formats(value: str) -> None:
+def test_csv_profile_preserves_extractable_datetime_formats(value: str, expected: datetime) -> None:
     content = f"observed_at\n{value}\n".encode()
     inspection = inspect_csv("timestamp.csv", content)
     column = inspection.columns[0]
@@ -245,6 +276,7 @@ def test_csv_profile_preserves_extractable_datetime_formats(value: str) -> None:
     assert batches[0].frame["observed_at"].dtype == pl.Datetime(
         "us", time_zone="UTC" if column.timezone_aware else None
     )
+    assert batches[0].frame["observed_at"].to_list() == [expected]
 
 
 def test_csv_inference_uses_exact_decimal_for_integers_beyond_bigint() -> None:
@@ -286,34 +318,81 @@ def test_shared_batch_boundary_enforces_rows_and_bytes() -> None:
     assert excinfo.value.code == TransferErrorCode.SOURCE_LIMIT_EXCEEDED
 
 
-def test_fake_csv_cannot_be_a_destination() -> None:
-    connector = FakeCsvConnector()
-    with pytest.raises(ConnectorError):
-        connector.prepare_destination({}, None, None, None, run_id="x")  # type: ignore[arg-type]
-
-
-def test_route_allowed_and_http_status_mapping() -> None:
+@pytest.mark.parametrize(
+    ("source", "target", "allowed"),
+    [
+        ("csv", "postgres", True),
+        ("mss", "mss", True),
+        ("mss", "mcscop", True),
+        ("mcscop", "postgres", True),
+        ("postgres", "csv", False),
+        ("csv", "csv", False),
+    ],
+)
+def test_route_allowed(source, target, allowed) -> None:
     from app.connectors.registry import load_builtin_connectors
 
     load_builtin_connectors(demo=True)
-    assert route_allowed("csv", "postgres") is True
-    assert route_allowed("mss", "mss") is True
-    assert route_allowed("mss", "mcscop") is True
-    assert route_allowed("mcscop", "postgres") is True
-    assert route_allowed("postgres", "csv") is False
-    assert route_allowed("csv", "csv") is False
-    assert map_http_status(401) == TransferErrorCode.AUTHENTICATION_FAILED
-    assert map_http_status(403) == TransferErrorCode.PERMISSION_DENIED
-    assert map_http_status(404) == TransferErrorCode.SOURCE_NOT_FOUND
-    assert map_http_status(404, for_destination=True) == TransferErrorCode.DESTINATION_NOT_FOUND
-    assert map_http_status(409) == TransferErrorCode.DESTINATION_CONFLICT
-    assert map_http_status(429) == TransferErrorCode.RATE_LIMITED
-    assert map_http_status(503) == TransferErrorCode.PROVIDER_UNAVAILABLE
-    verify_hostname_policy(https_only=True, hostname="foundry.example")
+    assert route_allowed(source, target) is allowed
 
 
-def test_verify_hostname_rejects_empty_host() -> None:
-    from app.connectors.tls import TlsBootstrapError
+@pytest.mark.parametrize(
+    ("status", "destination", "code"),
+    [
+        (401, False, TransferErrorCode.AUTHENTICATION_FAILED),
+        (403, False, TransferErrorCode.PERMISSION_DENIED),
+        (404, False, TransferErrorCode.SOURCE_NOT_FOUND),
+        (404, True, TransferErrorCode.DESTINATION_NOT_FOUND),
+        (409, False, TransferErrorCode.DESTINATION_CONFLICT),
+        (429, False, TransferErrorCode.RATE_LIMITED),
+        (503, False, TransferErrorCode.PROVIDER_UNAVAILABLE),
+    ],
+)
+def test_http_status_mapping(status, destination, code) -> None:
+    assert map_http_status(status, for_destination=destination) == code
 
-    with pytest.raises(TlsBootstrapError):
-        verify_hostname_policy(https_only=True, hostname="")
+
+def test_foundry_endpoint_rejects_missing_host() -> None:
+    with pytest.raises(ValueError, match="clean HTTP"):
+        normalize_foundry_base("https:///path")
+
+
+@pytest.mark.parametrize(
+    ("content", "columns", "rows"),
+    [
+        pytest.param(b"id;name\n1;Alice\n", ["id", "name"], [(1, "Alice")], id="semicolon"),
+        pytest.param(
+            b" id , name \n1,Alice\n", ["id", "name"], [(1, "Alice")], id="trimmed-headers"
+        ),
+        pytest.param(b"a,b\n1,2\n,\n\n3,4\n", ["a", "b"], [(1, 2), (3, 4)], id="blank-rows"),
+        pytest.param(
+            b"value\n" + b"1\n" * 10_000 + b"other\n",
+            ["value"],
+            [("1",)] * 10_000 + [("other",)],
+            id="late-text",
+        ),
+    ],
+)
+def test_csv_extraction_matches_upload_profile(content, columns, rows) -> None:
+    profile = inspect_csv("data.csv", content)
+    assert [column.name for column in profile.columns] == columns
+    credentials = {
+        "content": content,
+        "delimiter": profile.delimiter,
+        "columns": json.dumps(columns),
+        "column_types": json.dumps([column.inferred_type for column in profile.columns]),
+    }
+    locator = CsvUploadLocator(
+        upload_id="11111111-1111-1111-1111-111111111111", checksum_sha256="a" * 64
+    )
+    source = CsvSourceConnector()
+    schema = source.inspect_object(credentials, locator)
+    assert [column.name for column in schema.columns] == columns
+    batches = list(source.extract(credentials, locator, batch_rows=1024, batch_bytes=100_000))
+    assert (
+        schema.estimated_rows
+        == profile.row_count
+        == sum(batch.row_count for batch in batches)
+        == len(rows)
+    )
+    assert pl.concat([batch.frame for batch in batches]).rows() == rows

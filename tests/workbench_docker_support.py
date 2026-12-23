@@ -7,7 +7,6 @@ import os
 import re
 import secrets
 import subprocess
-import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -70,14 +69,6 @@ def docker_exec(*args: str, check: bool = True) -> subprocess.CompletedProcess[s
         text=True,
         timeout=60,
     )
-
-
-def unique_email(prefix: str = "wb") -> str:
-    return f"{prefix}.{uuid.uuid4().hex[:10]}@example.gov"
-
-
-def short_id() -> str:
-    return uuid.uuid4().hex[:10]
 
 
 def encrypt_workbench_credentials(username: str, password: str, public_key_body: str) -> str:
@@ -161,38 +152,6 @@ def redact_license_text(text: str) -> str:
         flags=re.IGNORECASE,
     )
     return re.sub(r"\b[A-Z0-9]{4}(?:-[A-Z0-9]{4}){6}\b", "***REDACTED***", redacted)
-
-
-def rewrite_location_rule(value: str, *, proxy_prefix: str = "/proxy/8000") -> str:
-    """Mirror ``docker/location_rewrite_proxy.py`` without importing container deps."""
-    prefix = proxy_prefix.rstrip("/")
-    candidate = value.strip()
-    if not candidate:
-        return candidate
-    parsed = urlsplit(candidate)
-    if parsed.scheme and parsed.netloc:
-        return candidate
-    if candidate.startswith(prefix):
-        return candidate
-    if candidate.startswith("/"):
-        return f"{prefix}{candidate}"
-    return candidate
-
-
-def widen_cookie_paths(http: httpx2.Client) -> None:
-    """Re-scope jar cookies to ``/`` so bare app paths receive Workbench-scoped cookies.
-
-    With ``UVICORN_ROOT_PATH=/s/…/p/…``, Data Mover sets ``Path=/s/…/p/…`` on auth
-    cookies. Docker tests hit the published app port where the mount is already stripped
-    (``/login``, not ``/s/…/login``), so httpx2 would otherwise omit those cookies.
-    """
-    snapshots = [(cookie.name, cookie.value, cookie.domain) for cookie in list(http.cookies.jar)]
-    http.cookies.clear()
-    for name, value, domain in snapshots:
-        if domain:
-            http.cookies.set(name, value, domain=domain, path="/")  # pyright: ignore[reportArgumentType]
-        else:
-            http.cookies.set(name, value, path="/")  # pyright: ignore[reportArgumentType]
 
 
 def mounted(mount: str, path: str) -> str:

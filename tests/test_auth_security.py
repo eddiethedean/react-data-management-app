@@ -36,12 +36,6 @@ from tests.helpers import (
 )
 
 
-def test_ready_endpoint(client) -> None:
-    response = client.get("/ready")
-    assert response.status_code == 200
-    assert response.json() == {"status": "ready"}
-
-
 @pytest.mark.parametrize(
     "access_app", ["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)], indirect=True
 )
@@ -270,8 +264,17 @@ def test_login_cookie_diagnostics_never_log_secrets(client, monkeypatch, capsys)
     assert password not in output
 
 
-def test_login_redirect_preserves_local_query_parameters(client) -> None:
-    next_path = "/pipeline?notice=saved&pipeline_id=route-123"
+@pytest.mark.parametrize(
+    ("next_path", "expected"),
+    [
+        (
+            "/pipeline?notice=saved&pipeline_id=route-123",
+            "/pipeline?notice=saved&pipeline_id=route-123",
+        ),
+        ("//evil.example/phish", "/pipeline"),
+    ],
+)
+def test_login_redirect_accepts_only_local_paths(client, next_path, expected) -> None:
     preauth = preauth_proof(client)
     response = client.post(
         f"{API}/auth/login",
@@ -284,7 +287,7 @@ def test_login_redirect_preserves_local_query_parameters(client) -> None:
     )
 
     assert response.status_code == 200
-    assert response.json()["next"] == next_path
+    assert response.json()["next"] == expected
 
 
 def test_stale_reset_session_cannot_complete_after_password_change(access_app) -> None:
@@ -331,48 +334,25 @@ def test_stale_reset_session_cannot_complete_after_password_change(access_app) -
         assert stale_reset.used_at is not None
 
 
-def test_login_rate_limit_json(client, request_settings_override, monkeypatch) -> None:
+@pytest.mark.parametrize("email", ["missing@example.gov", ADMIN_EMAIL])
+def test_login_rate_limit_json(client, request_settings_override, monkeypatch, email) -> None:
     monkeypatch.setattr("app.services.rate_limit.utcnow", lambda: datetime(2026, 9, 23, 12, 0, 15))
-    settings = get_settings()
-    original_source = settings.rate_limit_login_per_source
-    original_account = settings.rate_limit_login_per_account
-    settings.rate_limit_login_per_source = 1
-    settings.rate_limit_login_per_account = 1
+    settings = get_settings().model_copy(
+        update={"rate_limit_login_per_source": 1, "rate_limit_login_per_account": 1}
+    )
     request_settings_override(settings)
-    try:
-        preauth = preauth_proof(client)
-        rejected = client.post(
-            f"{API}/auth/login",
-            json={
-                "email": "missing@example.gov",
-                "password": "wrong",
-                "next": "/profile",
-                "csrf_token": preauth,
-            },
+    data = {"email": email, "password": "wrong-password-value!!", "next": "/profile"}
+    rejected = preauth_post(client, "/login", data)
+    assert rejected.status_code == 401
+    limited = preauth_post(client, "/login", data, headers={"Accept": "text/html"})
+    assert limited.status_code == 429
+    assert int(limited.headers["retry-after"]) > 0
+    with SessionLocal() as db:
+        assert db.scalars(select(RateLimitBucket)).first() is not None
+        assert (
+            db.scalar(select(AuditEvent).where(AuditEvent.event_type == "security.rate_limited"))
+            is not None
         )
-        assert rejected.status_code == 401
-        preauth = preauth_proof(client)
-        limited = client.post(
-            f"{API}/auth/login",
-            json={
-                "email": "missing@example.gov",
-                "password": "wrong",
-                "next": "/profile",
-                "csrf_token": preauth,
-            },
-            headers={"Accept": "text/html"},
-        )
-        assert limited.status_code == 429
-        assert limited.headers.get("retry-after")
-        with SessionLocal() as db:
-            assert db.scalars(select(RateLimitBucket)).first() is not None
-            event = db.scalar(
-                select(AuditEvent).where(AuditEvent.event_type == "security.rate_limited")
-            )
-            assert event is not None
-    finally:
-        settings.rate_limit_login_per_source = original_source
-        settings.rate_limit_login_per_account = original_account
 
 
 def test_registration_and_reset_rate_limits(client, request_settings_override, monkeypatch) -> None:
@@ -500,21 +480,6 @@ def test_old_request_cannot_gain_admin_access_between_authentication_and_role_ch
     assert delayed.status_code == 401
 
 
-def test_login_next_rejects_open_redirect(client) -> None:
-    preauth = preauth_proof(client)
-    response = client.post(
-        f"{API}/auth/login",
-        json={
-            "email": ADMIN_EMAIL,
-            "password": ADMIN_PASSWORD,
-            "next": "//evil.example/phish",
-            "csrf_token": preauth,
-        },
-    )
-    assert response.status_code == 200
-    assert response.json()["next"] == "/pipeline"
-
-
 def test_workbench_redirects_are_relative_for_both_entry_points() -> None:
     from starlette.requests import Request
 
@@ -575,3 +540,40 @@ def test_workbench_redirects_are_relative_for_both_entry_points() -> None:
         )
         == "https://workbench.example/s/session/p/port/security?notice=secret-saved"
     )
+
+
+def test_non_ascii_csrf_rejected_without_changing_session(client) -> None:
+    preauth_proof(client)
+    response = client.post(
+        f"{API}/auth/login",
+        json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD, "csrf_token": "é"},
+    )
+    assert response.status_code == 403
+    assert client.get(f"{API}/session").json()["authenticated"] is False
+    web_login(client)
+    response = client.post(f"{API}/auth/logout", headers=[(b"X-CSRF-Token", "é".encode())])
+    assert response.status_code == 403
+    assert client.get(f"{API}/account").json()["user"]["email"] == ADMIN_EMAIL
+
+
+@pytest.mark.parametrize(
+    ("matches", "status", "detail"),
+    [
+        (False, 422, "Passwords do not match."),
+        (True, 400, "This reset link is invalid or expired."),
+    ],
+)
+def test_password_reset_errors_do_not_echo_secrets(client, matches, status, detail) -> None:
+    response = preauth_post(
+        client,
+        "/password/reset",
+        {
+            "token": "invalid-reset-marker",
+            "password": NEW_PASSWORD,
+            "password_confirm": NEW_PASSWORD if matches else ADMIN_PASSWORD,
+        },
+    )
+    assert response.status_code == status
+    assert response.json()["detail"] == detail
+    assert "invalid-reset-marker" not in response.text
+    assert NEW_PASSWORD not in response.text

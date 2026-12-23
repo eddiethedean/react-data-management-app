@@ -1116,3 +1116,26 @@ def test_matrix_reports_safe_target_preflight_reason(client, matrix_environment,
     assert "RAW_SECRET" not in report.text
     page = client.get(f"{API}/admin/diagnostics?run_id={suite_id}")
     assert page.status_code == 200 and "RAW_SECRET" not in page.text
+
+
+def test_matrix_plan_is_owner_bound_and_cannot_be_accepted_after_expiry(
+    client, matrix_environment, monkeypatch
+):
+    from app.services import diagnostic_matrix
+
+    case = "matrix.csv.postgres.upsert-ignore"
+    with pytest.raises(ValueError, match="case IDs"):
+        selected_cases("full", subset=(case, case))
+    _, plan_id, _ = _preview_plan(client, case_ids=[case])
+    with SessionLocal() as db:
+        plan = db.get(LiveDiagnosticMatrixPlan, plan_id)
+        assert plan is not None
+        with pytest.raises(LookupError, match="not found"):
+            diagnostic_matrix.owned_plan(db, user_id="another-owner", plan_id=plan_id)
+        expiry = plan.expires_at
+        monkeypatch.setattr(diagnostic_matrix, "utcnow", lambda: expiry)
+        with pytest.raises(ValueError, match="expired"):
+            diagnostic_matrix.accept_matrix_plan(
+                db, user_id=plan.user_id, settings=get_settings(), plan_id=plan_id
+            )
+        assert plan.status == "previewed"

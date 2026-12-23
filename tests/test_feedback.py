@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.api import _run_dto
 from app.application.feedback import (
     account_failure,
     auth_failure,
@@ -20,36 +21,32 @@ from app.connectors.errors import ConnectorError, TransferErrorCode
 from app.connectors.redaction import redact_mapping, redact_text
 from app.domain.feedback import DataImpact, FeedbackAction, FeedbackCode
 from app.logging_config import _EVENT_OUTCOMES, _EVENT_REQUIRED_FIELDS, SafeFormatter
+from app.models import PipelineRun
 from app.ui.presenters.feedback import connection_outcome, run_data_impact, run_outcome
 
 
-def test_auth_feedback_remains_generic_for_invalid_credentials() -> None:
-    outcome = auth_failure(reason="invalid", reference_id="req-123")
-
-    assert outcome.code == FeedbackCode.AUTH_INVALID
+@pytest.mark.parametrize(
+    ("function", "reason", "code", "guidance"),
+    [
+        (auth_failure, "invalid", FeedbackCode.AUTH_INVALID, "credentials"),
+        (account_failure, "link_expired", FeedbackCode.AUTH_LINK_INVALID, "link"),
+        (account_failure, "password_mismatch", FeedbackCode.AUTH_INVALID, "same password"),
+    ],
+)
+def test_account_failures_offer_safe_retry_guidance(function, reason, code, guidance) -> None:
+    outcome = function(reason=reason, reference_id="req-123")
+    assert outcome.code == code
     assert outcome.action == FeedbackAction.RETRY
-    assert "credentials" in outcome.message
+    assert guidance in outcome.message.casefold()
+    assert "token" not in outcome.message.casefold()
     assert outcome.reference_id == "req-123"
-
-
-def test_connection_feedback_maps_provider_timeout_to_retry() -> None:
-    outcome = connection_failure(
-        TransferErrorCode.CONNECTION_TIMEOUT,
-        reference_id="req-123",
-        message="provider detail must not become the user contract",
-    )
-
-    assert outcome.code == FeedbackCode.CONNECTION_TIMEOUT
-    assert outcome.action == FeedbackAction.RETRY
-    assert outcome.retryable is True
-    assert "provider detail" not in outcome.message
 
 
 def test_pipeline_feedback_requires_reconciliation_after_uncertain_publish() -> None:
     outcome = pipeline_failure(
         ConnectorError(
             TransferErrorCode.PUBLISH_UNCERTAIN,
-            "destination completion was not confirmed",
+            "private provider detail",
         ),
         reference_id="run-123",
     )
@@ -57,82 +54,82 @@ def test_pipeline_feedback_requires_reconciliation_after_uncertain_publish() -> 
     assert outcome.action == FeedbackAction.RECONCILE
     assert outcome.data_impact == DataImpact.UNCERTAIN
     assert outcome.reference_id == "run-123"
+    assert "private provider detail" not in outcome.message
+    assert outcome.code == TransferErrorCode.PUBLISH_UNCERTAIN
 
 
-def test_pipeline_feedback_covers_every_transfer_code_with_safe_action() -> None:
-    for code in TransferErrorCode:
-        outcome = pipeline_failure(code=code, reference_id="run-123")
+@pytest.mark.parametrize("code", list(TransferErrorCode))
+def test_pipeline_feedback_covers_every_transfer_code_with_safe_action(code) -> None:
+    outcome = pipeline_failure(code=code, reference_id="run-123")
 
-        assert outcome.code
-        assert outcome.title
-        assert outcome.message
-        assert outcome.reference_id == "run-123"
-        if code in {
-            TransferErrorCode.PARTIAL_WRITE,
-            TransferErrorCode.PUBLISH_UNCERTAIN,
-            TransferErrorCode.WORKER_LOST,
-            TransferErrorCode.VERIFICATION_FAILED,
-        }:
-            assert outcome.action == FeedbackAction.RECONCILE
-            assert outcome.data_impact == DataImpact.UNCERTAIN
+    if code == TransferErrorCode.DIAGNOSTIC_FIXTURE_MISMATCH:
+        assert outcome.code == FeedbackCode.INTERNAL_ERROR
+        assert outcome.action == FeedbackAction.CONTACT_ADMIN
+        assert not outcome.retryable
+    else:
+        assert outcome.code == code
+    if code == TransferErrorCode.CANCELLED_BY_USER:
+        assert outcome.action == FeedbackAction.NONE
+        assert outcome.data_impact == DataImpact.UNCHANGED
+    else:
+        assert outcome.action_label
+    assert outcome.title
+    assert outcome.message
+    assert outcome.reference_id == "run-123"
+    if code in {
+        TransferErrorCode.PARTIAL_WRITE,
+        TransferErrorCode.PUBLISH_UNCERTAIN,
+        TransferErrorCode.WORKER_LOST,
+        TransferErrorCode.VERIFICATION_FAILED,
+    }:
+        assert outcome.action == FeedbackAction.RECONCILE
+        assert outcome.data_impact == DataImpact.UNCERTAIN
 
 
-def test_account_link_feedback_is_safe_and_referenceable() -> None:
-    outcome = account_failure(reason="link_expired", reference_id="req-123")
-
-    assert outcome.code == FeedbackCode.AUTH_LINK_INVALID
-    assert outcome.action == FeedbackAction.RETRY
-    assert "token" not in outcome.message.casefold()
+@pytest.mark.parametrize(
+    ("reason", "code", "action", "retryable", "detail"),
+    [
+        (
+            "internal_error",
+            FeedbackCode.CONNECTION_INVALID,
+            FeedbackAction.CONTACT_ADMIN,
+            False,
+            "administrator",
+        ),
+        (
+            "future_connection_failure",
+            FeedbackCode.CONNECTION_INVALID,
+            FeedbackAction.CONTACT_ADMIN,
+            False,
+            "administrator",
+        ),
+        (
+            "connection_authentication_failed",
+            FeedbackCode.CONNECTION_AUTHENTICATION_FAILED,
+            FeedbackAction.RECONFIGURE,
+            False,
+            "rejected",
+        ),
+        (
+            TransferErrorCode.CONNECTION_TIMEOUT,
+            FeedbackCode.CONNECTION_TIMEOUT,
+            FeedbackAction.RETRY,
+            True,
+            "",
+        ),
+    ],
+)
+def test_connection_failure_returns_safe_recovery_guidance(
+    reason, code, action, retryable, detail
+) -> None:
+    outcome = connection_failure(reason, reference_id="req-123", message="provider detail")
+    assert outcome.code == code
+    assert outcome.action == action
+    assert outcome.retryable is retryable
     assert outcome.reference_id == "req-123"
-
-
-def test_account_password_feedback_is_specific_and_safe() -> None:
-    outcome = account_failure(reason="password_mismatch", reference_id="req-123")
-
-    assert outcome.code == FeedbackCode.AUTH_INVALID
-    assert outcome.action == FeedbackAction.RETRY
-    assert "same password" in outcome.message
-
-
-def test_connection_internal_feedback_has_support_guidance() -> None:
-    outcome = connection_failure("internal_error", reference_id="req-123")
-
-    assert outcome.code == FeedbackCode.CONNECTION_INVALID
-    assert outcome.action == FeedbackAction.CONTACT_ADMIN
-    assert outcome.reference_id == "req-123"
-
-
-def test_unknown_connection_feedback_fails_closed_to_administrator() -> None:
-    outcome = connection_failure("future_connection_failure", reference_id="req-unknown")
-
-    assert outcome.action == FeedbackAction.CONTACT_ADMIN
-    assert outcome.retryable is False
-    assert outcome.reference_id == "req-unknown"
-    assert "administrator" in outcome.message.casefold()
-
-
-def test_persisted_connection_feedback_code_keeps_specific_copy() -> None:
-    outcome = connection_failure(
-        "connection_authentication_failed",
-        reference_id="test-123",
-    )
-
-    assert outcome.code == "connection_authentication_failed"
-    assert outcome.action == FeedbackAction.RECONFIGURE
-    assert "rejected" in outcome.title.casefold()
-    assert outcome.reference_id == "test-123"
-
-
-def test_preflight_feedback_explains_route_correction_before_enqueue() -> None:
-    outcome = preflight_failure(
-        reason="That saved pipeline's destination writer is not enabled.",
-        reference_id="req-456",
-    )
-
-    assert outcome.code == FeedbackCode.PIPELINE_PREFLIGHT_INVALID
-    assert outcome.action == FeedbackAction.RECONFIGURE
-    assert "destination" in outcome.message.casefold()
-    assert outcome.reference_id == "req-456"
+    assert "provider detail" not in outcome.message
+    if detail:
+        assert detail in f"{outcome.title} {outcome.message}".casefold()
 
 
 @pytest.mark.parametrize(
@@ -191,6 +188,11 @@ def test_preflight_feedback_explains_route_correction_before_enqueue() -> None:
             "different cast type",
             "Review route",
         ),
+        (
+            {"reason": "That saved pipeline's destination writer is not enabled."},
+            "destination",
+            "Review route",
+        ),
         ({"reason": "The writer is not enabled."}, "not enabled for writes", "Review route"),
         ({"reason": "Unsupported provider"}, "route is not supported", "Review route"),
         ({"reason": "A pipeline is required."}, "Select or save a pipeline", "Review route"),
@@ -236,6 +238,8 @@ def test_preflight_feedback_gives_guidance_for_each_reason(
     assert outcome.code == FeedbackCode.PIPELINE_PREFLIGHT_INVALID
     assert message in outcome.message
     assert outcome.action_label == action_label
+    if action_label == "Review route":
+        assert outcome.action == FeedbackAction.RECONFIGURE
     assert outcome.reference_id == "preflight-ref"
 
 
@@ -321,17 +325,6 @@ def test_log_event_redacts_nested_diagnostic_values_before_formatting(caplog) ->
     assert "CANARY_TOKEN" not in rendered
 
 
-def test_text_formatter_includes_outcome() -> None:
-    record = logging.LogRecord("test", logging.WARNING, __file__, 1, "event", (), None)
-    record.request_id = "req-1"
-    record.event = "pipeline.run.failed"
-    record.outcome = "uncertain"
-
-    rendered = SafeFormatter(json_mode=False).format(record)
-
-    assert "outcome=uncertain" in rendered
-
-
 def test_redaction_covers_api_keys_dsn_variants_and_nested_sequences() -> None:
     rendered = redact_text(
         "api_key=CANARY_API access_key=CANARY_ACCESS "
@@ -401,39 +394,30 @@ def test_redaction_covers_compound_secret_text_values() -> None:
         assert canary not in rendered
 
 
-def test_run_data_impact_prefers_persisted_safety_fact() -> None:
-    run = SimpleNamespace(
+@pytest.mark.parametrize(
+    ("column", "facts", "stage", "expected"),
+    [
+        (None, {"data_impact": "uncertain"}, "loading", DataImpact.UNCERTAIN),
+        (DataImpact.UNCERTAIN, {"data_impact": "unchanged"}, "transfer", DataImpact.UNCERTAIN),
+        (None, {}, "failed", DataImpact.UNCERTAIN),
+        (None, {"data_impact": "unchanged"}, "failed", DataImpact.UNCHANGED),
+    ],
+)
+def test_failed_run_keeps_persisted_and_legacy_safety_evidence_separate(
+    column, facts, stage, expected
+) -> None:
+    run = PipelineRun(
         status="failed",
-        stage="loading",
+        stage=stage,
         loaded_rows=0,
-        verification_json=json.dumps({"data_impact": "uncertain"}),
+        data_impact=column,
+        verification_json=json.dumps(facts),
     )
-
-    assert run_data_impact(run) == DataImpact.UNCERTAIN
-
-
-def test_run_data_impact_prefers_authoritative_column_over_legacy_json() -> None:
-    run = SimpleNamespace(
-        status="failed",
-        stage="transfer",
-        loaded_rows=0,
-        data_impact=DataImpact.UNCERTAIN,
-        verification_json=json.dumps({"data_impact": "unchanged"}),
-    )
-
-    assert run_data_impact(run) == DataImpact.UNCERTAIN
-
-
-def test_terminal_run_without_safety_facts_is_uncertain() -> None:
-    run = SimpleNamespace(
-        status="failed",
-        stage="failed",
-        loaded_rows=0,
-        data_impact=None,
-        verification_json="{}",
-    )
-
-    assert run_data_impact(run) == DataImpact.UNCERTAIN
+    assert run_data_impact(run) == expected
+    dto = _run_dto(run)
+    assert dto["data_impact"] == (column or "")
+    assert dto["verification"] == facts
+    assert dto["loaded_rows"] == "0"
 
 
 def test_unknown_pipeline_feedback_fails_closed_to_reconciliation() -> None:
@@ -443,15 +427,31 @@ def test_unknown_pipeline_feedback_fails_closed_to_reconciliation() -> None:
         data_impact=DataImpact.UNCHANGED,
     )
 
-    assert outcome.action.name == "CONTACT_ADMIN"
+    assert outcome.action == FeedbackAction.CONTACT_ADMIN
+    assert outcome.retryable is False
+    assert outcome.code == FeedbackCode.INTERNAL_ERROR
+    assert outcome.reference_id == "run-unknown"
     assert outcome.data_impact == DataImpact.UNCERTAIN
 
 
-def test_timeout_feedback_is_retryable_when_no_durable_run_decision_exists() -> None:
-    outcome = pipeline_failure(code=TransferErrorCode.RUN_TIMEOUT, reference_id="run-timeout")
-
-    assert outcome.action.name == "RETRY"
-    assert outcome.retryable is True
+@pytest.mark.parametrize(
+    ("retryable", "impact", "action"),
+    [
+        (None, DataImpact.NOT_APPLICABLE, FeedbackAction.RETRY),
+        (False, DataImpact.UNCHANGED, FeedbackAction.CONTACT_ADMIN),
+        (True, DataImpact.UNCERTAIN, FeedbackAction.RECONCILE),
+    ],
+)
+def test_timeout_guidance_respects_durable_safety_facts(retryable, impact, action) -> None:
+    outcome = pipeline_failure(
+        code=TransferErrorCode.RUN_TIMEOUT,
+        reference_id="run-timeout",
+        retryable=retryable,
+        data_impact=impact,
+    )
+    assert outcome.action == action
+    assert outcome.retryable is (action == FeedbackAction.RETRY)
+    assert outcome.reference_id == "run-timeout"
 
 
 def test_connection_health_incomplete_after_a_test_shows_provider_guidance() -> None:
@@ -468,7 +468,9 @@ def test_connection_health_incomplete_after_a_test_shows_provider_guidance() -> 
     assert outcome is not None
     assert outcome.code == "connection_test_incomplete"
     assert "default dataset RID" in outcome.message
-    assert outcome.action.name == "RECONFIGURE"
+    assert outcome.action == FeedbackAction.RECONFIGURE
+    assert outcome.reference_id == "connection-123"
+    assert connection_outcome(None) is None
 
 
 def test_log_event_rejects_untrusted_correlation_formats(caplog) -> None:
@@ -499,30 +501,34 @@ def test_log_event_rejects_untrusted_correlation_formats(caplog) -> None:
     assert record.sqlstate == "[invalid]"
 
 
-def test_text_formatter_keeps_the_same_diagnostic_fields_as_json() -> None:
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"event": "pipeline.run.failed", "outcome": "uncertain"},
+        {
+            "event": "connection.test.failed",
+            "outcome": "failed",
+            "error_code": "connection_timeout",
+            "reference_id": "ref-1",
+            "provider": "postgres",
+            "operation": "test_connection",
+            "http_status": 504,
+            "duration_ms": 123,
+            "retry_after_seconds": 5,
+        },
+    ],
+    ids=["minimal", "diagnostics"],
+)
+def test_text_and_json_log_fields_agree(fields) -> None:
     record = logging.LogRecord("test", logging.WARNING, __file__, 1, "event", (), None)
     record.request_id = "req-1"
-    record.event = "connection.test.failed"
-    record.outcome = "failed"
-    record.error_code = "connection_timeout"
-    record.reference_id = "ref-1"
-    record.provider = "postgres"
-    record.operation = "test_connection"
-    record.http_status = 504
-    record.duration_ms = 123
-    record.retry_after_seconds = 5
-
+    for key, value in fields.items():
+        setattr(record, key, value)
     rendered = SafeFormatter(json_mode=False).format(record)
-
-    for field in (
-        "error_code",
-        "reference_id",
-        "provider",
-        "operation",
-        "http_status",
-        "duration_ms",
-    ):
-        assert f"{field}=" in rendered
+    payload = json.loads(SafeFormatter(json_mode=True).format(record))
+    for key, value in fields.items():
+        assert payload[key] == value
+        assert f"{key}={value}" in rendered
 
 
 def test_diagnostic_contract_rejects_missing_duration_and_assigns_level(caplog) -> None:
@@ -596,32 +602,29 @@ def test_diagnostic_event_registry_matches_application_and_documentation() -> No
     assert emitted == registered
 
 
-def test_local_manifest_completion_does_not_claim_exact_verification() -> None:
-    run = SimpleNamespace(
-        id="run-123",
-        status="succeeded",
-        verification_json=json.dumps({"verification_level": "local_manifest"}),
-        data_impact=None,
+@pytest.mark.parametrize(
+    ("facts", "impact", "title"),
+    [
+        ({"verification_level": "local_manifest"}, DataImpact.CHANGED, "Transfer completed."),
+        ({}, DataImpact.CHANGED, "Transfer completed."),
+        (
+            {"verification_level": "exact"},
+            DataImpact.VERIFIED,
+            "Transfer completed and was verified.",
+        ),
+    ],
+)
+def test_success_claims_exact_verification_only_with_evidence(facts, impact, title) -> None:
+    run = PipelineRun(
+        id="run-123", status="succeeded", verification_json=json.dumps(facts), data_impact=None
     )
-
+    dto = _run_dto(run)
+    assert dto["verification"] == facts
+    assert dto["data_impact"] == ""
     outcome = run_outcome(run)
-
     assert outcome is not None
-    assert outcome.title == "Transfer completed."
-    assert outcome.data_impact == DataImpact.CHANGED
-    assert "exact destination comparison" in outcome.message
-
-
-def test_missing_verification_level_does_not_claim_exact_verification() -> None:
-    run = SimpleNamespace(
-        id="run-legacy",
-        status="succeeded",
-        verification_json="{}",
-        data_impact=None,
-    )
-
-    outcome = run_outcome(run)
-
-    assert outcome is not None
-    assert outcome.data_impact == DataImpact.CHANGED
-    assert outcome.title == "Transfer completed."
+    assert outcome.reference_id == dto["id"]
+    assert outcome.title == title
+    assert outcome.data_impact == impact
+    if impact != DataImpact.VERIFIED:
+        assert "exact destination comparison" in outcome.message

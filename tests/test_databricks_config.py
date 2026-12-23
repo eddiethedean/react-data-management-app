@@ -137,19 +137,12 @@ def test_disabled_prerequisite_disables_default_writer(monkeypatch, prerequisite
     assert not settings.pipeline_enable_databricks_writer
 
 
-def test_metadata_attestation_enables_default_writer(monkeypatch) -> None:
+@pytest.mark.parametrize(("flag", "enabled"), [(None, True), ("false", False)])
+def test_attested_writer_respects_explicit_opt_out(monkeypatch, flag, enabled) -> None:
     monkeypatch.setenv("PIPELINE_DATABRICKS_METADATA_VISIBILITY_VERIFIED", "true")
-    monkeypatch.delenv("PIPELINE_ENABLE_DATABRICKS_WRITER", raising=False)
-
-    settings = _settings()
-
-    assert settings.pipeline_enable_databricks_writer
-
-
-def test_explicit_writer_opt_out_is_preserved(monkeypatch) -> None:
-    monkeypatch.setenv("PIPELINE_DATABRICKS_METADATA_VISIBILITY_VERIFIED", "true")
-    monkeypatch.setenv("PIPELINE_ENABLE_DATABRICKS_WRITER", "false")
-
-    settings = _settings()
-
-    assert not settings.pipeline_enable_databricks_writer
+    key = "PIPELINE_ENABLE_DATABRICKS_WRITER"
+    if flag is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, flag)
+    assert _settings().pipeline_enable_databricks_writer is enabled

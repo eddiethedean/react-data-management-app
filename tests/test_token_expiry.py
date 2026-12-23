@@ -76,35 +76,39 @@ def test_invalid_manual_expiry_is_rejected_without_echoing_input(value: str) -> 
         assert value not in str(error.value)
 
 
+def _nested_token() -> str:
+    payload = base64.urlsafe_b64encode(("[" * 1500 + "]" * 1500).encode()).decode().rstrip("=")
+    return f"header.{payload}.signature"
+
+
 @pytest.mark.parametrize(
-    "claims",
+    "credentials",
     [
-        {},
-        [],
-        {"exp": True},
-        {"exp": "1893456000"},
-        {"exp": None},
-        {"exp": 1e300},
-        {"exp": float("nan")},
-        {"exp": float("inf")},
-        {"exp": 10**1000},
+        *(
+            {"token": value}
+            for value in [
+                _jwt({}),
+                _jwt([]),
+                _jwt({"exp": True}),
+                _jwt({"exp": "1893456000"}),
+                _jwt({"exp": None}),
+                _jwt({"exp": 1e300}),
+                _jwt({"exp": float("nan")}),
+                _jwt({"exp": float("inf")}),
+                _jwt({"exp": 10**1000}),
+                "opaque-api-token",
+                "a.!!!.c",
+                "a._w.c",
+                "a.e30.c.d",
+                "a" * 8193,
+                _nested_token(),
+            ]
+        ),
+        {"password": "opaque-password"},
     ],
 )
-def test_invalid_claims_leave_expiry_unknown(claims: object) -> None:
-    assert expiry_from_credentials({"token": _jwt(claims)}) == TokenExpiry()
-
-
-@pytest.mark.parametrize(
-    "token", ["opaque-api-token", "a.!!!.c", "a._w.c", "a.e30.c.d", "a" * 8193]
-)
-def test_opaque_or_malformed_tokens_leave_expiry_unknown(token: str) -> None:
-    assert expiry_from_credentials({"token": token}) == TokenExpiry()
-    assert expiry_from_credentials({"password": "opaque-password"}) == TokenExpiry()
-
-
-def test_deeply_nested_token_payload_cannot_crash_credential_saving() -> None:
-    payload = base64.urlsafe_b64encode(("[" * 1500 + "]" * 1500).encode()).decode().rstrip("=")
-    assert expiry_from_credentials({"token": f"header.{payload}.signature"}) == TokenExpiry()
+def test_missing_or_unusable_expiry_is_unknown(credentials) -> None:
+    assert expiry_from_credentials(credentials) == TokenExpiry()
 
 
 @pytest.mark.parametrize(
@@ -355,3 +359,32 @@ def test_retest_backfills_unverified_expiry_on_an_existing_connection(make_user)
         checked = check_connection(db, user=owner, provider="mss", settings=get_settings())
         assert checked.token_expires_at == datetime(2030, 1, 1)
         assert checked.token_expiry_source == "token_claim"
+
+
+@pytest.mark.parametrize(
+    ("source", "expiry"),
+    [
+        ("unknown", None),
+        ("provider_no_expiry", None),
+        ("token_claim", datetime(2030, 1, 8)),
+        ("user", datetime(2030, 1, 1)),
+    ],
+)
+def test_connection_response_keeps_expiry_provenance(make_user, source, expiry) -> None:
+    from app.api import _connection_dto
+
+    settings = _settings()
+    user = make_user("token-owner@example.gov")
+    with SessionLocal() as db:
+        secret = store_user_credentials(
+            db, settings, user=user, provider="databricks", credentials=_databricks_credentials()
+        )
+        secret.token_expires_at = expiry
+        secret.token_expiry_source = source
+        db.commit()
+        row = next(
+            item for item in _connection_dto(db, user, settings) if item["provider"] == "databricks"
+        )
+        assert row["token_expiry_source"] == source
+        assert row["token_expires_at"] == (expiry.replace(tzinfo=UTC) if expiry else None)
+        assert "synthetic-databricks-token" not in str(row)

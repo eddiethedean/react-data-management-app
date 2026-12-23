@@ -89,11 +89,4 @@ Live Foundry/Workbench integration tests were not run; their 31 opt-in cases wer
 
 ## Reproduction
 
-From the repository root, after installing dev dependencies and PostgreSQL server binaries:
-
-```sh
-.venv/bin/python -m pytest artifacts/bug-hunt-2026-09-17/test_audit.py -c pyproject.toml -s
-```
-
-Run these characterization tests separately from the normal tests directory because they explicitly load the shared test fixtures. Each GitHub report also contains a standalone copy of only its relevant reproduction.
-
+The [original characterization suite](https://github.com/eddiethedean/react-data-management-app/blob/3acbc1c86407f5b479356bcb66b129c3fe508626/artifacts/bug-hunt-2026-09-17/test_audit.py) recorded the failures observed during this audit. The maintained regression tests now check the corrected behavior. Run them from the repository root with `make test`.

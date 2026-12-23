@@ -211,19 +211,35 @@ def test_jwt_rejects_tampering_wrong_audience_and_malformed_subject() -> None:
         decode_access_token(malformed, token_settings)
 
 
-def test_asgi_mount_drives_app_paths() -> None:
-    mount = "/s/e886e3c9ab5a7de8990d1/p/679ea2ac"
+@pytest.mark.parametrize(
+    ("product", "host", "mount"),
+    [
+        ("WORKBENCH", "workbench.socom.mil", "/s/e886e3c9ab5a7de8990d1/p/679ea2ac"),
+        ("CONNECT", "connect.example.gov", "/content/access-registry"),
+    ],
+)
+def test_asgi_mount_drives_paths_and_cookie_scope(monkeypatch, product, host, mount) -> None:
+    from fastapi import Response
+
+    from app.security.cookies import set_application_cookie
+
+    monkeypatch.setenv("POSIT_PRODUCT", product)
+    headers = (
+        [(b"rstudio-connect-app-base-url", f"https://{host}{mount}/".encode())]
+        if product == "CONNECT"
+        else []
+    )
     request = Request(
         {
             "type": "http",
             "method": "GET",
             "scheme": "https",
-            "server": ("workbench.socom.mil", 443),
+            "server": (host, 443),
             "path": f"{mount}/profile",
             "raw_path": f"{mount}/profile".encode(),
             "root_path": mount,
             "query_string": b"",
-            "headers": [],
+            "headers": headers,
             "client": ("127.0.0.1", 1),
         }
     )
@@ -231,6 +247,10 @@ def test_asgi_mount_drives_app_paths() -> None:
     assert browser_mount(request) == mount
     assert mounted_path(request, "/login") == f"{mount}/login"
     assert settings().cookie_path == "auto"
+    response = Response()
+    set_application_cookie(response, request, settings(), "test", "value")
+    expected = "/" if product == "CONNECT" else mount
+    assert f"Path={expected}" in response.headers["set-cookie"].split("; ")
 
 
 def test_application_cookies_use_asgi_mount() -> None:
@@ -310,33 +330,6 @@ def test_forwarded_source_is_used_only_for_an_explicitly_trusted_proxy() -> None
 
     malformed = request_with_client("10.0.0.10", forwarded="not-an-ip")
     assert client_ip(malformed, trusted) == "10.0.0.10"
-
-
-def test_connect_mount_comes_from_asgi_scope_and_cookies_remain_root_scoped() -> None:
-    mount = "/content/access-registry"
-    request = Request(
-        {
-            "type": "http",
-            "method": "GET",
-            "scheme": "https",
-            "server": ("connect.example.gov", 443),
-            "path": f"{mount}/login",
-            "raw_path": f"{mount}/login".encode(),
-            "root_path": mount,
-            "query_string": b"",
-            "headers": [
-                (
-                    b"rstudio-connect-app-base-url",
-                    b"https://connect.example.gov/content/access-registry/",
-                )
-            ],
-            "client": ("127.0.0.1", 1),
-        }
-    )
-
-    assert browser_mount(request) == mount
-    assert mounted_path(request, "/login") == f"{mount}/login"
-    assert settings().cookie_path == "auto"
 
 
 def test_path_and_cookie_path_defaults(monkeypatch) -> None:

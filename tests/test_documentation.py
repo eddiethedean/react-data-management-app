@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 import tomllib
+from datetime import date
 from pathlib import Path
 
 from packaging.version import Version
@@ -22,92 +24,65 @@ def test_calendar_release_versions_are_recorded_in_order() -> None:
     lockfile = tomllib.loads(_read("uv.lock"))
     package = next(item for item in lockfile["package"] if item["name"] == "access-registry")
     assert Version(package["version"]) == Version(APP_VERSION)
-    positions = [
-        changelog.index(f"## [{version}]") for version in (APP_VERSION, "140926.1", "140926.0")
-    ]
-    assert positions == sorted(positions)
-    assert "Product releases use `DDMMYY.X`" in changelog
+    releases = re.findall(r"^## \[(\d{6}\.\d+)\] — (\d{4}-\d{2}-\d{2})$", changelog, re.MULTILINE)
+    assert releases[0][0] == APP_VERSION
+    assert len({version for version, _ in releases}) == len(releases)
+    dates = [date.fromisoformat(day) for _, day in releases]
+    assert dates == sorted(dates, reverse=True)
+    assert APP_VERSION.split(".")[0] == dates[0].strftime("%d%m%y")
+    for (version, day), (previous, earlier) in zip(releases, releases[1:], strict=False):
+        if day == earlier and version[:6] == previous[:6]:
+            assert int(version.split(".")[1]) > int(previous.split(".")[1])
+    assert "DDMMYY.X" in changelog
     assert "Semantic Versioning" not in changelog
 
 
-def test_current_docs_describe_capability_routes_and_repeatable_demo_seeding() -> None:
-    maintained_docs = (
-        "README.md",
-        "DATA_MOVER_README.md",
-        "CONTRIBUTING.md",
-        "SECURITY.md",
-        "docs/architecture.md",
-        "docs/troubleshooting.md",
+def test_demo_replacement_warning_and_default_seed_protection() -> None:
+    security = " ".join(_read("SECURITY.md").split())
+    contributing = " ".join(_read("CONTRIBUTING.md").split())
+    assert re.search(r"default seed[^.]*checks[^.]*preserves unknown or real bundles", security)
+    assert re.search(
+        r"seed-demo-connections --replace[^.]*only[^.]*disposable demo database", contributing
     )
-    content = "\n".join(_read(name) for name in maintained_docs)
-
-    assert "Route compatibility is capability-driven" in " ".join(content.split())
-    assert "checks the seeded connections" in content
-    assert "preserves unknown or real bundles" in " ".join(content.split())
-    assert "Use `seed-demo-connections --replace` only for a disposable demo database." in content
-    assert "the exact source/destination pair is approved" not in content
+    assert "the exact source/destination pair is approved" not in _read("docs/architecture.md")
 
 
-def test_current_docs_describe_all_remote_roles_and_csv_source_only() -> None:
-    current_docs = (
-        "README.md",
-        "DATA_MOVER_README.md",
-        "SECURITY.md",
-        "docs/architecture.md",
-        "docs/configuration.md",
-        "docs/data-pipelines.md",
-        "docs/deploy.md",
-        "docs/faq.md",
-        "docs/runbooks/pipeline-worker.md",
-        "docs/user-guide.md",
+def test_documented_routes_match_remote_roles_and_csv_source_only() -> None:
+    section = (
+        _read("DATA_MOVER_README.md")
+        .split("## Supported movement paths", 1)[1]
+        .split("\n## ", 1)[0]
     )
-    content = "\n".join(_read(name) for name in current_docs)
+    assert "capability-driven" in section
+    remotes = {"MSS", "MCS-COP", "PostgreSQL"}
+    routes = {}
+    for line in section.splitlines():
+        if line.startswith("| "):
+            source, targets, _ = (part.strip() for part in line.strip("|").split("|"))
+            routes[source] = set(targets.split(", "))
+    for source in remotes | {"CSV upload"}:
+        assert routes[source] == remotes
+    assert all("CSV upload" not in targets for targets in routes.values())
+    for name in ("docs/architecture.md", "docs/deploy.md", "docs/data-pipelines.md"):
+        text = " ".join(_read(name).split())
+        assert "CSV is source-only" in text
+        assert re.search(r"PostgreSQL, MSS, and MCS-COP writ(?:es|ers) default to enabled", text)
+        assert "MCS-COP is destination-only" not in text and "MCSCOP remain opt-in" not in text
 
-    assert "MSS, MCS-COP, and PostgreSQL are source- and destination-capable" in content
-    assert "MSS, MCS-COP, and PostgreSQL can each be used as a source or destination" in content
-    assert "CSV is source-only" in content
-    assert "PostgreSQL, MSS, and MCS-COP writes default to enabled" in content
-    assert "MCS-COP is destination-only" not in content
-    assert "MCSCOP remain opt-in" not in content
 
-
-def test_current_docs_describe_change_aware_connection_testing() -> None:
-    current_docs = (
-        "README.md",
-        "SECURITY.md",
-        "docs/architecture.md",
-        "docs/faq.md",
-        "docs/troubleshooting.md",
-        "docs/user-guide.md",
+def test_connection_guide_distinguishes_new_unchanged_and_metadata_only_edits() -> None:
+    guide = " ".join(_read("docs/user-guide.md").split())
+    architecture = " ".join(_read("docs/architecture.md").split())
+    assert re.search(r"new connection[^.]*encrypted[^.]*connection check", guide)
+    assert re.search(r"enter only the fields[^.]*Save changes", guide)
+    assert re.search(r"same normalized bundle[^.]*keeps[^.]*check result", guide)
+    assert re.search(r"expiry-only[^.]*without contacting the provider", guide, re.I)
+    assert re.search(
+        r"identical normalized bundle[^.]*neither re-encrypted nor retested", architecture
     )
-    content = "\n".join(_read(name) for name in current_docs)
-
-    assert "Saving a new connection" in content
-    assert "enter only the fields you want to" in content
-    assert "without contacting the provider" in " ".join(content.split())
-    assert "Submitting the same normalized bundle" in content
-    assert "neither re-encrypted nor retested" in " ".join(content.split())
-    assert "saving alone never marks a connection connected" not in content
-    assert "Save stores credentials as `untested`" not in content
-
-
-def test_configuration_reference_lists_less_common_settings() -> None:
-    configuration = _read("docs/configuration.md")
-
-    for setting in (
-        "APP_NAME",
-        "DB_POOL_SIZE",
-        "RATE_LIMIT_LOGIN_PER_SOURCE",
-        "EMAIL_MAX_ATTEMPTS",
-        "PASSWORD_HASH_SCHEME",
-        "PASSWORD_BLOCKLIST_PATH",
-        "PIPELINE_MAX_RUN_SECONDS",
-        "PIPELINE_RUN_RETENTION_DAYS",
-    ):
-        assert setting in configuration
-
-    assert "rsconnect deploy manifest" in configuration
-    assert "Connect deployment helper" not in configuration
+    for text in (guide, architecture):
+        assert "saving alone never marks a connection connected" not in text
+        assert "Save stores credentials as `untested`" not in text
 
 
 def test_markdown_checker_validates_cross_file_and_same_file_anchors(tmp_path, monkeypatch) -> None:
@@ -179,6 +154,8 @@ def test_configuration_reference_names_all_settings() -> None:
         name.upper() for name in Settings.model_fields if f"`{name.upper()}`" not in configuration
     )
     assert not missing
+    assert "rsconnect deploy manifest" in configuration
+    assert "Connect deployment helper" not in configuration
 
 
 def test_current_schema_head_documented() -> None:

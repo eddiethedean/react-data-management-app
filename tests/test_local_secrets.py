@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -30,9 +31,10 @@ def test_development_api_key_ring_contains_a_32_byte_key(tmp_path: Path) -> None
     assert first == second
     assert set(first) == {"development-v1", "development-v2"}
     assert first["development-v1"] != first["development-v2"]
-    assert len(first["development-v2"]) == 44
+    for value in first.values():
+        assert len(base64.b64decode(value, validate=True)) == 32
     assert stat.S_IMODE(key_path.with_name(key_path.name + "-v2").stat().st_mode) == 0o600
-    assert len(first["development-v1"]) == 44
+
     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
 
 
@@ -58,21 +60,20 @@ def test_local_secret_refuses_a_symlink(tmp_path: Path) -> None:
     assert target.read_text(encoding="ascii") == "do not read"
 
 
-def test_local_secret_refuses_group_or_world_readable_files(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("content", "mode", "reason"),
+    [
+        ("already-created-secret", 0o644, "private owned file"),
+        ("x" * 129, 0o600, "secret file is invalid"),
+    ],
+    ids=["public", "oversized"],
+)
+def test_local_secret_rejects_unsafe_files(tmp_path: Path, content, mode, reason) -> None:
     secret_path = tmp_path / ".dev-password"
-    secret_path.write_text("already-created-secret", encoding="ascii")
-    secret_path.chmod(0o644)
+    secret_path.write_text(content, encoding="ascii")
+    secret_path.chmod(mode)
 
-    with pytest.raises(RuntimeError, match="private owned file"):
-        development_password(secret_path)
-
-
-def test_local_secret_refuses_oversized_files(tmp_path: Path) -> None:
-    secret_path = tmp_path / ".dev-password"
-    secret_path.write_text("x" * 129, encoding="ascii")
-    secret_path.chmod(0o600)
-
-    with pytest.raises(RuntimeError, match="secret file is invalid"):
+    with pytest.raises(RuntimeError, match=reason):
         development_password(secret_path)
 
 

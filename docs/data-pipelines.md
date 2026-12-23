@@ -227,8 +227,10 @@ Data-integrity checks additionally preserve aware versus naive timestamp semanti
 implicit value loss. PostgreSQL preflight/preparation reject existing timestamp columns with
 different timezone semantics; integer-to-float loading stops and rolls back if a value would round.
 Databricks `TIMESTAMP`/`TIMESTAMP_LTZ` retain instants through UTC-aware datetimes, while
-`TIMESTAMP_NTZ` remains naive. CSV profile/extraction use the same supported time normalization,
-and Foundry Decimal batches/files are reconciled exactly within 38 digits. Schema-bearing empty
+`TIMESTAMP_NTZ` remains naive. CSV profiling and extraction use the same time normalization.
+Foundry CSV timestamps support minute precision with either a space or `T` between the date and
+time. Timestamps with offsets are converted to UTC. Foundry Decimal batches and files are
+reconciled exactly within 38 digits. Schema-bearing empty
 Foundry files are valid sources; a route selecting no supported files still fails.
 
 For Foundry, Data Mover reads dataset schema metadata and resource markings. Operators configure

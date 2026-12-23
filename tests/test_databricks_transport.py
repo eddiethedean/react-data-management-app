@@ -207,19 +207,6 @@ def test_pat_is_sent_as_bearer_and_does_not_call_token_endpoint(wiremock: WireMo
     assert wiremock.requests("POST", "/oidc/v1/token") == []
 
 
-def test_pat_auth_failure_does_not_expose_token(wiremock: WireMock) -> None:
-    wiremock.stub(
-        "GET",
-        WAREHOUSE,
-        _json({"error_code": "UNAUTHENTICATED", "message": CREDENTIALS["token"]}, 401),
-    )
-    with pytest.raises(ConnectorError) as failure:
-        _connector(_client(wiremock.endpoint)).test_connection(CREDENTIALS)
-    assert failure.value.code is TransferErrorCode.AUTHENTICATION_FAILED
-    assert failure.value.retryable is False
-    assert CREDENTIALS["token"] not in str(failure.value)
-
-
 def test_lost_start_response_is_fenced_then_resolved_by_readiness_poll(
     access_app, make_user, wiremock: WireMock
 ) -> None:

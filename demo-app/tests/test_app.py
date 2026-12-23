@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from types import ModuleType
 
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -47,14 +48,20 @@ def test_connect_absolute_base_url_prefixes_links_and_requests(client: TestClien
     assert 'const endpoint = "/content/demo/api/hello"' in response.text
 
 
-def test_connect_path_only_base_url_is_supported(client: TestClient) -> None:
-    response = client.get(
-        "/api/hello",
-        headers={"RStudio-Connect-App-Base-URL": "/content/demo"},
-    )
-
+@pytest.mark.parametrize(
+    ("root", "header", "expected"),
+    [
+        ("", "/content/demo", "/content/demo"),
+        ("/internal-prefix", "/content/demo", "/content/demo"),
+        ("/safe-root", "//outside.example/escape", "/safe-root"),
+    ],
+)
+def test_connect_base_path_precedence(demo_app_module: ModuleType, root, header, expected) -> None:
+    with TestClient(demo_app_module.app, root_path=root) as client:
+        response = client.get("/api/hello", headers={"RStudio-Connect-App-Base-URL": header})
     assert response.status_code == 200
-    assert response.json()["detected_base_path"] == "/content/demo"
+    assert response.json()["root_path"] == root
+    assert response.json()["detected_base_path"] == expected
 
 
 def test_workbench_root_path_prefixes_navigation(demo_app_module: ModuleType) -> None:
@@ -67,32 +74,6 @@ def test_workbench_root_path_prefixes_navigation(demo_app_module: ModuleType) ->
     assert 'const endpoint = "/s/session/p/8000/api/hello"' in home.text
     assert hello.json()["root_path"] == "/s/session/p/8000"
     assert hello.json()["detected_base_path"] == "/s/session/p/8000"
-
-
-def test_connect_base_path_takes_precedence_over_asgi_root_path(
-    demo_app_module: ModuleType,
-) -> None:
-    with TestClient(demo_app_module.app, root_path="/internal-prefix") as client:
-        response = client.get(
-            "/api/hello",
-            headers={"RStudio-Connect-App-Base-URL": "/content/demo"},
-        )
-
-    assert response.json()["root_path"] == "/internal-prefix"
-    assert response.json()["detected_base_path"] == "/content/demo"
-
-
-def test_unsafe_connect_base_path_falls_back_to_asgi_root(
-    demo_app_module: ModuleType,
-) -> None:
-    with TestClient(demo_app_module.app, root_path="/safe-root") as client:
-        response = client.get(
-            "/api/hello",
-            headers={"RStudio-Connect-App-Base-URL": "//outside.example/escape"},
-        )
-
-    assert response.status_code == 200
-    assert response.json()["detected_base_path"] == "/safe-root"
 
 
 def test_about_page_returns_to_prefixed_home(client: TestClient) -> None:

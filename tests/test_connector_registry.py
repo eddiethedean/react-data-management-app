@@ -43,6 +43,11 @@ def test_registry_instances_are_isolated_and_replaceable() -> None:
     assert registry.capabilities_for("example").label == "Example"
     assert registry.listed_capabilities()[0].provider == "example"
 
+    replacement = cast(RegisteredConnector, _connector("example"))
+    registry.register(lambda: replacement)
+    assert registry.connector_for("EXAMPLE") is replacement
+    assert len(registry.listed_capabilities()) == 1
+
     other = ConnectorRegistry()
     assert other.listed_capabilities() == []
     with pytest.raises(ConnectorError):

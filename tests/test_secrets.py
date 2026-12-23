@@ -698,24 +698,6 @@ def test_legacy_invalid_entered_date_is_not_echoed_in_edit_hints(make_user, monk
         assert hints.startup_policy == ""
 
 
-def _tag_for_id(markup: str, element_id: str) -> str:
-    import re
-
-    match = re.search(r'<[^>]+\bid="' + re.escape(element_id) + r'"[^>]*>', markup)
-    assert match is not None
-    return match.group(0)
-
-
-def _select_markup(markup: str, element_id: str) -> str:
-    import re
-
-    match = re.search(
-        r'<select[^>]+\bid="' + re.escape(element_id) + r'"[^>]*>.*?</select>', markup, re.S
-    )
-    assert match is not None
-    return match.group(0)
-
-
 @pytest.mark.parametrize("provider", ["mss", "mcscop", "postgres"])
 def test_connection_save_test_and_noop_keep_credentials_private(
     client, make_user, monkeypatch, provider
