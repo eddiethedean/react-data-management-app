@@ -7,7 +7,9 @@
 - Show each pipeline's last run in the list, with a filter for failed, running, successful and never-run
   pipelines.
 - Rename a pipeline without reviewing its source again.
-- Ask before starting or retrying a transfer for a pipeline that is already running.
+- Ask before starting or retrying a transfer for a pipeline that is already running. The server refuses
+  a second active transfer with HTTP 409 and `"code": "run_active"` unless the request sets
+  `allow_concurrent`, so two sessions can't start one by accident.
 - Show a not-found page with a way back, and a tab icon.
 
 ### Changed

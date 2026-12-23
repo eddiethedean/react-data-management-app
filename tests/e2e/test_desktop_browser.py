@@ -2113,6 +2113,45 @@ def test_react_outdated_active_run_check_still_warns(demo_server, action: str) -
         assert len(posts) == 1
 
 
+def test_react_warns_when_the_server_reports_an_active_transfer(demo_server) -> None:
+    # Another session starts a transfer after the list is checked, so only the server knows.
+    submissions: list[dict] = []
+
+    def submit(route: Route) -> None:
+        body = route.request.post_data_json
+        assert body is not None
+        submissions.append(body)
+        if body["allow_concurrent"]:
+            run = {"id": "run-2", "pipeline_id": "route-1", "status": "queued", "events": []}
+            route.fulfill(json={"run": run, "replayed": False})
+        else:
+            detail = "This pipeline is already running."
+            route.fulfill(status=409, json={"detail": detail, "code": "run_active"})
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _react_login(page, demo_server)
+        _mock_pipelines(page, [_listed_pipeline(1)])
+        page.route("**/api/ui/v1/pipelines/route-1/runs", submit)
+        page.goto(f"{demo_server}/pipeline")
+        button = page.locator(".saved-routes tbody").get_by_role("button", name="Run", exact=True)
+        dialog = page.get_by_role("dialog", name="“Route 1” is already running")
+
+        button.click()
+        expect(dialog).to_be_visible()
+        _answer(page, "Cancel")
+        expect(button).to_be_focused()
+        expect(page.get_by_role("alert")).to_have_count(0)
+        assert [body["allow_concurrent"] for body in submissions] == [False]
+
+        button.click()
+        expect(dialog).to_be_visible()
+        _answer(page, "Run again")
+        expect(page.get_by_role("heading", name="Transfer queued")).to_be_visible()
+        assert [body["allow_concurrent"] for body in submissions] == [False, False, True]
+        assert len({body["idempotency_key"] for body in submissions}) == 1
+
+
 def test_react_delayed_list_refresh_cannot_replace_a_newer_one(demo_server) -> None:
     held: list[Route] = []
     old = [_listed_pipeline(1, "failed", active=True), _listed_pipeline(2)]

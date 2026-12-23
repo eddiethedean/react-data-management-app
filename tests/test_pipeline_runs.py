@@ -37,12 +37,14 @@ from app.models import (
     utcnow,
 )
 from app.services.pipeline_runs import (
+    ActiveRunError,
     _run_requires_reconciliation_review,
     append_event,
     cancel_claimed_run,
     claim_run,
     complete_run,
     enqueue_run,
+    enqueue_run_result,
     fail_run,
     heartbeat,
     janitor,
@@ -1232,6 +1234,61 @@ def test_idempotent_enqueue_is_atomic_across_sessions(access_app, demo_connectio
         )
         assert len(runs) == 1
         assert [event.message for event in events] == ["Run queued."]
+
+
+@pytest.mark.parametrize("access_app", ["sqlite", "postgres"], indirect=True)
+def test_simultaneous_submissions_queue_one_unconfirmed_run(access_app, demo_connections) -> None:
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == "admin@example.gov"))
+        assert user is not None
+        pipeline = save_pipeline(
+            db,
+            user=user,
+            name="Two sessions",
+            source_provider="mss",
+            destination_provider="postgres",
+            write_mode="append",
+            available_providers={"mss", "postgres"},
+            source_schema="ri.foundry.main.dataset.demo-operations",
+            source_table="mission_orders.parquet",
+            destination_schema="public",
+            destination_table="mission_orders",
+        )
+        user_id, pipeline_id = user.id, pipeline.id
+
+    sessions = 4
+    barrier = threading.Barrier(sessions)
+
+    def submit(index: int) -> str:
+        with SessionLocal() as db:
+            user = db.get(User, user_id)
+            pipeline = db.get(PipelineDefinition, pipeline_id)
+            assert user is not None and pipeline is not None
+            snapshot = snapshot_from_definition(pipeline)
+            barrier.wait()
+            try:
+                enqueue_run_result(
+                    db,
+                    user=user,
+                    pipeline=pipeline,
+                    snapshot=snapshot,
+                    idempotency_token=f"session-{index}-submission",
+                    browser_submission=True,
+                    allow_concurrent=False,
+                )
+            except ActiveRunError:
+                return "refused"
+            return "queued"
+
+    with ThreadPoolExecutor(max_workers=sessions) as executor:
+        outcomes = list(executor.map(submit, range(sessions)))
+
+    assert sorted(outcomes) == ["queued"] + ["refused"] * (sessions - 1)
+    with SessionLocal() as db:
+        runs = db.scalars(
+            select(PipelineRun).where(PipelineRun.pipeline_definition_id == pipeline_id)
+        ).all()
+        assert len(runs) == 1
 
 
 def test_unresolved_destination_outcome_matches_connection_across_owners(

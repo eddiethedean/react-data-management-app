@@ -908,7 +908,7 @@ function PipelinePage() {
     await load();
     focusHeading(listHeading.current);
   }
-  async function confirmNoActiveRun(pipelineId: string, action: string) {
+  async function hasActiveRun(pipelineId: string): Promise<boolean> {
     // Read the list again: a transfer may have started since it was loaded.
     // If another request went out meanwhile, this answer may be out of date, so read it once more.
     let latest: any[];
@@ -917,12 +917,36 @@ function PipelinePage() {
       request = listRequests.current.sent + 1;
       latest = await refreshPipelines();
     } while (request !== listRequests.current.sent);
-    const current = latest.find(item => item.id === pipelineId);
-    return !current?.has_active_run || confirm({
-      title: `“${current.name}” is already running`,
+    return Boolean(latest.find(item => item.id === pipelineId)?.has_active_run);
+  }
+  /** Queues a transfer. Returns null when the person decides against running the pipeline twice at once. */
+  async function submitRun(path: string, pipelineId: string, keys: Record<string, string>, keyId: string, action: string): Promise<any | null> {
+    const name = items.find(item => item.id === pipelineId)?.name;
+    const confirmSecond = () => confirm({
+      title: name ? `“${name}” is already running` : 'This pipeline is already running',
       message: 'Running it again queues a second transfer, which can write the same rows twice.',
       action,
     });
+    let allow_concurrent = false;
+    if (await hasActiveRun(pipelineId)) {
+      if (!await confirmSecond()) return null;
+      allow_concurrent = true;
+    }
+    const idempotency_key = keys[keyId] || crypto.randomUUID().replaceAll('-', '');
+    keys[keyId] = idempotency_key;
+    const send = () => post<{ run: any }>(path, { idempotency_key, allow_concurrent });
+    let result: { run: any };
+    try { result = await send(); }
+    catch (error) {
+      // Another session started a transfer after the check above, and the server refused this one.
+      if (!(error instanceof ApiError) || error.code !== 'run_active') throw error;
+      void refreshPipelines().catch(() => {});
+      if (!await confirmSecond()) return null;
+      allow_concurrent = true;
+      result = await send();
+    }
+    delete keys[keyId];
+    return result.run;
   }
   async function start(pipeline: any) {
     if (starting.current) return;
@@ -930,13 +954,10 @@ function PipelinePage() {
     opener.current.run = document.activeElement;
     setBusy(true); setError(null); setNotice('');
     try {
-      if (!await confirmNoActiveRun(pipeline.id, 'Run again')) { returnFocus(opener.current.run); return; }
-      const idempotency_key = runSubmissionKeys.current[pipeline.id] || crypto.randomUUID().replaceAll('-', '');
-      runSubmissionKeys.current[pipeline.id] = idempotency_key;
-      const result = await post<{ run: any }>(`/pipelines/${encodeURIComponent(pipeline.id)}/runs`, { idempotency_key });
-      delete runSubmissionKeys.current[pipeline.id];
-      revealRun.current = result.run.id;
-      selectPipeline(pipeline.id, true); showRun(result.run);
+      const started = await submitRun(`/pipelines/${encodeURIComponent(pipeline.id)}/runs`, pipeline.id, runSubmissionKeys.current, pipeline.id, 'Run again');
+      if (!started) { returnFocus(opener.current.run); return; }
+      revealRun.current = started.id;
+      selectPipeline(pipeline.id, true); showRun(started);
       void refreshPipelines().catch(() => {});
     } catch (e) { setError(e); } finally { starting.current = false; setBusy(false); }
   }
@@ -962,12 +983,9 @@ function PipelinePage() {
     const button = document.activeElement;
     setBusy(true); setError(null);
     try {
-      if (!await confirmNoActiveRun(run.pipeline_id, 'Retry anyway')) { returnFocus(button); return; }
-      const idempotency_key = retrySubmissionKeys.current[run.id] || crypto.randomUUID().replaceAll('-', '');
-      retrySubmissionKeys.current[run.id] = idempotency_key;
-      const result = await post<{ run: any }>(`/runs/${encodeURIComponent(run.id)}/retry`, { idempotency_key });
-      delete retrySubmissionKeys.current[run.id];
-      revealRun.current = result.run.id; showRun(result.run);
+      const started = await submitRun(`/runs/${encodeURIComponent(run.id)}/retry`, run.pipeline_id, retrySubmissionKeys.current, run.id, 'Retry anyway');
+      if (!started) { returnFocus(button); return; }
+      revealRun.current = started.id; showRun(started);
       void refreshPipelines().catch(() => {});
     } catch (e) { setError(e); returnFocus(button); } finally { starting.current = false; setBusy(false); }
   }

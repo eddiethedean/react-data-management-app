@@ -24,11 +24,13 @@ export type User = {
 export class ApiError extends Error {
   status: number;
   reference?: string;
-  constructor(message: string, status: number, reference?: string) {
+  code?: string;
+  constructor(message: string, status: number, reference?: string, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.reference = reference;
+    this.code = code;
   }
 }
 
@@ -73,11 +75,11 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     if (response.status === 401 && !path.startsWith('/auth/')) sessionEnded?.();
     let message = 'The request could not be completed.';
     try {
-      const body = await response.json() as { detail?: unknown; message?: unknown; reference_id?: unknown };
+      const body = await response.json() as { detail?: unknown; message?: unknown; reference_id?: unknown; code?: unknown };
       if (typeof body.detail === 'string') message = body.detail;
       else if (typeof body.message === 'string') message = body.message;
       const reference = typeof body.reference_id === 'string' ? body.reference_id : response.headers.get('X-Support-Reference') || undefined;
-      throw new ApiError(message, response.status, reference);
+      throw new ApiError(message, response.status, reference, typeof body.code === 'string' ? body.code : undefined);
     } catch (error) {
       if (error instanceof ApiError) throw error;
       throw new ApiError(message, response.status, response.headers.get('X-Support-Reference') || undefined);
