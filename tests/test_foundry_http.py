@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import json
-from datetime import time
+from datetime import UTC, datetime, time
 from decimal import Decimal
 from pathlib import Path
 
@@ -43,19 +43,37 @@ DATASET = FOUNDRY_DATASET
 TOKEN = FOUNDRY_TOKEN
 
 
-def test_foundry_csv_scan_parses_boolean_values(tmp_path: Path) -> None:
-    path = tmp_path / "booleans.csv"
-    path.write_text("id,ready\n1,true\n2,FALSE\n3,\n", encoding="utf-8")
-
+@pytest.mark.parametrize(
+    ("first", "second", "kind", "expected"),
+    [
+        ("true", "FALSE", "boolean", [True, False]),
+        ("12:34:56", "08:30:15.125", "time", [time(12, 34, 56), time(8, 30, 15, 125000)]),
+        (
+            "2026-10-27 12:30",
+            "2026-10-27T12:31",
+            "datetime",
+            [datetime(2026, 10, 27, 12, 30), datetime(2026, 10, 27, 12, 31)],
+        ),
+        (
+            "2026-10-27 12:30Z",
+            "2026-10-27T14:31:45.125+0200",
+            "datetime",
+            [
+                datetime(2026, 10, 27, 12, 30, tzinfo=UTC),
+                datetime(2026, 10, 27, 12, 31, 45, 125000, tzinfo=UTC),
+            ],
+        ),
+    ],
+    ids=["boolean", "time", "minute-timestamps", "offset-timestamps"],
+)
+def test_foundry_csv_scan_matches_inferred_type(
+    tmp_path: Path, first, second, kind, expected
+) -> None:
+    path = tmp_path / "values.csv"
+    path.write_text(f"id,value\n1,{first}\n2,{second}\n3,\n", encoding="utf-8")
     scan, profiles = _csv_file_scan(path)
-
-    assert (
-        next(profile for profile in profiles if profile.name == "ready").inferred_type == "boolean"
-    )
-    assert scan.collect().to_dict(as_series=False) == {
-        "id": [1, 2, 3],
-        "ready": [True, False, None],
-    }
+    assert profiles[1].inferred_type == kind
+    assert scan.collect().to_dict(as_series=False) == {"id": [1, 2, 3], "value": [*expected, None]}
 
 
 @pytest.mark.parametrize(
@@ -77,26 +95,6 @@ def test_foundry_csv_scan_preserves_supported_time_forms(
     assert profiles[0].inferred_type == "time"
     assert scan.collect_schema()["value"] == pl.Time
     assert scan.collect()["value"].cast(pl.Int64).to_list() == [nanoseconds]
-
-
-def test_foundry_csv_scan_parses_time_values(tmp_path: Path) -> None:
-    path = tmp_path / "times.csv"
-    path.write_text("id,shift_time\n1,12:34:56\n2,08:30:15.125\n3,\n", encoding="utf-8")
-
-    scan, profiles = _csv_file_scan(path)
-
-    assert (
-        next(profile for profile in profiles if profile.name == "shift_time").inferred_type
-        == "time"
-    )
-    assert scan.collect().to_dict(as_series=False) == {
-        "id": [1, 2, 3],
-        "shift_time": [
-            time(12, 34, 56),
-            time(8, 30, 15, 125000),
-            None,
-        ],
-    }
 
 
 @pytest.fixture()

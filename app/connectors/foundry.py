@@ -1056,6 +1056,20 @@ def _csv_file_scan(path: Path) -> tuple[pl.LazyFrame, tuple[CsvColumnProfile, ..
                     .alias(column.name)
                 )
                 continue
+            if column.inferred_type == "datetime":
+                # Accept both ISO separators and minute precision, as the CSV profiler does.
+                casts.append(
+                    pl.when(value == "")
+                    .then(None)
+                    .otherwise(value)
+                    .str.to_datetime(
+                        time_unit="us",
+                        time_zone="UTC" if column.timezone_aware else None,
+                        strict=True,
+                    )
+                    .alias(column.name)
+                )
+                continue
             casts.append(
                 pl.when(value == "")
                 .then(None)
