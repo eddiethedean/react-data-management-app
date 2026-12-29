@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -471,6 +472,40 @@ def test_upload_part_budget_preserves_full_size_file_and_rejects_extra_parts(
     assert result["reference_id"] == too_many.headers["x-support-reference"]
     with SessionLocal() as db:
         assert db.scalar(select(func.count()).select_from(PipelineUpload)) == 1
+
+
+@pytest.mark.parametrize(("fraction", "status"), [("123456000", 200), ("123456781", 422)])
+def test_reopen_legacy_csv_checks_timestamp_precision(
+    client: TestClient, api_headers, fraction: str, status: int
+):
+    url = f"{API}/uploads/csv"
+    created = client.post(
+        url,
+        headers=api_headers,
+        files={"file": ("times.csv", b"at\n2026-10-27T12:30:12.123456000Z\n", "text/csv")},
+    )
+    assert created.status_code == 200, created.text
+    upload_id = created.json()["id"]
+    # Recreate a saved upload from before profiles recorded timezone awareness.
+    timestamp = f"2026-10-27T12:30:12.{fraction}Z"
+    with SessionLocal() as db:
+        upload = db.get(PipelineUpload, upload_id)
+        assert upload is not None
+        profile = json.loads(upload.columns_json)
+        del profile["columns"][0]["timezone_aware"]
+        profile["columns"][0]["example"] = timestamp
+        upload.columns_json = json.dumps(profile)
+        upload.content = f"at\n{timestamp}\n".encode()
+        upload.checksum_sha256 = hashlib.sha256(upload.content).hexdigest()
+        db.commit()
+
+    response = client.get(f"{url}/{upload_id}")
+    assert response.status_code == status, response.text
+    assert fraction not in response.text
+    if status == 422:
+        assert "microsecond" in response.json()["detail"]
+    else:
+        assert response.json()["columns"][0]["timezone_aware"] is True
 
 
 def test_react_shell_is_default(access_app, client: TestClient):
