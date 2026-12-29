@@ -176,8 +176,12 @@ Use a UTF-8 `.csv` file up to 5 MiB. Include a header with up to 200 unique, non
 names and use a consistent column count. Comma, semicolon, tab, and pipe delimiters are supported.
 Review inferred types and sensitive-data findings. If a column flagged for SSN patterns holds
 ordinary ID numbers, choose **Not sensitive, keep values** after checking it.
-If the matching values change later, the run stops before writing and you review the source again. Identifiers with leading zeros are kept as
-text. Date, time, timestamp, and numeric conversion rules are in the [pipeline lifecycle](data-pipelines.md).
+If the matching values change later, the run stops before writing and you review the source again.
+Identifiers with leading zeros are kept as text.
+
+Timestamp columns support six fractional digits (microseconds). Extra digits must all be zero.
+If a timestamp requires finer precision, the app stops so you can review the source data.
+See the [pipeline lifecycle](data-pipelines.md) for the conversion rules.
 
 ## Save and reuse pipelines
 

@@ -14,13 +14,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.connectors.errors import TRANSFER_FAILURES, ConnectorError, TransferErrorCode
+from app.connectors.errors import (
+    TRANSFER_FAILURES,
+    ConnectorError,
+    TransferErrorCode,
+    UnsupportedCsvTimestampError,
+)
 from app.connectors.locators import DatabricksTableLocator, parse_snapshot
 from app.connectors.registry import (
     connection_tester_for,
     destination_writer_for,
     source_reader_for,
 )
+from app.domain.csv_inference import CsvTimestampPrecisionError
 from app.domain.feedback import DataImpact
 from app.logging_config import (
     bind_reference,
@@ -967,7 +973,10 @@ def _credentials_for(db, settings, *, user, provider, snapshot) -> dict[str, str
             )
         from app.services.csv_uploads import inspection_from_upload
 
-        inspection = inspection_from_upload(upload)
+        try:
+            inspection = inspection_from_upload(upload)
+        except CsvTimestampPrecisionError as exc:
+            raise UnsupportedCsvTimestampError(exc) from exc
         return {
             "content": upload.content.decode("utf-8") if isinstance(upload.content, bytes) else "",
             "delimiter": inspection.delimiter,

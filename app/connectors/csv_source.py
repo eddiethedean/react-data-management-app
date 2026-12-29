@@ -23,10 +23,15 @@ from app.connectors.base import (
     TransferBatch,
     bounded_frame_batches,
 )
-from app.connectors.errors import ConnectorError, TransferErrorCode
+from app.connectors.errors import ConnectorError, TransferErrorCode, UnsupportedCsvTimestampError
 from app.connectors.locators import CsvUploadLocator, Locator, WritePolicy
 from app.connectors.registry import register_connector
-from app.domain.csv_inference import CsvColumnProfile, normalize_time_text
+from app.domain.csv_inference import (
+    CsvColumnProfile,
+    CsvTimestampPrecisionError,
+    has_submicrosecond_digits,
+    normalize_time_text,
+)
 
 
 def profiled_polars_type(column: CsvColumnProfile) -> pl.DataType | type[pl.DataType]:
@@ -196,6 +201,8 @@ class CsvSourceConnector:
                 schema_overrides=schema_overrides,
                 try_parse_dates=True,
             )
+        except CsvTimestampPrecisionError as exc:
+            raise UnsupportedCsvTimestampError(exc) from exc
         except Exception as exc:
             raise ConnectorError(
                 TransferErrorCode.UNSUPPORTED_TYPE, "The CSV file could not be parsed."
@@ -251,9 +258,16 @@ def _normalize_profiled_cells(
     for row in reader:
         if not row or all(not value.strip() for value in row):
             continue
+        if output.tell() == 0:
+            # The header contains names, even when a name resembles a timestamp.
+            writer.writerow(row)
+            continue
         for index, inferred_type in typed_columns.items():
             if index < len(row):
                 value = row[index].strip()
+                # Saved profiles can predate the precision check in profile_csv_rows.
+                if inferred_type == "datetime" and has_submicrosecond_digits(value):
+                    raise CsvTimestampPrecisionError()
                 if inferred_type == "time":
                     row[index] = normalize_time_text(value)
                     continue

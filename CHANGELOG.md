@@ -32,6 +32,8 @@
 
 ### Fixed
 
+- Stop Foundry CSV transfers and uploads when a timestamp would lose precision beyond
+  microseconds. Previously, distinct timestamps could become identical during extraction.
 - Keep the CSV filename in sync with the selected pipeline and confirm unsaved edits on sign-out.
 - Warn when live updates stop, let owners reopen transfers from deleted pipelines, and retry a
   failed diagnostic report without starting another suite.

@@ -252,6 +252,7 @@ def test_csv_profile_and_extraction_preserve_supported_times(value: str, nanosec
     [
         ("2026-10-27T12:34", datetime(2026, 10, 27, 12, 34)),
         ("2026-10-27T12:34:56+0200", datetime(2026, 10, 27, 10, 34, 56, tzinfo=UTC)),
+        ("2026-10-27T12:34:56.123456000Z", datetime(2026, 10, 27, 12, 34, 56, 123456, UTC)),
     ],
 )
 def test_csv_profile_preserves_extractable_datetime_formats(value: str, expected: datetime) -> None:
@@ -277,6 +278,28 @@ def test_csv_profile_preserves_extractable_datetime_formats(value: str, expected
         "us", time_zone="UTC" if column.timezone_aware else None
     )
     assert batches[0].frame["observed_at"].to_list() == [expected]
+
+
+def test_csv_upload_and_saved_profile_reject_submicrosecond_timestamps() -> None:
+    content = b"observed_at\n2026-10-27T12:34:56.123456Z\n2026-10-27T12:34:56.123456001Z\n"
+    with pytest.raises(ValueError, match="microsecond") as failure:
+        inspect_csv("timestamps.csv", content)
+    assert "123456" not in str(failure.value)
+
+    # Existing uploads can have a datetime profile saved before the precision check.
+    credentials = {
+        "content": content,
+        "columns": ["observed_at"],
+        "column_types": ["datetime"],
+        "column_timezones": [True],
+    }
+    locator = CsvUploadLocator(
+        upload_id="11111111-1111-1111-1111-111111111111", checksum_sha256="f" * 64
+    )
+    with pytest.raises(ConnectorError, match="microsecond") as extraction:
+        next(CsvSourceConnector().extract(credentials, locator, batch_rows=1, batch_bytes=1024))
+    assert extraction.value.code == TransferErrorCode.UNSUPPORTED_TYPE
+    assert "123456" not in extraction.value.summary
 
 
 def test_csv_inference_uses_exact_decimal_for_integers_beyond_bigint() -> None:

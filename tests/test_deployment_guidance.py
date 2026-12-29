@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 import re
+import shlex
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
+
+from app.config import Settings
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_DOC = PROJECT_ROOT / "docs" / "deploy.md"
@@ -14,13 +21,18 @@ def _section(heading: str) -> str:
     return re.split(r"^#{2,4} ", text[match.end() :], maxsplit=1, flags=re.MULTILINE)[0]
 
 
-def _commands(heading: str) -> str:
+def _shell_blocks(heading: str) -> list[str]:
     blocks = re.findall(
         r"^```(?:bash|sh)\n(.*?)^\s*```",
         _section(heading),
         re.MULTILINE | re.DOTALL,
     )
     assert blocks, heading
+    return blocks
+
+
+def _commands(heading: str) -> str:
+    blocks = _shell_blocks(heading)
     return " ".join(" ".join(blocks).replace("\\\n", " ").split())
 
 
@@ -45,6 +57,74 @@ def test_connect_deployment_is_postgres_only() -> None:
     assert "postgresql+psycopg://" in _section("Before you start")
     assert "PostgreSQL `DATABASE_URL`" in deploy
     assert "sqlite:///" not in deploy
+
+
+def test_custom_ca_setup_precedes_migrations_and_manifest() -> None:
+    guide = DEPLOY_DOC.read_text(encoding="utf-8")
+    setup = _section("Custom CA certificates (optional)")
+    for name in ("PIPELINE_CA_BUNDLE", "DIRECTORY_LOOKUP_CA_BUNDLE"):
+        assert name in setup
+        assert f"-E {name}" in _section("3. Register the server and publish")
+    assert guide.index(setup) < guide.index("run-workbench.sh migrate")
+    assert guide.index(setup) < guide.index("python -m app migrate")
+    bundle = _section("Prepare and inspect a Connect bundle")
+    assert bundle.index("#custom-ca-certificates-optional") < bundle.index(
+        "rsconnect write-manifest"
+    )
+    assert "#custom-ca-certificates-optional" in _section("Prepare a maintenance checkout")
+
+
+@pytest.mark.parametrize("mode", ["workbench", "local_password", "trusted_header"])
+def test_posit_examples_pass_startup_validation(tmp_path: Path, monkeypatch, mode: str) -> None:
+    def examples(heading: str) -> list[str]:
+        return re.findall(r"^```dotenv\n(.*?)^```", _section(heading), re.MULTILINE | re.DOTALL)
+
+    monkeypatch.chdir(tmp_path)
+    recipe = (
+        _section("Generate application secrets").split("<<'SECRETS'\n")[1].split("\nSECRETS")[0]
+    )
+    subprocess.run([sys.executable, "-c", recipe], check=True)
+    env = tmp_path / ".env"
+    assert env.stat().st_mode & 0o077 == 0
+    shared = env.read_text() + examples("Add the shared settings")[0]
+    workbench = examples("1. Configure the session")[0]
+    connect, passwords, proxy = examples("1. Configure Connect values")
+    config = {
+        "workbench": workbench,
+        "local_password": connect + passwords,
+        "trusted_header": connect + proxy,
+    }[mode]
+    (tmp_path / "deployment/spool").mkdir(parents=True)
+    values = dict(line.split("=", 1) for line in shlex.split(shared + config))
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    if mode == "workbench":
+        monkeypatch.setenv("PUBLIC_BASE_URL", "https://workbench.example.gov/s/test/p/8765")
+    settings = Settings()
+    assert settings.data_mover_mode == "real"
+    assert settings.is_production == (mode != "workbench")
+    if mode == "workbench":
+        return
+
+    assert settings.authentication_mode == mode
+    assert settings.trusted_proxy_ip_set
+    # Exercise the documented Bash branch without contacting Connect or registering a server.
+    publish = _shell_blocks("3. Register the server and publish")[-1]
+    result = subprocess.run(
+        ["/bin/bash", "-eu", "-c", 'rsconnect() { printf "%s\\n" "$@"; }\n' + publish],
+        env={**values, "bundle_dir": str(tmp_path), "PATH": ""},
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    args = result.stdout.splitlines()
+    assert args[:2] == ["deploy", "manifest"]
+    assert args[-1] == str(tmp_path / "manifest.json")
+    published = [args[i + 1] for i, arg in enumerate(args) if arg == "-E"]
+    assert sorted(published) == sorted(values)
+    assert "TRUSTED_PROXY_IPS" in published
+    assert ("TRUSTED_IDENTITY_HEADER" in published) == (mode == "trusted_header")
+    assert ("PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED" in published) == (mode == "local_password")
 
 
 def test_connect_deployment_uses_native_rsconnect_commands() -> None:

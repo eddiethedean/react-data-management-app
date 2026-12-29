@@ -42,7 +42,9 @@ the source; this is reported as a local manifest, not as a remote destination qu
 For CSV sources, the worker profiles every row before parsing values and keeps identifier strings
 and supported exact decimals in their detected types.
 
-Supported ISO time spellings are normalized for parsing without dropping nanosecond precision.
+Time-only CSV columns retain nanosecond precision. Date and time values in a single timestamp
+column must fit microsecond precision. The reader rejects nonzero digits after the sixth
+fractional digit before producing any batches from that file.
 Decimal columns with different batch/file scales are reconciled to a common exact type within
 Polars' 38-digit limit; incompatible schemas fail instead of rounding. Schema-bearing zero-row
 CSV/Parquet files are valid empty sources. A selection containing no supported files still fails.

@@ -65,10 +65,10 @@ Set or confirm all of the following:
    `API_TOKEN_ENCRYPTION_KEYS` by adding a new key and changing
    `API_TOKEN_ACTIVE_KEY_ID`; retain old keys until existing credentials have
    been rewrapped.
-5. Select an authentication mode. `local_password` requires explicit risk
-   acceptance in production. `trusted_header` is only appropriate behind an
-   approved identity-aware CAC/MFA proxy, with proxy addresses listed in
-   `TRUSTED_PROXY_IPS`.
+5. Set `TRUSTED_PROXY_IPS` to the comma-separated IP addresses of the trusted proxies
+   that connect directly to the app for either [authentication mode](auth-modes.md).
+   `local_password` requires explicit risk acceptance in production. `trusted_header`
+   requires an approved identity-aware CAC/MFA proxy.
 6. Use `COOKIE_SECURE=true` and leave `COOKIE_PATH=auto` unless the deployment
    has a documented cookie-path requirement.
 7. Set a real `ALLOWED_EMAIL_DOMAINS` list. This is an enrollment allowlist,
@@ -82,9 +82,10 @@ Set or confirm all of the following:
    enabled by default. Set a provider's `PIPELINE_ENABLE_*_WRITER=false` only when operator policy
    must prevent that provider from being selected as a destination; the provider can still be used
    as a source. CSV is always source-only.
-The full production sequence, including CA bundles, in-process runtime, migrations, and
-Connect publishing, is in
-[the deployment guide](deploy.md). The production gate is also summarized in
+
+Install any [custom CA certificates](deploy.md#custom-ca-certificates-optional) before migrations
+and include them in the Connect bundle. Follow the [deployment guide](deploy.md) for the full
+publishing sequence. The production gate is also summarized in
 [`SECURITY.md`](../SECURITY.md#production-security-gate).
 
 ## Settings you usually do not change

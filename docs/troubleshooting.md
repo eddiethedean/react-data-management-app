@@ -8,11 +8,12 @@ and keep credentials, reset links, raw records, and cookie values private.
 
 | Symptom | What to check |
 | --- | --- |
-| The database schema is behind | Run `python -m app migrate` with the intended database settings. Confirm **Current** equals **Head** using `python -m app schema-status`. |
+| The database schema is behind | For existing Connect content, follow the [schema update procedure](deploy.md#update-a-running-deployment). In Workbench, stop the app and run `bash scripts/run-workbench.sh migrate`. For local development, run `python -m app migrate && python -m app schema-status`. Confirm **Current** equals **Head**. |
 | The browser stays on **Loading Data Mover** | Enable JavaScript and reload. If it persists, build with `npm ci` and `npm run build`, and check that the deployed bundle contains `app/static/react/`. |
 | Workbench cannot discover a URL | Run the [Workbench launcher](deploy.md#workbench) from the VS Code session's Bash terminal. Ask the Workbench administrator to check that the Workbench extension, `rserver-url`, and web-server proxying are available. |
 | Workbench shows 404 or redirects to a different port | Run `bash scripts/run-workbench.sh web` from the active session and open the newly printed URL. Check that the chosen port is free and the process is still running. |
 | The Connect app is unavailable | Open the content logs and check the first startup error. Confirm the Python runtime, database reachability, migrations, and the [Connect environment settings](deploy.md#connect). |
+| `rsconnect` reports a missing environment variable | In the publishing shell, [export the settings](deploy.md#2-prepare-the-database-and-bundle) again. Match the `-E` options to your sign-in method and relay. |
 | The Connect page redirects out of the app | Open the actual content URL and confirm `PUBLIC_BASE_URL` is set to that exact external URL. Keep `COOKIE_PATH=auto`, and check that the proxy preserves the content path. |
 | `/health` works but `/ready` fails | The process is reachable. Check startup messages and the database connection using the deployed settings. |
 
