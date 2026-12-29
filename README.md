@@ -8,7 +8,7 @@ saved credentials and records transfer results for review.
 | --- | --- |
 | Try Data Mover with sample data | [Explore the demo](#explore-the-demo) |
 | Set up a connection and run a pipeline | [Run your first transfer](docs/user-guide.md#run-your-first-transfer) |
-| Deploy on Posit | [Workbench](docs/deploy.md#workbench) or [Connect](docs/deploy.md#connect) |
+| Deploy on Posit | [New Workbench or Connect deployment](docs/deploy.md) or [update existing Connect content](docs/deploy.md#redeployment-preserve-existing-secrets) |
 | Develop or operate Data Mover | [Documentation guide](docs/README.md) |
 
 ## Explore the demo
@@ -69,10 +69,12 @@ Open `http://127.0.0.1:8000`. Console email links appear in the app log.
 
 ## Posit Workbench and Connect
 
-Use [Workbench](docs/deploy.md#workbench) to run an app for the lifetime of your Workbench session.
-Use [Connect](docs/deploy.md#connect) for shared content. Both deployment paths use PostgreSQL
-and real provider connections. For an existing app, see [Redeploy on Connect](docs/deploy.md#redeployment-preserve-existing-secrets).
-Review the [production security gate](SECURITY.md#production-security-gate) before deploying.
+For a new deployment, start with the [shared setup](docs/deploy.md#before-you-start).
+Both paths use Python 3.11, PostgreSQL, real providers and the included React build.
+
+- [Workbench](docs/deploy.md#workbench) runs in your private session and stops when you end it.
+- [Connect](docs/deploy.md#connect) runs independently for a team. Review the [production security gate](SECURITY.md#production-security-gate).
+- [Redeploy on Connect](docs/deploy.md#redeployment-preserve-existing-secrets) updates existing content and preserves its settings.
 
 ## CLI reference
 

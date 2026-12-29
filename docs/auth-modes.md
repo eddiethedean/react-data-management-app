@@ -9,12 +9,14 @@ mix client trust models.
 | Header involved | None for identity | `TRUSTED_IDENTITY_HEADER` (default `x-access-registry-user`) must carry the normalized account email |
 | Password recovery | Forgot-password + reset emails | Disabled in the UI; identity recovery is owned by the proxy IdP |
 | Invitation / registration | Can set an initial password | Password fields omitted; account binds to federated email |
-| Production posture | Requires documented risk acceptance (`PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED=true`) if AAL2/phishing-resistant auth is required for the data in scope | Preferred when privacy/security officials require phishing-resistant authentication |
+| Production posture | Always requires documented approval and `PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED=true` | Requires an approved identity-aware proxy |
 | When to choose | Local labs, isolated networks with accepted residual risk | Production behind Connect/gateway with CAC/MFA already approved |
 
 ## Production requirements (both modes)
 
 - HTTPS `PUBLIC_BASE_URL`, `COOKIE_SECURE=true`, PostgreSQL, SMTP, rate limits enabled
+- Set `TRUSTED_PROXY_IPS` to the immediate trusted proxy addresses for both modes.
+  Block direct access to the app and have the proxies overwrite incoming forwarding headers.
 - Exact `ALLOWED_EMAIL_DOMAINS`
 - High-entropy JWT / session / CSRF / connection-credential encryption secrets from an approved
   store (`API_TOKEN_ENCRYPTION_KEYS`)

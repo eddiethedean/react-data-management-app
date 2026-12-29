@@ -1,129 +1,263 @@
 # Deploy Data Mover on Posit
 
-- **Workbench** runs Data Mover inside your current session and stops when the session ends.
-  [Open the Workbench steps](#workbench).
-- Choose **Connect** for the persistent PostgreSQL-backed application. Shared content runs
-  independently of your Workbench session. [Open the Connect steps](#connect).
-- **Updating existing Connect content?** Go to [Redeploy on Connect](#redeployment-preserve-existing-secrets).
+| Goal | Where to start |
+| --- | --- |
+| Run in a private **Workbench** session | [Shared setup](#before-you-start) → [Workbench](#workbench) |
+| Publish to **Connect** for a team with persistent PostgreSQL storage | [Shared setup](#before-you-start) → [Connect](#connect) |
+| Update existing Connect content | [Redeploy on Connect](#redeployment-preserve-existing-secrets) with the existing keys and content GUID |
 
 ## Before you start
 
-Have a PostgreSQL `DATABASE_URL` that the deployment and the migration terminal can reach. Use a
-direct connection or a session pool so the app can receive PostgreSQL queue notifications. Have
-Python 3.11, plus the approved email domains and provider hosts for your deployment.
-Workbench uses Node.js 24 to build the desktop interface. Connect needs publish access, a
-Python 3.11 runtime, and an approved SMTP relay. Review the [production security gate](../SECURITY.md#production-security-gate)
-and [authentication modes](auth-modes.md) before publishing shared content.
+For a **new deployment**, open Bash at the repository root (the directory containing
+`app/` and `scripts/`). On Workbench, use the terminal **inside** your VS Code session.
+Both paths use real providers. Keep test and production databases and checkouts separate.
 
-From the checkout, install the app and prepare a private environment file.
+- Use Python 3.11 and a PostgreSQL `DATABASE_URL` starting with `postgresql+psycopg://`.
+  The terminal and app must both reach the database. Migrations need permission to create
+  and alter tables. Use a direct or session-pooled connection for queue notifications.
+- **Workbench** needs HTTPS, the Workbench extension and `rserver-url`.
+- **Connect** needs Git, a publisher account with an API key, an approved SMTP relay and a
+  Python 3.11 runtime that can install the packages in [requirements.txt](../requirements.txt).
+  Review the [production security gate](../SECURITY.md#production-security-gate).
+
+Install the app. Both paths use the React files included in the checkout. You can skip Node.js
+and the frontend build unless you change the interface.
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-test -f .env || cp .env.example .env
-chmod 600 .env
 ```
 
-Both paths use real providers. In `.env`, supply these common settings. Use [the configuration
-reference](configuration.md) for the complete list and [the secret recipe](#generate-application-secrets)
-if you need new keys.
+### Generate application secrets
 
-| Settings | What to put in `.env` |
+Run this **once** in a fresh checkout. It creates a private `.env` without displaying the keys
+or overwriting an existing file. If you already have deployment secrets, put those five settings
+in your private `.env` and skip this command. Back up the keys in your approved secret store so
+saved connections stay readable.
+
+```bash
+python - <<'SECRETS'
+import base64
+import json
+import os
+import secrets
+
+os.umask(0o077)
+with open(".env", "x") as env:
+    for name in ("JWT_SECRET", "SESSION_PEPPER", "CSRF_SECRET"):
+        print(f"{name}={secrets.token_urlsafe(48)}", file=env)
+    key = base64.b64encode(secrets.token_bytes(32)).decode()
+    print("API_TOKEN_ENCRYPTION_KEYS='" + json.dumps({"production-v1": key}) + "'", file=env)
+    print("API_TOKEN_ACTIVE_KEY_ID=production-v1", file=env)
+SECRETS
+```
+
+### Add the shared settings
+
+Edit `.env` in the repository root. Add these lines, replacing the database details, email
+domains and approved HTTPS hostnames. Percent-encode special characters in the database
+password. Use comma-separated names without schemes or paths for the host list.
+
+```dotenv
+DATABASE_URL='postgresql+psycopg://USER:URL_ENCODED_PASSWORD@HOST:5432/DBNAME'
+ALLOWED_EMAIL_DOMAINS='example.gov'
+COOKIE_SECURE=true
+COOKIE_PATH=auto
+DATA_MOVER_MODE=real
+PIPELINE_ALLOWED_HTTPS_HOSTS='mss.example.gov,mcscop.example.gov'
+PIPELINE_SPOOL_ROOT=deployment/spool
+```
+
+Both paths load `.env` as Bash assignments. Use a trusted file, keep one line per setting,
+and single-quote values containing spaces or shell characters. Never commit or upload `.env`.
+See the [configuration reference](configuration.md) for optional settings.
+
+Protect the settings file and create the directory for temporary transfers.
+
+```bash
+chmod 600 .env
+mkdir -p deployment/spool
+chmod 700 deployment/spool
+```
+
+### Custom CA certificates (optional)
+
+If your deployment uses a custom certificate authority (CA), put each approved public CA
+bundle in the checkout **before running migrations**. Add only the settings you need to
+`.env`. The app checks that each configured file exists when it loads the settings.
+
+| Service | Example setting and file path relative to the repository root |
 | --- | --- |
-| Database | `DATABASE_URL='postgresql+psycopg://USER:URL_ENCODED_PASSWORD@HOST:5432/DBNAME'` |
-| Secrets | Separate values for `JWT_SECRET`, `SESSION_PEPPER`, and `CSRF_SECRET`. Set `API_TOKEN_ENCRYPTION_KEYS` and `API_TOKEN_ACTIVE_KEY_ID` together. Keep the same values across restarts. |
-| Browser access | `COOKIE_SECURE=true`, `COOKIE_PATH=auto`, and your approved `ALLOWED_EMAIL_DOMAINS` |
-| Transfers | `DATA_MOVER_MODE=real` and `PIPELINE_ALLOWED_HTTPS_HOSTS` with the approved provider hosts |
+| HTTPS providers | `PIPELINE_CA_BUNDLE='deployment/pipeline-ca.pem'` |
+| Directory lookup | `DIRECTORY_LOOKUP_CA_BUNDLE='deployment/directory-ca.pem'` |
+
+Use the same relative paths in each maintenance checkout and in the Connect bundle.
+Keep private keys out of the bundle.
+
+Continue with [Workbench](#workbench) or skip to [Connect](#connect).
 
 ## Workbench
 
 ### 1. Configure the session
 
-In Workbench, choose **New Session → VS Code → Launch**. Open the session from the dashboard if
-it does not open automatically. In VS Code, open a Bash terminal with the Workbench extension
-enabled. Complete [Before you start](#before-you-start) in that terminal, then add the following
-settings to `.env`. Replace the spool path with an absolute path to a private directory you control.
+In **Workbench → New Session → VS Code**, open a Bash terminal and complete
+[Before you start](#before-you-start) if needed. Add these lines to `.env` for a private session.
 
 ```dotenv
 APP_ENV=development
 AUTHENTICATION_MODE=local_password
 EMAIL_BACKEND=console
-PIPELINE_SPOOL_ROOT='/path/to/data-mover-spool'
 ```
 
-The launcher discovers the HTTPS session URL and sets `PUBLIC_BASE_URL` for you. It uses port
-8765 by default. Set `WORKBENCH_PORT` in `.env` if you need a different port. The console email
-backend delivers messages to the session's app log. [Posit's Workbench proxy guide](https://docs.posit.co/ide/server-pro/user/vs-code/guide/proxying-web-servers.html#fastapi).
+Email links appear in the terminal. Keep the log private. The launcher uses `rserver-url` to set
+`PUBLIC_BASE_URL` for the current session. Leave it unset in `.env`. If port 8765 is busy, add
+`WORKBENCH_PORT=8766` to `.env` and restart the launcher.
+[Workbench proxy guide](https://docs.posit.co/ide/server-pro/user/vs-code/guide/proxying-web-servers.html#fastapi).
 
 ### 2. Prepare the database and start
 
-Build the React interface and create the spool directory you configured in `.env`.
+Run the migration and schema check together.
 
 ```bash
-npm ci && npm run build
-mkdir -p /path/to/data-mover-spool
-chmod 700 /path/to/data-mover-spool
 bash scripts/run-workbench.sh migrate
 ```
 
-When the migration output shows **Current** equal to **Head**, create the administrator and start
-the app. Replace `admin@example.gov` with an address on your approved domain list.
+When **Current** and **Head** match, create the first administrator. Replace
+`admin@example.gov` with an address in `ALLOWED_EMAIL_DOMAINS` and enter a password twice.
 
 ```bash
 bash scripts/run-workbench.sh admin --email admin@example.gov
+```
+
+Start the app and leave the terminal running.
+
+```bash
 bash scripts/run-workbench.sh web
 ```
 
-Open the printed URL and sign in. For subsequent sessions, run only
-`bash scripts/run-workbench.sh web` and use the new URL. Ending the Workbench session stops the app.
+Open the printed HTTPS link and sign in. Replace the final `/login` with `/ready` to check
+for `{"status":"ready"}`. Stop with **Ctrl+C** or end the session.
+
+**Returning to the same release?** From the same checkout in your new session, run only the
+`web` command and use the new URL. Repeating `admin` resets that user's password and sessions.
 
 ## Connect
 
-Run these steps in Bash from the checkout of the commit you want to publish. The Connect bundle
-uses the React assets included in that commit. Complete [Before you start](#before-you-start) first.
+These steps create **new content**. For existing content, use [Redeploy on Connect](#redeployment-preserve-existing-secrets).
+Complete [Before you start](#before-you-start) and stay in the same Bash terminal through
+publication. Use a clean checkout of the commit to publish. The bundle comes from Git `HEAD`,
+so uncommitted changes will be omitted.
 
 ### 1. Configure Connect values
 
-Complete the common settings in `.env`, then add these Connect settings.
+Add these lines to `.env`. Replace the URL, sender and relay details. Use the external HTTPS
+content URL if known. Otherwise use the Connect server URL temporarily and update it in step 4.
 
-| Settings | What to put in `.env` |
-| --- | --- |
-| App | `APP_ENV=production` and `PIPELINE_SPOOL_ROOT=deployment/spool` |
-| Public URL | Set `PUBLIC_BASE_URL` to the external HTTPS content URL. If Connect has yet to assign it, use the HTTPS Connect server URL for the first publish and update it in step 4. |
-| Sign-in | Choose `AUTHENTICATION_MODE`. For `local_password`, obtain approval and set `PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED=true`. For `trusted_header`, configure the approved identity proxy, its `TRUSTED_PROXY_IPS`, and `TRUSTED_IDENTITY_HEADER` if it differs from the default. [Authentication modes](auth-modes.md) |
-| Email | Set `EMAIL_BACKEND=smtp`, `EMAIL_REDACT_SENT_BODIES=true`, `EMAIL_FROM`, `SMTP_HOST`, and `SMTP_PORT`. Add `SMTP_USERNAME` and `SMTP_PASSWORD` if required by the approved relay. Use a protected network path because the app's SMTP client does not negotiate TLS. |
+```dotenv
+APP_ENV=production
+PUBLIC_BASE_URL='https://connect.example.gov'
+TRUSTED_PROXY_IPS='192.0.2.10'
+EMAIL_BACKEND=smtp
+EMAIL_REDACT_SENT_BODIES=true
+EMAIL_FROM='Data Mover <no-reply@example.gov>'
+SMTP_HOST='smtp.example.gov'
+SMTP_PORT=25
+```
 
-Keep `.env` private. Quote values containing spaces or shell characters because the deployment
-steps load it as Bash assignments.
+For **both sign-in methods**, replace `192.0.2.10` with the comma-separated IP addresses of
+the trusted proxies that connect directly to the app. Confirm with your Connect administrator
+that they overwrite client-supplied forwarding headers and block direct access to the app.
+Data Mover uses the forwarded client IP for rate limits and audit records only when it trusts
+the immediate proxy.
 
-### 2. Prepare the database
+Use the port approved for your relay. The app does not negotiate TLS, so the relay must accept
+SMTP over a protected network path. If it requires credentials, set `SMTP_USERNAME` and
+`SMTP_PASSWORD` and include both in the publish command.
 
-Load the private settings and apply migrations from the checkout you will publish.
+Add **one** [sign-in method](auth-modes.md) to `.env`.
+
+**Local passwords** require explicit approval for password-only access.
+
+```dotenv
+AUTHENTICATION_MODE=local_password
+PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED=true
+```
+
+**Trusted header** requires an [approved identity proxy](auth-modes.md#trusted_header-deployment-controls).
+Use the lowercase header name that carries the authenticated user's email.
+
+```dotenv
+AUTHENTICATION_MODE=trusted_header
+TRUSTED_IDENTITY_HEADER=x-access-registry-user
+```
+
+### 2. Prepare the database and bundle
+
+Export the settings for the app and the publishing CLI. Repeat this block if you edit `.env`.
 
 ```bash
 set -a
-. ./.env
+source ./.env
 set +a
-mkdir -p deployment/spool
-chmod 700 deployment/spool
+```
+
+Confirm you are targeting the new database, then apply the migrations.
+
+```bash
 python -m app migrate && python -m app schema-status
 ```
 
-When **Current** equals **Head**, create the first administrator using an approved email address.
-The command prompts for a password in local-password mode.
+When **Current** and **Head** match, replace the example address with an approved administrator
+email. Local sign-in prompts for a password. For trusted-header sign-in, use the email the proxy sends.
 
 ```bash
 python -m app create-admin --email admin@example.gov
 ```
 
-### 3. Register the server and publish
+#### Prepare and inspect a Connect bundle
 
-In the same shell, install the publishing CLI. Register your Connect server once using a Connect
-API key. Replace the example server URL and keep the server name consistent across commands.
+From the repository root with the Python 3.11 environment active, install the publishing
+CLI and stage the committed runtime files. The placeholder creates the spool directory
+on Connect without uploading local transfer data.
 
 ```bash
-python -m pip install rsconnect-python
+python -m pip install --upgrade rsconnect-python
+bundle_dir="$(mktemp -d)" &&
+(
+  set -e -o pipefail
+  git archive HEAD app migrations alembic.ini requirements.txt | tar -xf - -C "$bundle_dir"
+  mkdir -p "$bundle_dir/deployment/spool"
+  touch "$bundle_dir/deployment/spool/.keep"
+)
+```
+
+If you configured [custom CA certificates](#custom-ca-certificates-optional), copy each public
+CA file to the same relative path under `$bundle_dir` now. For example, run
+`cp deployment/pipeline-ca.pem "$bundle_dir/deployment/"` for the provider CA above.
+Then generate the [Connect manifest](https://docs.posit.co/connect/user/manifest/).
+
+```bash
+(
+  cd "$bundle_dir" &&
+    rsconnect write-manifest fastapi --entrypoint app.main:app \
+      --python "$(command -v python)" ./ deployment/spool/.keep
+) &&
+python -c 'import json, sys; print(*sorted(json.load(open(sys.argv[1]))["files"]), sep="\n")' \
+  "$bundle_dir/manifest.json"
+```
+
+Review the printed file list before publishing. Expect `app/` (including `app/static/react/`),
+`migrations/`, `alembic.ini`, `requirements.txt`, `deployment/spool/.keep` and any approved public CA
+files. Stop if files are missing or you see secrets, databases or transfer data.
+
+### 3. Register the server and publish
+
+Register the server once per publishing account on this machine. Replace the example server
+URL and paste your Connect API key at the hidden prompt. Skip this block if `my-connect`
+already points to the intended server.
+
+```bash
 (
   read -rsp 'Connect API key: ' CONNECT_API_KEY
   printf '\n'
@@ -132,58 +266,75 @@ python -m pip install rsconnect-python
 )
 ```
 
-Follow [Prepare and inspect a Connect bundle](#prepare-and-inspect-a-connect-bundle) in the same
-shell. Then publish the reviewed manifest. Add the `-E` options for any other settings you use.
-For trusted-header authentication, replace `-E PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED` with
-`-E TRUSTED_PROXY_IPS` and add `-E TRUSTED_IDENTITY_HEADER` if you set a custom header.
-For an authenticated SMTP relay, add `-E SMTP_USERNAME -E SMTP_PASSWORD`.
+The command selects the sign-in setting from `AUTHENTICATION_MODE`. Each `-E NAME` reads one
+exported setting. Add any optional settings you configured before running it.
+
+- **Custom CA files** — add `-E PIPELINE_CA_BUNDLE` or `-E DIRECTORY_LOOKUP_CA_BUNDLE` for
+  each file you included.
+- **Authenticated relay** — add `-E SMTP_USERNAME -E SMTP_PASSWORD`.
+- **Other overrides** — add `-E NAME` for each, including writer restrictions.
 
 ```bash
+if [[ "$AUTHENTICATION_MODE" == trusted_header ]]; then
+  auth_setting=TRUSTED_IDENTITY_HEADER
+else
+  auth_setting=PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED
+fi
+
 rsconnect deploy manifest \
   --name my-connect --title "Data Mover" --new --no-verify \
   -E APP_ENV -E PUBLIC_BASE_URL -E DATABASE_URL \
   -E JWT_SECRET -E SESSION_PEPPER -E CSRF_SECRET \
   -E API_TOKEN_ENCRYPTION_KEYS -E API_TOKEN_ACTIVE_KEY_ID \
-  -E AUTHENTICATION_MODE -E PASSWORD_ONLY_PRODUCTION_RISK_ACCEPTED \
+  -E AUTHENTICATION_MODE -E TRUSTED_PROXY_IPS -E "$auth_setting" \
   -E COOKIE_SECURE -E COOKIE_PATH -E ALLOWED_EMAIL_DOMAINS \
   -E EMAIL_BACKEND -E EMAIL_REDACT_SENT_BODIES -E EMAIL_FROM -E SMTP_HOST -E SMTP_PORT \
   -E DATA_MOVER_MODE -E PIPELINE_SPOOL_ROOT -E PIPELINE_ALLOWED_HTTPS_HOSTS \
   "$bundle_dir/manifest.json"
 ```
 
-Connect installs dependencies from `requirements.txt` and serves the bundled React assets.
-The `-E NAME` options send settings from the shell to Connect's content environment.
-The command activates the bundle. Verify the mounted app in step 4 before granting users access.
-This also works when Connect's draft URL fails the CLI startup check.
-[Posit's FastAPI publishing guide](https://docs.posit.co/connect/user/fastapi/) ·
-[Posit's CLI environment settings](https://docs.posit.co/connect/user/publishing-cli/#environment-variables).
+`--new` creates a separate content item each time. If the command fails, check Connect for an
+existing item before retrying. `--no-verify` activates the bundle without the CLI startup check.
+Keep access restricted until you complete step 4.
+[Posit CLI options](https://docs.posit.co/rsconnect-python/commands/deploy/) ·
+[Environment settings](https://docs.posit.co/connect/user/publishing-cli/#environment-variables).
 
 ### 4. Set access and verify
 
-1. In Connect, confirm the Python 3.11 runtime. Set `PUBLIC_BASE_URL` in the content environment to
-   the exact external content URL, then restart. Use the same URL in your private maintenance
-   configuration.
-2. Open the content URL in a fresh browser session and sign in. Append `/health` and `/ready`
-   to the content URL to confirm they return `{"status":"ok"}` and `{"status":"ready"}`.
-3. Test an approved connection in **Connections**. An administrator can select **Start readiness
-   check** in **Diagnostics** and review the saved results. Review the Databricks cost notice
-   before starting the suite. Run a test transfer only with an approved source and destination.
-4. Set access to the intended users or groups.
+1. Open the content directly in a new tab. Copy its HTTPS base URL including the content path,
+   for example `https://connect.example.gov/content/CONTENT_GUID/`. Exclude the dashboard,
+   `/login`, query string and fragment. Set `PUBLIC_BASE_URL` to that base in
+   [**Settings → Runtime → Environment variables**](https://docs.posit.co/connect/user/content-settings/#setting-environment-variables)
+   and in your private `.env`. Save and restart the content.
+2. In a fresh browser session, sign in as the administrator. Append `health` and `ready` to the
+   base URL ending in `/`. Expect `{"status":"ok"}` and `{"status":"ready"}` respectively.
+   If either fails, check the [content logs and startup settings](troubleshooting.md#startup-and-deployment).
+3. Test an approved connection in **Connections**. For optional live checks, review the
+   [diagnostic requirements](#configure-approved-live-diagnostics-on-connect) and any compute costs first.
+4. Grant access to the intended users or groups in **Settings → Access**. Record the content
+   GUID for future updates.
 
 <a id="redeployment-preserve-existing-secrets"></a>
 
 ### Redeploy on Connect
 
-1. [Prepare a maintenance checkout](#prepare-a-maintenance-checkout) of the new commit. Then
-   [prepare and inspect the bundle](#prepare-and-inspect-a-connect-bundle). Copy the existing
-   content GUID from Connect's content information. In **Settings → Source → Active Bundle**,
-   note the ID of the last verified bundle for rollback.
-2. For a schema change, follow [Run a schema-changing update](#update-a-running-deployment).
-   Before every publish, verify with the deployed database settings that
-   `python -m app schema-status` reports **Current** equal to **Head**.
+Redeploying preserves the saved environment. If an existing deployment lacks
+`TRUSTED_PROXY_IPS`, [confirm the immediate proxy addresses](#1-configure-connect-values)
+and set them in **Settings → Runtime → Environment variables** and your maintenance `.env`.
+Updating the local file alone leaves the Connect settings unchanged.
+
+1. Copy the existing content GUID from Connect. In **Settings → Source → Active Bundle**,
+   note the last verified bundle ID for rollback. Use the registered server name in place of
+   `my-connect` and replace `YOUR_EXISTING_CONTENT_GUID` below.
+2. [Prepare a maintenance checkout](#prepare-a-maintenance-checkout) of the new commit and
+   [prepare and inspect the bundle](#prepare-and-inspect-a-connect-bundle). Stay in that shell
+   so `$bundle_dir` remains available. Skip the first-publish command.
+3. Run `python -m app schema-status` against the deployed database. If **Current** is behind
+   **Head**, follow [Run a schema-changing update](#update-a-running-deployment).
+   Publish only when the revisions match.
    On a Connect server without draft support, [limit access](#limit-access-during-maintenance)
    and [drain work](#pause-submissions-and-drain-work) before publishing.
-3. If you locked the content, unlock it immediately before publishing. Publish the reviewed
+4. If you locked the content, unlock it immediately before publishing. Publish the reviewed
    manifest to the existing GUID to preserve the content's settings and secrets.
 
 ```bash
@@ -273,11 +424,11 @@ Use this path when your Connect server's draft URL is known to fail the CLI prob
 
 ### Prepare a maintenance checkout
 
-In each checkout you use for database or queue commands, activate its Python environment and
-put the deployed settings in a private `.env`. Use a database URL that reaches the deployed
-database from the maintenance host. Set `PIPELINE_SPOOL_ROOT` to a private writable path on that
-host, such as `deployment/spool`. Load the settings and create the directory before running
-the CLI.
+In each maintenance checkout, [install the app](#before-you-start) and activate its Python
+environment. Put the existing deployment settings in a private `.env`. Check that `DATABASE_URL`
+reaches the deployed database from this host and `PIPELINE_SPOOL_ROOT` names a private writable
+directory here, such as `deployment/spool`. Install any [custom CA certificates](#custom-ca-certificates-optional)
+in this checkout and load the settings before running the CLI.
 
 ```bash
 set -a
@@ -285,59 +436,6 @@ set -a
 set +a
 mkdir -p "$PIPELINE_SPOOL_ROOT"
 chmod 700 "$PIPELINE_SPOOL_ROOT"
-```
-
-### Prepare and inspect a Connect bundle
-
-Run from the repository root in the active Python environment with `rsconnect-python` installed.
-Stage the runtime files from the commit in a fresh directory. The staged `.keep` creates the spool
-directory when Connect installs the bundle.
-
-```bash
-bundle_dir="$(mktemp -d)" &&
-(
-  set -e -o pipefail
-  git archive HEAD app migrations alembic.ini requirements.txt | tar -xf - -C "$bundle_dir"
-  mkdir -p "$bundle_dir/deployment/spool"
-  touch "$bundle_dir/deployment/spool/.keep"
-)
-```
-
-If the deployment uses a bundle-relative CA path, copy only its approved public CA certificates
-to that path in the staging directory. Supply secrets through Connect's content environment.
-
-```bash
-(
-  cd "$bundle_dir" &&
-    rsconnect write-manifest fastapi --entrypoint app.main:app \
-      --python "$(command -v python)" ./ deployment/spool/.keep
-) &&
-python -c 'import json, sys; print(*sorted(json.load(open(sys.argv[1]))["files"]), sep="\n")' \
-  "$bundle_dir/manifest.json"
-```
-
-Review the printed file list before publishing. It should contain the application, migrations,
-dependencies, React assets, spool placeholder, and any approved public CA files you added.
-The publish command uploads this manifest and its listed files.
-[Posit Connect manifests](https://docs.posit.co/connect/user/manifest/).
-
-### Generate application secrets
-
-For a new deployment, generate values in a private terminal and save them in the approved secret
-store or the private `.env` file. Keep existing values when redeploying.
-
-```bash
-python - <<'SECRETS'
-import base64
-import json
-import secrets
-
-for setting in ("JWT_SECRET", "SESSION_PEPPER", "CSRF_SECRET"):
-    print(f"{setting}={secrets.token_urlsafe(48)}")
-key = base64.b64encode(secrets.token_bytes(32)).decode()
-print("API_TOKEN_ENCRYPTION_KEYS='" + json.dumps({"production-v1": key}) + "'")
-print("API_TOKEN_ACTIVE_KEY_ID=production-v1")
-SECRETS
 ```
 
 <a id="update-a-running-deployment"></a>
