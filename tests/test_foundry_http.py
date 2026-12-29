@@ -36,6 +36,7 @@ from app.connectors.registry import (
     writer_enabled,
 )
 from app.services.column_casting import cast_batch_columns
+from tests.helpers import API, csrf_headers, web_login
 from tests.simulators.foundry import FOUNDRY_DATASET, FOUNDRY_TOKEN, FoundrySimulator
 from tests.simulators.links import FIXTURES
 
@@ -98,6 +99,32 @@ def test_foundry_rejects_distinct_instants_that_would_collapse_to_one_microsecon
         assert error.retryable is False
         assert "123456" not in error.summary
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("operation", ["inspect", "scan"])
+def test_foundry_catalog_reports_unsupported_timestamp_precision(
+    client, monkeypatch, foundry_sim, tmp_path, operation
+) -> None:
+    web_login(client)
+    foundry_sim.files["notes.csv"] = b"id,at\n1,2026-10-27T12:30:12.123456781Z\n"
+    connector = MssConnector(_settings(tmp_path))
+    credentials = {"endpoint": foundry_sim.base_url, "token": TOKEN}
+    monkeypatch.setattr("app.services.catalogs.object_schema_inspector_for", lambda _: connector)
+    monkeypatch.setattr("app.services.catalogs.source_reader_for", lambda _: connector)
+    monkeypatch.setattr(
+        "app.services.catalogs.UserCatalog._credentials_for", lambda *_: credentials
+    )
+    locator = FoundryDatasetFilesLocator(
+        dataset_rid=DATASET, branch="master", file_paths=["notes.csv"]
+    )
+    response = client.post(
+        f"{API}/catalog/mss/{operation}",
+        headers=csrf_headers(client),
+        json={"locator": locator.model_dump(mode="json")},
+    )
+    assert response.status_code == 422, response.text
+    assert "microsecond" in response.json()["detail"]
+    assert "123456781" not in response.text
 
 
 @pytest.mark.parametrize(

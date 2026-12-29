@@ -47,7 +47,10 @@ def _saved_csv_route(client: TestClient, headers: dict[str, str], table: str) ->
         files={"file": ("sample.csv", b"id,region\n1,west\n", "text/csv")},
     )
     assert uploaded.status_code == 200, uploaded.text
-    data = uploaded.json()
+    return _csv_route_from_upload(uploaded.json(), table)
+
+
+def _csv_route_from_upload(data: dict, table: str) -> dict:
     return {
         "name": table,
         "source_provider": "csv",
@@ -474,10 +477,9 @@ def test_upload_part_budget_preserves_full_size_file_and_rejects_extra_parts(
         assert db.scalar(select(func.count()).select_from(PipelineUpload)) == 1
 
 
-@pytest.mark.parametrize(("fraction", "status"), [("123456000", 200), ("123456781", 422)])
-def test_reopen_legacy_csv_checks_timestamp_precision(
-    client: TestClient, api_headers, fraction: str, status: int
-):
+def _stored_timestamp_upload(
+    client: TestClient, api_headers, fraction: str, *, legacy: bool
+) -> dict:
     url = f"{API}/uploads/csv"
     created = client.post(
         url,
@@ -485,27 +487,86 @@ def test_reopen_legacy_csv_checks_timestamp_precision(
         files={"file": ("times.csv", b"at\n2026-10-27T12:30:12.123456000Z\n", "text/csv")},
     )
     assert created.status_code == 200, created.text
-    upload_id = created.json()["id"]
-    # Recreate a saved upload from before profiles recorded timezone awareness.
+    data = created.json()
+    # Restore a previously accepted value without passing it through today's upload validation.
     timestamp = f"2026-10-27T12:30:12.{fraction}Z"
     with SessionLocal() as db:
-        upload = db.get(PipelineUpload, upload_id)
+        upload = db.get(PipelineUpload, data["id"])
         assert upload is not None
         profile = json.loads(upload.columns_json)
-        del profile["columns"][0]["timezone_aware"]
+        if legacy:
+            del profile["columns"][0]["timezone_aware"]
         profile["columns"][0]["example"] = timestamp
         upload.columns_json = json.dumps(profile)
         upload.content = f"at\n{timestamp}\n".encode()
         upload.checksum_sha256 = hashlib.sha256(upload.content).hexdigest()
+        data["locator"]["checksum_sha256"] = upload.checksum_sha256
         db.commit()
+    return data
 
-    response = client.get(f"{url}/{upload_id}")
+
+@pytest.mark.parametrize(("fraction", "status"), [("123456000", 200), ("123456781", 422)])
+def test_reopen_legacy_csv_checks_timestamp_precision(
+    client: TestClient, api_headers, fraction: str, status: int
+):
+    data = _stored_timestamp_upload(client, api_headers, fraction, legacy=True)
+    response = client.get(f"{API}/uploads/csv/{data['id']}")
+
     assert response.status_code == status, response.text
     assert fraction not in response.text
     if status == 422:
         assert "microsecond" in response.json()["detail"]
     else:
         assert response.json()["columns"][0]["timezone_aware"] is True
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["reprofile", "saved-profile"])
+def test_csv_scan_reports_unsupported_timestamp_precision(client: TestClient, api_headers, legacy):
+    data = _stored_timestamp_upload(client, api_headers, "123456781", legacy=legacy)
+    response = client.post(
+        f"{API}/catalog/csv/scan",
+        headers=api_headers,
+        json={"locator": data["locator"], "source_upload_id": data["id"]},
+    )
+    assert response.status_code == 422, response.text
+    assert "microsecond" in response.json()["detail"]
+    assert "123456781" not in response.text
+
+
+def test_queued_legacy_csv_reports_nonretryable_precision_error(
+    client: TestClient, api_headers, demo_connections
+):
+    data = _stored_timestamp_upload(client, api_headers, "123456781", legacy=False)
+    saved = client.post(
+        f"{API}/pipelines", headers=api_headers, json=_csv_route_from_upload(data, "legacy_times")
+    )
+    assert saved.status_code == 200, saved.text
+    pipeline_id = saved.json()["pipeline"]["id"]
+    queued = client.post(
+        f"{API}/pipelines/{pipeline_id}/runs",
+        headers=api_headers,
+        json={"idempotency_key": str(uuid4())},
+    )
+    assert queued.status_code == 200, queued.text
+    run_id = queued.json()["run"]["id"]
+
+    # Model an already queued run whose profile predates timezone metadata.
+    with SessionLocal() as db:
+        upload = db.get(PipelineUpload, data["id"])
+        assert upload is not None
+        profile = json.loads(upload.columns_json)
+        del profile["columns"][0]["timezone_aware"]
+        upload.columns_json = json.dumps(profile)
+        db.commit()
+        assert process_one(db, get_settings(), run_id=run_id)
+
+    run = client.get(f"{API}/runs/{run_id}").json()["run"]
+    assert run["status"] == "failed"
+    assert run["error_code"] == "unsupported_type"
+    assert run["retryable"] is False
+    assert "microsecond" in run["error_summary"]
+    assert "123456781" not in run["error_summary"]
+    assert run["loaded_rows"] == "0"
 
 
 def test_react_shell_is_default(access_app, client: TestClient):

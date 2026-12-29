@@ -23,7 +23,7 @@ from app.connectors.base import (
     TransferBatch,
     bounded_frame_batches,
 )
-from app.connectors.errors import ConnectorError, TransferErrorCode
+from app.connectors.errors import ConnectorError, TransferErrorCode, UnsupportedCsvTimestampError
 from app.connectors.locators import CsvUploadLocator, Locator, WritePolicy
 from app.connectors.registry import register_connector
 from app.domain.csv_inference import (
@@ -202,9 +202,7 @@ class CsvSourceConnector:
                 try_parse_dates=True,
             )
         except CsvTimestampPrecisionError as exc:
-            raise ConnectorError(
-                TransferErrorCode.UNSUPPORTED_TYPE, str(exc), retryable=False
-            ) from exc
+            raise UnsupportedCsvTimestampError(exc) from exc
         except Exception as exc:
             raise ConnectorError(
                 TransferErrorCode.UNSUPPORTED_TYPE, "The CSV file could not be parsed."

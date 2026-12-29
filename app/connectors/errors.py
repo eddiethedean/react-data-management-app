@@ -8,6 +8,7 @@ from enum import StrEnum
 
 import polars as pl
 
+from app.domain.csv_inference import CsvTimestampPrecisionError
 from app.domain.feedback import DataImpact
 
 # Polars reports a Rust panic with an exception that does not inherit from
@@ -81,6 +82,13 @@ class ConnectorError(Exception):
 
     def __str__(self) -> str:
         return self.summary
+
+
+class UnsupportedCsvTimestampError(ConnectorError):
+    """Keep the precision failure identifiable across the connector boundary."""
+
+    def __init__(self, error: CsvTimestampPrecisionError) -> None:
+        super().__init__(TransferErrorCode.UNSUPPORTED_TYPE, str(error), retryable=False)
 
 
 class DiagnosticConnectorError(ConnectorError):

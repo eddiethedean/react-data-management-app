@@ -31,7 +31,9 @@ from app.api import diagnostic_report_api
 from app.api import router as react_api_router
 from app.application.feedback import request_failure
 from app.config import Settings, get_settings
+from app.connectors.errors import UnsupportedCsvTimestampError
 from app.dependencies import clear_auth_cookies, set_auth_cookies, set_session_csrf_cookie
+from app.domain.csv_inference import CsvTimestampPrecisionError
 from app.infrastructure.http_mount import redirect_path, validate_connect_request
 from app.logging_config import (
     bind_reference,
@@ -911,6 +913,12 @@ async def connection_not_configured_error(
     )
 
 
+async def csv_timestamp_precision_error(
+    request: Request, exc: CsvTimestampPrecisionError | UnsupportedCsvTimestampError
+) -> Response:
+    return await friendly_http_errors(request, HTTPException(status_code=422, detail=str(exc)))
+
+
 async def friendly_validation_errors(request: Request, exc: RequestValidationError):
     errors = exc.errors()
     # These are Pydantic error codes, never the submitted input or raw message.
@@ -1030,6 +1038,8 @@ def _build_app(configuration: Settings, app_lifespan) -> FastAPI:
     instance.add_exception_handler(
         ConnectionNotConfiguredError, cast(Any, connection_not_configured_error)
     )
+    for error_type in (CsvTimestampPrecisionError, UnsupportedCsvTimestampError):
+        instance.add_exception_handler(error_type, cast(Any, csv_timestamp_precision_error))
     instance.add_exception_handler(RequestValidationError, cast(Any, friendly_validation_errors))
     instance.add_exception_handler(Exception, cast(Any, friendly_unexpected_errors))
     instance.add_middleware(RuntimeOwnershipMiddleware)

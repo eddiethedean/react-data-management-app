@@ -37,7 +37,12 @@ from app.connectors.base import (
     map_http_status,
 )
 from app.connectors.csv_source import profiled_polars_type
-from app.connectors.errors import ConnectorError, DiagnosticConnectorError, TransferErrorCode
+from app.connectors.errors import (
+    ConnectorError,
+    DiagnosticConnectorError,
+    TransferErrorCode,
+    UnsupportedCsvTimestampError,
+)
 from app.connectors.locators import (
     FoundryDatasetFilesLocator,
     FoundryUploadLocator,
@@ -1087,7 +1092,7 @@ def _csv_file_scan(path: Path) -> tuple[pl.LazyFrame, tuple[CsvColumnProfile, ..
             scan = scan.with_columns(casts)
         return scan, profiles
     except CsvTimestampPrecisionError as exc:
-        raise ConnectorError(TransferErrorCode.UNSUPPORTED_TYPE, str(exc), retryable=False) from exc
+        raise UnsupportedCsvTimestampError(exc) from exc
     except (OSError, UnicodeError, csv.Error, ValueError) as exc:
         raise ConnectorError(
             TransferErrorCode.UNSUPPORTED_TYPE,

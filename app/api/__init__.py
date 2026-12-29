@@ -51,7 +51,6 @@ from app.dependencies import (
     clear_auth_cookies,
     set_auth_cookies,
 )
-from app.domain.csv_inference import CsvTimestampPrecisionError
 from app.domain.locators import databricks_namespace_key
 from app.domain.pipelines.guardrails import (
     GuardrailAction,
@@ -2015,10 +2014,7 @@ def get_csv_upload(upload_id: str, auth: Auth, db: DbSession):
     )
     if upload is None or (upload.storage_key or "").startswith("diagnostic-smoke:"):
         raise HTTPException(status_code=404, detail="CSV upload not found.")
-    try:
-        inspection = inspection_from_upload(upload)
-    except CsvTimestampPrecisionError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    inspection = inspection_from_upload(upload)
     return {
         "id": upload.id,
         "filename": inspection.filename,
