@@ -24,8 +24,22 @@ _DATETIME_PATTERN = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
     r"(?::[0-9]{2}(?:\.[0-9]+)?)?(?:Z|[+-][0-9]{2}(?::?[0-9]{2})?)?$"
 )
+_SUBMICROSECOND_DIGITS = re.compile(r"\.[0-9]{6}0*[1-9]")
 _MINUTE_FRACTION_TIME_PATTERN = re.compile(r"^[0-9]{2}:[0-9]{2}\.[0-9]+$")
 _MINUTES_ONLY_TIME_PATTERN = re.compile(r"^[0-9]{2}:[0-9]{2}$")
+
+
+class CsvTimestampPrecisionError(ValueError):
+    def __init__(self) -> None:
+        super().__init__(
+            "A CSV timestamp requires finer than microsecond precision. "
+            "Only zeros are allowed after the sixth fractional digit."
+        )
+
+
+def has_submicrosecond_digits(value: str) -> bool:
+    """Check timestamp text before Python or Polars can truncate its fractional seconds."""
+    return _SUBMICROSECOND_DIGITS.search(value) is not None
 
 
 def is_numeric_text(value: str) -> bool:
@@ -103,6 +117,7 @@ def profile_csv_rows(
     examples = ["" for _ in headers]
     integer_digits = [0 for _ in headers]
     decimal_scales = [0 for _ in headers]
+    submicrosecond_columns: set[int] = set()
     row_count = 0
     try:
         for row in rows:
@@ -124,6 +139,8 @@ def profile_csv_rows(
                     continue
                 populated[index] += 1
                 value_type = _value_type(value)
+                if value_type in {"datetime", "datetime_tz"} and has_submicrosecond_digits(value):
+                    submicrosecond_columns.add(index)
                 if value_type in {"integer", "decimal"}:
                     try:
                         parts = Decimal(value).as_tuple()
@@ -152,6 +169,9 @@ def profile_csv_rows(
         )
         for index, header in enumerate(headers)
     )
+    # Mixed columns stay as text, so their fractional digits survive unchanged.
+    if any(columns[index].inferred_type == "datetime" for index in submicrosecond_columns):
+        raise CsvTimestampPrecisionError()
     return row_count, columns
 
 

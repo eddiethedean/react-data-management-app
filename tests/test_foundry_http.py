@@ -76,6 +76,61 @@ def test_foundry_csv_scan_matches_inferred_type(
     assert scan.collect().to_dict(as_series=False) == {"id": [1, 2, 3], "value": [*expected, None]}
 
 
+def test_foundry_rejects_distinct_instants_that_would_collapse_to_one_microsecond(
+    foundry_sim, tmp_path
+) -> None:
+    foundry_sim.files["notes.csv"] = (
+        b"id,at\n1,2026-10-27T12:30:12.123456Z\n"
+        b"2,2026-10-27T12:30:12.123456781Z\n3,2026-10-27T12:30:12.123456789Z\n"
+    )
+    connector = MssConnector(_settings(tmp_path))
+    credentials = {"endpoint": foundry_sim.base_url, "token": TOKEN}
+    locator = FoundryDatasetFilesLocator(
+        dataset_rid=DATASET, branch="master", file_paths=["notes.csv"]
+    )
+
+    with pytest.raises(ConnectorError, match="microsecond") as preview:
+        connector.inspect_object(credentials, locator)
+    with pytest.raises(ConnectorError, match="microsecond") as extraction:
+        next(connector.extract(credentials, locator, batch_rows=1, batch_bytes=1024))
+    for error in (preview.value, extraction.value):
+        assert error.code == TransferErrorCode.UNSUPPORTED_TYPE
+        assert error.retryable is False
+        assert "123456" not in error.summary
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2026-10-27 12:30:12.0000001",
+        "2026-10-27T12:30:12.123456001-03:30",
+        "2026-10-27 12:30:12.0000000001+0200",
+    ],
+)
+def test_foundry_rejects_nonzero_submicrosecond_digits(tmp_path, value) -> None:
+    path = tmp_path / "timestamps.csv"
+    path.write_text(f"id,at\n1,\n2,{value}\n")
+    with pytest.raises(ConnectorError, match="microsecond"):
+        _csv_file_scan(path)
+
+
+def test_foundry_preserves_exact_microseconds_and_mixed_text(tmp_path) -> None:
+    path = tmp_path / "timestamps.csv"
+    path.write_text(
+        "local,instant,note\n"
+        "2026-10-27 12:30:12.123456000,2026-10-27T14:30:12.123456000+0200,2026-10-27T12:30:12.123456781Z\n"
+        "2026-10-27T12:30:12.123457,2026-10-27 12:30:12.123457Z,unknown\n"
+    )
+    scan, _ = _csv_file_scan(path)
+    frame = scan.collect()
+    assert frame["local"].dtype == pl.Datetime("us")
+    assert frame["instant"].dtype == pl.Datetime("us", "UTC")
+    for name in ("local", "instant"):
+        assert frame[name].cast(pl.Int64).to_list() == [1793104212123456, 1793104212123457]
+    assert frame["note"].to_list() == ["2026-10-27T12:30:12.123456781Z", "unknown"]
+
+
 @pytest.mark.parametrize(
     ("value", "nanoseconds"),
     [

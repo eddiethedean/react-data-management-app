@@ -47,7 +47,13 @@ from app.connectors.locators import (
 from app.connectors.redaction import redact_text
 from app.connectors.registry import connector_settings
 from app.connectors.tls import ssl_context_for_bundle
-from app.domain.csv_inference import CsvColumnProfile, csv_dialect, csv_headers, profile_csv_rows
+from app.domain.csv_inference import (
+    CsvColumnProfile,
+    CsvTimestampPrecisionError,
+    csv_dialect,
+    csv_headers,
+    profile_csv_rows,
+)
 from app.domain.pipelines.guardrails import (
     configured_marker_values,
     matching_metadata_markers,
@@ -1080,6 +1086,8 @@ def _csv_file_scan(path: Path) -> tuple[pl.LazyFrame, tuple[CsvColumnProfile, ..
         if casts:
             scan = scan.with_columns(casts)
         return scan, profiles
+    except CsvTimestampPrecisionError as exc:
+        raise ConnectorError(TransferErrorCode.UNSUPPORTED_TYPE, str(exc), retryable=False) from exc
     except (OSError, UnicodeError, csv.Error, ValueError) as exc:
         raise ConnectorError(
             TransferErrorCode.UNSUPPORTED_TYPE,
